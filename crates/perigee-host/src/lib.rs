@@ -87,6 +87,14 @@ pub use host::{
     resolve_host_command, run_host, run_host_admin, run_host_pair, run_host_tool, shutdown_signal,
 };
 
+pub mod windows_service;
+pub use windows_service::{
+    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, SERVICE_CONTROL_INTERROGATE_CODE,
+    SERVICE_CONTROL_SHUTDOWN_CODE, SERVICE_CONTROL_STOP_CODE, ServiceControlAction,
+    ServiceLifecycleState, ServiceRunOutcome, WINDOWS_SERVICE_NAME, classify_dispatcher_error,
+    classify_service_control, run_service_lifecycle, try_run_windows_service,
+};
+
 /// Operating System Display & Frame Capture Backend
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureBackendType {

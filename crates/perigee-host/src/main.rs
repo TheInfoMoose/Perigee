@@ -14,8 +14,8 @@
 
 use anyhow::Result;
 use perigee_host::{
-    HOST_USAGE, HostCommand, bind_host, resolve_host_command, run_host, run_host_admin,
-    run_host_pair, run_host_tool, shutdown_signal,
+    HOST_USAGE, HostCommand, ServiceRunOutcome, bind_host, resolve_host_command, run_host,
+    run_host_admin, run_host_pair, run_host_tool, shutdown_signal, try_run_windows_service,
 };
 
 #[tokio::main]
@@ -52,12 +52,18 @@ async fn main() -> Result<()> {
             Ok(())
         }
         HostCommand::Run(opts) => {
-            let (daemon, listener) = bind_host(&opts)?;
-
             if std::env::var("PERIGEE_SMOKE_TEST").is_ok() {
+                let (_daemon, _listener) = bind_host(&opts)?;
                 return Ok(());
             }
 
+            if try_run_windows_service(opts.clone(), tokio::runtime::Handle::current())?
+                == ServiceRunOutcome::HandledByScm
+            {
+                return Ok(());
+            }
+
+            let (daemon, listener) = bind_host(&opts)?;
             run_host(daemon, listener, shutdown_signal()).await
         }
     }
