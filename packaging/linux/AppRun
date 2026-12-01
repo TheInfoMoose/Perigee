@@ -11,10 +11,17 @@ INVOKED_NAME="$(basename "${ARGV0:-$0}")"
 if [[ "${INVOKED_NAME}" == "perigee-host" ]]; then
     exec "${APPDIR}/usr/bin/perigee-host" "$@"
 fi
+if [[ "${INVOKED_NAME}" == "perigee" ]]; then
+    exec "${APPDIR}/usr/bin/perigee" "$@"
+fi
 
 if [[ "${1:-}" == "--server" || "${1:-}" == "--daemon" ]]; then
     shift
     exec "${APPDIR}/usr/bin/perigee-host" "$@"
+fi
+if [[ "${1:-}" == "--cli" ]]; then
+    shift
+    exec "${APPDIR}/usr/bin/perigee" "$@"
 fi
 
 exec "${APPDIR}/usr/bin/perigee-ui" "$@"

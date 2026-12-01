@@ -75,6 +75,7 @@ mkdir -p "${STAGE_TAR}/bin" "${STAGE_TAR}/share/applications" "${STAGE_TAR}/shar
 
 install -m 0755 "${BIN_DIR}/perigee-ui" "${STAGE_TAR}/bin/perigee-ui"
 install -m 0755 "${BIN_DIR}/perigee-host" "${STAGE_TAR}/bin/perigee-host"
+install -m 0755 "${BIN_DIR}/perigee" "${STAGE_TAR}/bin/perigee"
 install -m 0644 "packaging/linux/com.theinfomoose.Perigee.desktop" "${STAGE_TAR}/share/applications/"
 install -m 0644 "packaging/linux/com.theinfomoose.Perigee.metainfo.xml" "${STAGE_TAR}/share/applications/"
 install -m 0644 "packaging/icons/perigee.png" "${STAGE_TAR}/share/icons/com.theinfomoose.Perigee.png"
@@ -110,6 +111,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
 
     install -m 0755 "${BIN_DIR}/perigee-ui" "${DEB_ROOT}/usr/bin/perigee-ui"
     install -m 0755 "${BIN_DIR}/perigee-host" "${DEB_ROOT}/usr/bin/perigee-host"
+    install -m 0755 "${BIN_DIR}/perigee" "${DEB_ROOT}/usr/bin/perigee"
     install -m 0644 "packaging/linux/com.theinfomoose.Perigee.desktop" "${DEB_ROOT}/usr/share/applications/com.theinfomoose.Perigee.desktop"
     install -m 0644 "packaging/linux/com.theinfomoose.Perigee.metainfo.xml" "${DEB_ROOT}/usr/share/metainfo/com.theinfomoose.Perigee.metainfo.xml"
     install_hicolor_icons "${DEB_ROOT}/usr/share/icons/hicolor"
@@ -147,7 +149,7 @@ Homepage: https://github.com/TheInfoMoose/Perigee
 Description: Zero-copy QUIC remote display viewer and host daemon for COSMIC
  Perigee is a hyper-optimized, zero-copy, cross-platform remote display
  application built in pure Rust for COSMIC Desktop and modern systems.
- Includes both the perigee-ui viewer and the perigee-host host daemon.
+ Includes the perigee-ui viewer, the perigee-host host daemon, and the perigee CLI.
 EOF
 
     DEB_FILE="${OUT_DIR}/perigee_${VERSION}_${DEB_ARCH}.deb"
@@ -179,11 +181,12 @@ Summary:        Zero-copy QUIC remote display viewer and host daemon for COSMIC
 License:        GPL-3.0-only
 URL:            https://github.com/TheInfoMoose/Perigee
 BuildArch:      ${RPM_ARCH}
+Requires:       acl
 
 %description
 Perigee is a hyper-optimized, zero-copy, cross-platform remote display
 application built in pure Rust for COSMIC Desktop and modern platforms.
-Includes both the perigee-ui viewer and the perigee-host host daemon.
+Includes the perigee-ui viewer, the perigee-host host daemon, and the perigee CLI.
 
 %install
 mkdir -p %{buildroot}/usr/bin
@@ -195,6 +198,7 @@ mkdir -p %{buildroot}/usr/share/doc/perigee
 
 install -m 0755 "${WORKSPACE_ROOT}/${BIN_DIR}/perigee-ui" %{buildroot}/usr/bin/perigee-ui
 install -m 0755 "${WORKSPACE_ROOT}/${BIN_DIR}/perigee-host" %{buildroot}/usr/bin/perigee-host
+install -m 0755 "${WORKSPACE_ROOT}/${BIN_DIR}/perigee" %{buildroot}/usr/bin/perigee
 install -m 0644 "${WORKSPACE_ROOT}/packaging/linux/com.theinfomoose.Perigee.desktop" %{buildroot}/usr/share/applications/com.theinfomoose.Perigee.desktop
 install -m 0644 "${WORKSPACE_ROOT}/packaging/linux/com.theinfomoose.Perigee.metainfo.xml" %{buildroot}/usr/share/metainfo/com.theinfomoose.Perigee.metainfo.xml
 for sz in 16 32 48 64 128 256 512; do
@@ -222,6 +226,7 @@ setfacl -m g:perigee:rw /dev/uinput 2>/dev/null || :
 %files
 /usr/bin/perigee-ui
 /usr/bin/perigee-host
+/usr/bin/perigee
 /usr/share/applications/com.theinfomoose.Perigee.desktop
 /usr/share/metainfo/com.theinfomoose.Perigee.metainfo.xml
 /usr/share/icons/hicolor/*/apps/com.theinfomoose.Perigee*
@@ -269,6 +274,7 @@ ln -sf "com.theinfomoose.Perigee.png" "${APPDIR}/.DirIcon"
 
 install -m 0755 "${BIN_DIR}/perigee-ui" "${APPDIR}/usr/bin/perigee-ui"
 install -m 0755 "${BIN_DIR}/perigee-host" "${APPDIR}/usr/bin/perigee-host"
+install -m 0755 "${BIN_DIR}/perigee" "${APPDIR}/usr/bin/perigee"
 install -m 0644 "packaging/linux/com.theinfomoose.Perigee.desktop" "${APPDIR}/usr/share/applications/com.theinfomoose.Perigee.desktop"
 install -m 0644 "packaging/linux/com.theinfomoose.Perigee.metainfo.xml" "${APPDIR}/usr/share/metainfo/com.theinfomoose.Perigee.metainfo.xml"
 install_hicolor_icons "${APPDIR}/usr/share/icons/hicolor"
