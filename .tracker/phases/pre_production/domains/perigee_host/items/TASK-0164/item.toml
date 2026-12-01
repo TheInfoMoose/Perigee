@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0164"
 type = "task"
 title = "Prevent SERVICE_STOP_PENDING after SERVICE_STOPPED in Windows SCM status tracking (BUG-0054)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-01T20:44:34Z"
-updated_at = "2026-12-01T20:44:34Z"
+updated_at = "2026-12-01T21:34:14Z"
 source_ref = "STEP 11DA"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0164@2026-12-01T21:30:52Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-01"
+commit = "95dfd64"
+summary = "STEP 11DA: Prevent `SERVICE_STOP_PENDING` after `SERVICE_STOPPED` in Windows SCM status tracking (`BUG-0054`) (phased check PASS)"
