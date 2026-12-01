@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0158"
 type = "task"
 title = "Implement Windows Service Control Manager (SCM) integration with console fallback in perigee-host (BUG-0047)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-01T12:00:33Z"
-updated_at = "2026-12-01T12:00:33Z"
+updated_at = "2026-12-01T12:10:34Z"
 source_ref = "STEP 11BB"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0158@2026-12-01T12:05:28Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-01"
+commit = "6740323"
+summary = "STEP 11BB: Implement Windows Service Control Manager (SCM) integration with console fallback in `perigee-host` (phased check PASS)"
