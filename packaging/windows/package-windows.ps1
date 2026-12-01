@@ -31,7 +31,7 @@ if ((Test-Path $TargetUiExe) -and ((-not (Test-Path $DefaultUiExe)) -or ((Get-It
 } elseif (Test-Path $DefaultUiExe) {
     $BinDir = $DefaultBinDir
 } else {
-    throw "Compiled binaries (perigee-ui.exe / perigee-host.exe) not found in $TargetBinDir or $DefaultBinDir"
+    throw "Compiled binaries (perigee-ui.exe / perigee-host.exe / perigee.exe) not found in $TargetBinDir or $DefaultBinDir"
 }
 Write-Host "==> Packaging release binaries from: $BinDir"
 
@@ -52,6 +52,7 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item (Join-Path $BinDir "perigee-ui.exe") -Destination $StageDir
 Copy-Item (Join-Path $BinDir "perigee-host.exe") -Destination $StageDir
+Copy-Item (Join-Path $BinDir "perigee.exe") -Destination $StageDir
 Copy-Item (Join-Path $WorkspaceRoot "packaging\icons\perigee.ico") -Destination $StageDir
 Copy-Item (Join-Path $WorkspaceRoot "README.md") -Destination $StageDir
 Copy-Item (Join-Path $WorkspaceRoot "LICENSE") -Destination $StageDir

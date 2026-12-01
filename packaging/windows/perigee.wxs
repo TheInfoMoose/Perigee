@@ -24,6 +24,10 @@
       <Directory Id="ApplicationProgramsFolder" Name="Perigee" />
     </StandardDirectory>
 
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="PERIGEE_CONFIG_DIR" Name="Perigee" />
+    </StandardDirectory>
+
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
       <Component Id="ViewerExecutable" Guid="914F7A11-3E28-4A95-A93D-1C5E9F8B3D01">
         <File Id="PerigeeUiExe" Source="$(var.BinDir)\perigee-ui.exe" KeyPath="yes">
@@ -41,6 +45,26 @@
 
       <Component Id="HostExecutable" Guid="B52E6C18-5F41-4E2A-9B0D-7A1E8C4D2F02">
         <File Id="PerigeeHostExe" Source="$(var.BinDir)\perigee-host.exe" KeyPath="yes" />
+        <ServiceInstall
+          Id="PerigeeHostService"
+          Name="PerigeeHost"
+          DisplayName="Perigee Host"
+          Description="Perigee zero-copy QUIC remote display host daemon"
+          Type="ownProcess"
+          Start="auto"
+          ErrorControl="normal"
+          Account="NT AUTHORITY\LocalService"
+          Arguments='--config-dir "[CommonAppDataFolder]Perigee"' />
+        <ServiceControl
+          Id="ControlPerigeeHostService"
+          Name="PerigeeHost"
+          Stop="both"
+          Remove="uninstall"
+          Wait="yes" />
+      </Component>
+
+      <Component Id="CliExecutable" Guid="E41A9D35-8C72-4B1E-A62F-3D8E5F1A9C04">
+        <File Id="PerigeeCliExe" Source="$(var.BinDir)\perigee.exe" KeyPath="yes" />
       </Component>
 
       <Component Id="DocumentationFiles" Guid="C83D4E29-6A12-4F5B-8C1E-9D2F7B3A4E03">
@@ -49,8 +73,19 @@
       </Component>
     </ComponentGroup>
 
+    <ComponentGroup Id="HostConfigComponents" Directory="PERIGEE_CONFIG_DIR">
+      <Component Id="HostConfigDir" Guid="F72B3E46-9D83-4C2F-B73A-4E9F6A2B8D05">
+        <CreateFolder>
+          <Permission User="SYSTEM" GenericAll="yes" />
+          <Permission User="Administrators" GenericAll="yes" />
+          <Permission User="NT AUTHORITY\LocalService" GenericAll="yes" />
+        </CreateFolder>
+      </Component>
+    </ComponentGroup>
+
     <Feature Id="ProductFeature" Title="Perigee Remote Display Suite" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="HostConfigComponents" />
     </Feature>
   </Package>
 </Wix>
