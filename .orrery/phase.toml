@@ -1,15 +1,15 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "10b"
+phase = "11"
 
 [[queue]]
-step = "10BA"
-item = "TASK-0152"
+step = "11A"
+item = "TASK-0154"
 
 [[queue]]
-step = "10BB"
-item = "TASK-0153"
+step = "11B"
+item = "TASK-0155"
 
 [[queue]]
-user = "10E"
-title = "Live COSMIC verification: hardened perigee-host.service + perigee-capture-broker.socket (--media follow-seat), verify CapEff has no CAP_SETUID/CAP_KILL, multi-monitor pointer mapping under --codec raw"
+step = "11C"
+item = "TASK-0156"

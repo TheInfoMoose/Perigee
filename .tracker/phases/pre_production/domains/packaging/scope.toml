@@ -165,3 +165,24 @@ title = "Fix perigee-capture-broker.socket DirectoryMode=0755 (BUG-0044) and add
 status = "closed"
 severity = "medium"
 created_at = "2026-11-25T05:25:52Z"
+
+[[items.tasks]]
+id = "TASK-0154"
+title = "Declare Requires: acl in RPM spec (BUG-0017), ship perigee CLI in all Linux packages (TASK-0067), and add CLI dispatch to AppRun"
+status = "open"
+severity = "medium"
+created_at = "2026-12-01T04:14:19Z"
+
+[[items.tasks]]
+id = "TASK-0155"
+title = "Configure non-root _perigee user and explicit PERIGEE_CONFIG_DIR in macOS launchd plist (BUG-0010), and ship perigee CLI in macOS tarball and .app/.dmg (TASK-0067)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-01T04:14:19Z"
+
+[[items.tasks]]
+id = "TASK-0156"
+title = 'Add non-root NT AUTHORITY\LocalService ServiceInstall with explicit --config-dir to Windows WiX installer (BUG-0010), and ship perigee.exe CLI in .zip and .msi (TASK-0067)'
+status = "open"
+severity = "medium"
+created_at = "2026-12-01T04:14:19Z"
