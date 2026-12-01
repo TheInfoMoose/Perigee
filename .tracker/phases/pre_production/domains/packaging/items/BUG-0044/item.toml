@@ -2,11 +2,11 @@
 id = "BUG-0044"
 type = "bug"
 title = "perigee-capture-broker.socket DirectoryMode=0750 blocks perigee user with EACCES"
-status = "pending"
+status = "closed"
 severity = "high"
 scope_ref = "packaging"
 created_at = "2026-11-25T04:31:04Z"
-updated_at = "2026-11-25T04:37:38Z"
+updated_at = "2026-12-01T03:24:00Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-01"
+commit = "7837ccc"
+summary = "Set DirectoryMode=0755 on perigee-capture-broker.socket in STEP 10BB"

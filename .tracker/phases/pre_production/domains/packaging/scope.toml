@@ -71,14 +71,14 @@ created_at = "2026-11-22T14:54:49Z"
 [[items.bugs]]
 id = "BUG-0044"
 title = "perigee-capture-broker.socket DirectoryMode=0750 blocks perigee user with EACCES"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-11-25T04:31:04Z"
 
 [[items.bugs]]
 id = "BUG-0046"
 title = "perigee-host.service RestrictAddressFamilies omits AF_NETLINK needed by get_if_addrs fallback"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-11-25T04:31:20Z"
 
