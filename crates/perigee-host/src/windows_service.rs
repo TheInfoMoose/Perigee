@@ -53,6 +53,75 @@ pub enum ServiceControlAction {
     Ignore,
 }
 
+/// Result of applying a [`ServiceLifecycleState`] transition to [`ScmStatusTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScmStatusTransition {
+    /// Lifecycle state to report to Windows SCM.
+    pub state: ServiceLifecycleState,
+    /// Monotonic checkpoint for pending states, or `0` for `Running` / `Stopped`.
+    pub checkpoint: u32,
+}
+
+/// Platform-independent state tracker for Windows SCM status reporting.
+///
+/// Once [`ServiceLifecycleState::Stopped`] has been reported, every subsequent
+/// transition (including a racing `StopPending` from the control handler) is
+/// suppressed. `StopPending` is also deduplicated so it is reported at most once.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScmStatusTracker {
+    checkpoint: u32,
+    stop_pending_reported: bool,
+    stopped_reported: bool,
+}
+
+impl ScmStatusTracker {
+    /// Creates a new tracker with zeroed checkpoint and no states reported yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluates whether `state` should be reported to SCM and returns the
+    /// transition (including its checkpoint) if so, or `None` if suppressed.
+    pub fn transition(&mut self, state: ServiceLifecycleState) -> Option<ScmStatusTransition> {
+        if self.stopped_reported {
+            return None;
+        }
+
+        match state {
+            ServiceLifecycleState::StartPending => {
+                self.checkpoint = self.checkpoint.saturating_add(1);
+                Some(ScmStatusTransition {
+                    state,
+                    checkpoint: self.checkpoint,
+                })
+            }
+            ServiceLifecycleState::Running => Some(ScmStatusTransition {
+                state,
+                checkpoint: 0,
+            }),
+            ServiceLifecycleState::StopPending => {
+                if self.stop_pending_reported {
+                    return None;
+                }
+                self.stop_pending_reported = true;
+                self.checkpoint = self.checkpoint.saturating_add(1);
+                Some(ScmStatusTransition {
+                    state,
+                    checkpoint: self.checkpoint,
+                })
+            }
+            ServiceLifecycleState::Stopped { exit_code } => {
+                self.stopped_reported = true;
+                self.stop_pending_reported = true;
+                Some(ScmStatusTransition {
+                    state: ServiceLifecycleState::Stopped { exit_code },
+                    checkpoint: 0,
+                })
+            }
+        }
+    }
+}
+
 /// Classifies a Win32 error code returned by `StartServiceCtrlDispatcherW`.
 ///
 /// Returns `Ok(ServiceRunOutcome::RunAsConsole)` for
@@ -164,8 +233,8 @@ mod win_scm {
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{
-        SERVICE_CONTROL_INTERROGATE_CODE, ServiceControlAction, ServiceLifecycleState,
-        ServiceRunOutcome, WINDOWS_SERVICE_NAME, classify_dispatcher_error,
+        SERVICE_CONTROL_INTERROGATE_CODE, ScmStatusTracker, ServiceControlAction,
+        ServiceLifecycleState, ServiceRunOutcome, WINDOWS_SERVICE_NAME, classify_dispatcher_error,
         classify_service_control, run_service_lifecycle,
     };
 
@@ -176,8 +245,7 @@ mod win_scm {
 
     struct ScmStatusState {
         handle: SERVICE_STATUS_HANDLE,
-        checkpoint: u32,
-        stop_pending_reported: bool,
+        tracker: ScmStatusTracker,
     }
 
     // SAFETY: `SERVICE_STATUS_HANDLE` is an opaque Win32 SCM handle that Windows
@@ -220,32 +288,23 @@ mod win_scm {
         let Some(scm) = guard.as_mut() else {
             return;
         };
+        let Some(transition) = scm.tracker.transition(state) else {
+            return;
+        };
+        let handle = scm.handle;
 
-        let (current_state, controls_accepted, win32_exit_code, wait_hint, next_checkpoint) =
-            match state {
-                ServiceLifecycleState::StartPending => {
-                    scm.checkpoint = scm.checkpoint.saturating_add(1);
-                    (SERVICE_START_PENDING, 0, NO_ERROR.0, 5_000, scm.checkpoint)
-                }
-                ServiceLifecycleState::Running => (
-                    SERVICE_RUNNING,
-                    SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
-                    NO_ERROR.0,
-                    0,
-                    0,
-                ),
-                ServiceLifecycleState::StopPending => {
-                    if scm.stop_pending_reported {
-                        return;
-                    }
-                    scm.stop_pending_reported = true;
-                    scm.checkpoint = scm.checkpoint.saturating_add(1);
-                    (SERVICE_STOP_PENDING, 0, NO_ERROR.0, 5_000, scm.checkpoint)
-                }
-                ServiceLifecycleState::Stopped { exit_code } => {
-                    (SERVICE_STOPPED, 0, exit_code, 0, 0)
-                }
-            };
+        let (current_state, controls_accepted, win32_exit_code, wait_hint) = match transition.state
+        {
+            ServiceLifecycleState::StartPending => (SERVICE_START_PENDING, 0, NO_ERROR.0, 5_000),
+            ServiceLifecycleState::Running => (
+                SERVICE_RUNNING,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                NO_ERROR.0,
+                0,
+            ),
+            ServiceLifecycleState::StopPending => (SERVICE_STOP_PENDING, 0, NO_ERROR.0, 5_000),
+            ServiceLifecycleState::Stopped { exit_code } => (SERVICE_STOPPED, 0, exit_code, 0),
+        };
 
         let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
@@ -253,16 +312,20 @@ mod win_scm {
             dwControlsAccepted: controls_accepted,
             dwWin32ExitCode: win32_exit_code,
             dwServiceSpecificExitCode: 0,
-            dwCheckPoint: next_checkpoint,
+            dwCheckPoint: transition.checkpoint,
             dwWaitHint: wait_hint,
         };
 
-        // SAFETY: `scm.handle` was obtained from `RegisterServiceCtrlHandlerExW`
-        // for this active service instance (cleared before `service_main` returns),
-        // and `status` is a valid initialized struct on the stack for the duration
-        // of the FFI call.
-        if let Err(err) = unsafe { SetServiceStatus(scm.handle, &status) } {
-            warn!(error = %err, ?state, "SetServiceStatus failed");
+        // SAFETY: `handle` was obtained from `RegisterServiceCtrlHandlerExW`
+        // for this active service instance (cleared on `Stopped` or before
+        // `service_main` returns), and `status` is a valid initialized struct
+        // on the stack for the duration of the FFI call.
+        if let Err(err) = unsafe { SetServiceStatus(handle, &status) } {
+            warn!(error = %err, state = ?transition.state, "SetServiceStatus failed");
+        }
+
+        if matches!(transition.state, ServiceLifecycleState::Stopped { .. }) {
+            *guard = None;
         }
     }
 
@@ -332,8 +395,7 @@ mod win_scm {
         if let Ok(mut guard) = SCM_STATUS_STATE.lock() {
             *guard = Some(ScmStatusState {
                 handle: status_handle,
-                checkpoint: 0,
-                stop_pending_reported: false,
+                tracker: ScmStatusTracker::new(),
             });
         }
 
@@ -608,5 +670,94 @@ mod tests {
         )
         .expect("non-Windows try_run_windows_service should succeed");
         assert_eq!(outcome, ServiceRunOutcome::RunAsConsole);
+    }
+
+    #[test]
+    fn test_scm_status_tracker_blocks_stop_pending_after_stopped() {
+        let mut bind_err_tracker = ScmStatusTracker::default();
+        assert_eq!(
+            bind_err_tracker.transition(ServiceLifecycleState::StartPending),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::StartPending,
+                checkpoint: 1,
+            })
+        );
+        assert_eq!(
+            bind_err_tracker.transition(ServiceLifecycleState::Stopped { exit_code: 1 }),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::Stopped { exit_code: 1 },
+                checkpoint: 0,
+            })
+        );
+        assert_eq!(
+            bind_err_tracker.transition(ServiceLifecycleState::StopPending),
+            None
+        );
+
+        let mut run_err_tracker = ScmStatusTracker::default();
+        assert_eq!(
+            run_err_tracker.transition(ServiceLifecycleState::StartPending),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::StartPending,
+                checkpoint: 1,
+            })
+        );
+        assert_eq!(
+            run_err_tracker.transition(ServiceLifecycleState::Running),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::Running,
+                checkpoint: 0,
+            })
+        );
+        assert_eq!(
+            run_err_tracker.transition(ServiceLifecycleState::Stopped { exit_code: 1 }),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::Stopped { exit_code: 1 },
+                checkpoint: 0,
+            })
+        );
+        assert_eq!(
+            run_err_tracker.transition(ServiceLifecycleState::StopPending),
+            None
+        );
+        assert_eq!(
+            run_err_tracker.transition(ServiceLifecycleState::Stopped { exit_code: 0 }),
+            None
+        );
+    }
+
+    #[test]
+    fn test_scm_status_tracker_deduplicates_stop_pending_and_increments_checkpoints() {
+        let mut tracker = ScmStatusTracker::default();
+        assert_eq!(
+            tracker.transition(ServiceLifecycleState::StartPending),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::StartPending,
+                checkpoint: 1,
+            })
+        );
+        assert_eq!(
+            tracker.transition(ServiceLifecycleState::Running),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::Running,
+                checkpoint: 0,
+            })
+        );
+        assert_eq!(
+            tracker.transition(ServiceLifecycleState::StopPending),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::StopPending,
+                checkpoint: 2,
+            })
+        );
+        assert_eq!(tracker.transition(ServiceLifecycleState::StopPending), None);
+        assert_eq!(
+            tracker.transition(ServiceLifecycleState::Stopped { exit_code: 0 }),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::Stopped { exit_code: 0 },
+                checkpoint: 0,
+            })
+        );
+        assert_eq!(tracker.transition(ServiceLifecycleState::StopPending), None);
     }
 }
