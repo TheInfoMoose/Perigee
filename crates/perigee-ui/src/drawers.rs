@@ -6,10 +6,51 @@
 
 use cosmic::Element;
 use cosmic::widget::{
-    button, column, container, divider, nav_button, row, segmented_button, text, text_input,
+    button, column, container, divider, nav_button, row, scrollable, segmented_button, text,
+    text_input,
 };
 
 use crate::{Message, PerigeeApp, TrustListKind};
+
+const TRUST_TEXT_MAX_CHARS: usize = 32;
+
+fn wrap_text_lines(value: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    let mut lines = Vec::new();
+    for raw_line in value.split('\n') {
+        if raw_line.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut count = 0usize;
+        for ch in raw_line.chars() {
+            current.push(ch);
+            count += 1;
+            if count == limit {
+                lines.push(std::mem::take(&mut current));
+                count = 0;
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    lines
+}
+
+fn wrapped_text(value: &str, font_size: u16, max_chars: usize) -> Element<'static, Message> {
+    match <[String; 1]>::try_from(wrap_text_lines(value, max_chars)) {
+        Ok([line]) => text(line).size(font_size).into(),
+        Err(lines) => column(
+            2,
+            lines
+                .into_iter()
+                .map(|line| text(line).size(font_size).into())
+                .collect(),
+        ),
+    }
+}
 
 /// Settings Drawer Section (matching Mockup top-right Settings menu)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,7 +162,7 @@ impl PerigeeApp {
         ];
 
         if self.active_settings_section == SettingsSection::Trust {
-            detail_items.push(self.view_trust_settings_panel());
+            detail_items.push(scrollable(self.view_trust_settings_panel()));
         }
 
         detail_items.push(
@@ -150,28 +191,31 @@ impl PerigeeApp {
                         .into(),
                 ],
             ),
-            text(
+            wrapped_text(
                 self.trust_state
                     .node_key_hex
                     .as_deref()
                     .unwrap_or("Not loaded"),
-            )
-            .size(12)
-            .into(),
+                12,
+                TRUST_TEXT_MAX_CHARS,
+            ),
             divider(),
             // List switcher (Known Hosts / Trusted Clients)
-            row(
-                6,
-                vec![
-                    segmented_button("Known Hosts")
-                        .selected(self.trust_state.active_list == TrustListKind::KnownHosts)
-                        .on_press(Message::SelectTrustList(TrustListKind::KnownHosts))
-                        .into(),
-                    segmented_button("Trusted Clients")
-                        .selected(self.trust_state.active_list == TrustListKind::TrustedClients)
-                        .on_press(Message::SelectTrustList(TrustListKind::TrustedClients))
-                        .into(),
-                ],
+            container(
+                cosmic::CLASS_MODAL_TABS,
+                row(
+                    6,
+                    vec![
+                        segmented_button("Known Hosts")
+                            .selected(self.trust_state.active_list == TrustListKind::KnownHosts)
+                            .on_press(Message::SelectTrustList(TrustListKind::KnownHosts))
+                            .into(),
+                        segmented_button("Trusted Clients")
+                            .selected(self.trust_state.active_list == TrustListKind::TrustedClients)
+                            .on_press(Message::SelectTrustList(TrustListKind::TrustedClients))
+                            .into(),
+                    ],
+                ),
             ),
         ];
 
@@ -181,16 +225,11 @@ impl PerigeeApp {
             items.push(text("No trusted entries").size(13).into());
         } else {
             for entry in active_entries {
-                items.push(row(
-                    8,
+                items.push(column(
+                    4,
                     vec![
-                        column(
-                            2,
-                            vec![
-                                text(entry.label.clone()).size(13).into(),
-                                text(entry.key_hex.clone()).size(11).into(),
-                            ],
-                        ),
+                        wrapped_text(&entry.label, 13, TRUST_TEXT_MAX_CHARS),
+                        wrapped_text(&entry.key_hex, 11, TRUST_TEXT_MAX_CHARS),
                         button("Remove")
                             .on_press(Message::RemoveTrustedEntry {
                                 list: self.trust_state.active_list,
@@ -206,24 +245,38 @@ impl PerigeeApp {
         items.push(divider());
 
         // Add new trust entry form
-        items.push(
-            text_input("Host address or label", &self.trust_state.label_input)
-                .on_input(Message::UpdateTrustLabelInput)
-                .into(),
-        );
-        items.push(
-            text_input("64-char hex public key", &self.trust_state.key_input)
-                .on_input(Message::UpdateTrustKeyInput)
-                .into(),
-        );
+        items.push(container(
+            cosmic::CLASS_FORM_ROW,
+            row(
+                6,
+                vec![
+                    text("Label:").size(12).into(),
+                    text_input("Host address or label", &self.trust_state.label_input)
+                        .on_input(Message::UpdateTrustLabelInput)
+                        .into(),
+                ],
+            ),
+        ));
+        items.push(container(
+            cosmic::CLASS_FORM_ROW,
+            row(
+                6,
+                vec![
+                    text("Key:").size(12).into(),
+                    text_input("64-char hex public key", &self.trust_state.key_input)
+                        .on_input(Message::UpdateTrustKeyInput)
+                        .into(),
+                ],
+            ),
+        ));
         items.push(button("Add").on_press(Message::AddTrustedEntry).into());
 
         // Status and error feedback
         if let Some(ref status) = self.trust_state.status_message {
-            items.push(text(status.clone()).size(12).into());
+            items.push(wrapped_text(status, 12, TRUST_TEXT_MAX_CHARS));
         }
         if let Some(ref error) = self.trust_state.error_message {
-            items.push(text(error.clone()).size(12).into());
+            items.push(wrapped_text(error, 12, TRUST_TEXT_MAX_CHARS));
         }
 
         column(8, items)
@@ -579,8 +632,9 @@ mod tests {
             "missing Node Identity label"
         );
         assert!(
-            initial_texts.iter().any(|t| t == &node_key_hex),
-            "missing generated 64-hex node_key_hex in rendered view"
+            initial_texts.iter().any(|t| t == &node_key_hex[..32])
+                && initial_texts.iter().any(|t| t == &node_key_hex[32..]),
+            "missing generated 64-hex node_key_hex halves in rendered view"
         );
 
         // Add a known_hosts entry and verify it renders and persists
@@ -593,7 +647,11 @@ mod tests {
 
         let after_add_host = Application::view(&app).collect_text();
         assert!(after_add_host.iter().any(|t| t == "192.0.2.20:4433"));
-        assert!(after_add_host.iter().any(|t| t == &known_host_key));
+        assert!(
+            after_add_host.iter().any(|t| t == &known_host_key[..32])
+                && after_add_host.iter().any(|t| t == &known_host_key[32..]),
+            "missing wrapped known_host_key halves in rendered view"
+        );
 
         let persisted_hosts =
             perigee_net::TrustedKeys::load(temp_dir.join(perigee_net::KNOWN_HOSTS_FILE_NAME))
@@ -612,7 +670,11 @@ mod tests {
 
         let after_add_client = Application::view(&app).collect_text();
         assert!(after_add_client.iter().any(|t| t == "testuser-desktop"));
-        assert!(after_add_client.iter().any(|t| t == &client_key));
+        assert!(
+            after_add_client.iter().any(|t| t == &client_key[..32])
+                && after_add_client.iter().any(|t| t == &client_key[32..]),
+            "missing wrapped client_key halves in rendered view"
+        );
 
         // Remove the trusted client entry and verify it disappears
         let _ = app.update(Message::RemoveTrustedEntry {
@@ -623,7 +685,10 @@ mod tests {
 
         let after_remove_client = Application::view(&app).collect_text();
         assert!(!after_remove_client.iter().any(|t| t == "testuser-desktop"));
-        assert!(!after_remove_client.iter().any(|t| t == &client_key));
+        assert!(
+            !after_remove_client.iter().any(|t| t == &client_key[..32])
+                && !after_remove_client.iter().any(|t| t == &client_key[32..])
+        );
         assert!(
             after_remove_client
                 .iter()
@@ -651,6 +716,12 @@ mod tests {
         )));
         let _ = app.update(Message::UpdateTrustKeyInput("ef".repeat(32)));
         let _ = app.update(Message::AddTrustedEntry);
+
+        // Type a long label and 64-char hex key into the active form inputs
+        let _ = app.update(Message::UpdateTrustLabelInput(String::from(
+            "pending-very-long-hostname.example.com:4433",
+        )));
+        let _ = app.update(Message::UpdateTrustKeyInput("12".repeat(32)));
 
         let scene = app.view_settings_drawer().layout_scene(800.0, 600.0);
         let nav = scene
@@ -687,6 +758,109 @@ mod tests {
             content.y,
             content.width,
             content.height
+        );
+
+        let content_children: Vec<_> = scene.boxes.iter().filter(|b| b.id > content.id).collect();
+        assert!(
+            !content_children.is_empty(),
+            "perigee-drawer-content should contain child layout boxes"
+        );
+
+        for b in &content_children {
+            assert!(
+                b.x >= content.x - 0.5
+                    && b.x + b.width <= content.x + content.width + 0.5
+                    && b.x + b.width <= 800.0,
+                "child box id={} class={:?} node={:?} overflows perigee-drawer-content horizontally: box=({}, w={}) content=({}, w={})",
+                b.id,
+                b.class,
+                b.node,
+                b.x,
+                b.width,
+                content.x,
+                content.width
+            );
+        }
+
+        let find_content_button = |label_target: &str| {
+            content_children
+                .iter()
+                .copied()
+                .find(|b| {
+                    matches!(
+                        &b.node,
+                        cosmic::WidgetNode::Button { label, .. } if label == label_target
+                    )
+                })
+                .unwrap_or_else(|| panic!("missing button {label_target:?} inside content pane"))
+        };
+
+        let _known_hosts_btn = find_content_button("Known Hosts");
+        let _trusted_clients_btn = find_content_button("Trusted Clients");
+        let remove_btn = find_content_button("Remove");
+        let _add_btn = find_content_button("Add");
+        let _close_btn = find_content_button("Close");
+
+        let text_input_count = content_children
+            .iter()
+            .filter(|b| matches!(&b.node, cosmic::WidgetNode::TextInput { .. }))
+            .count();
+        assert_eq!(
+            text_input_count, 2,
+            "expected both label and key TextInput boxes inside content pane"
+        );
+
+        assert!(
+            remove_btn.y >= content.y - 0.5
+                && remove_btn.y + remove_btn.height <= content.y + content.height + 0.5,
+            "Remove button out of perigee-drawer-content vertical bounds: btn=({}, h={}) content=({}, h={})",
+            remove_btn.y,
+            remove_btn.height,
+            content.y,
+            content.height
+        );
+
+        // Add 7 more entries (8 total) and verify Close and content stay within 600px viewport height
+        for idx in 1..=7u8 {
+            let _ = app.update(Message::UpdateTrustLabelInput(format!(
+                "host-{idx}.example.com:4433"
+            )));
+            let _ = app.update(Message::UpdateTrustKeyInput(
+                format!("{idx:02x}").repeat(32),
+            ));
+            let _ = app.update(Message::AddTrustedEntry);
+        }
+        assert_eq!(app.trust_state.known_hosts.len(), 8);
+
+        let long_scene = app.view_settings_drawer().layout_scene(800.0, 600.0);
+        let long_content = long_scene
+            .boxes
+            .iter()
+            .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
+            .expect("missing perigee-drawer-content with 8 entries");
+        let close_btn = long_scene
+            .boxes
+            .iter()
+            .find(|b| {
+                b.id > long_content.id
+                    && matches!(
+                        &b.node,
+                        cosmic::WidgetNode::Button { label, .. } if label == "Close"
+                    )
+            })
+            .expect("missing Close button with 8 entries");
+
+        assert!(
+            long_content.y + long_content.height <= 600.0,
+            "perigee-drawer-content overflows 600px height with 8 entries: y={} h={}",
+            long_content.y,
+            long_content.height
+        );
+        assert!(
+            close_btn.y + close_btn.height <= 600.0,
+            "Close button pushed off-screen with 8 entries: y={} h={}",
+            close_btn.y,
+            close_btn.height
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
