@@ -76,7 +76,12 @@ pub fn classify_service_control(control_code: u32) -> ServiceControlAction {
 
 /// Drives the service lifecycle state machine around `bind` and `run`, invoking
 /// `report_state` for every SCM state transition.
+///
+/// While `run` is executing, `shutdown_rx` is observed concurrently so that
+/// [`ServiceLifecycleState::StopPending`] is reported immediately upon receiving
+/// a stop signal—before `run` finishes teardown—and at most once.
 pub async fn run_service_lifecycle<B, R, Fut, S, T>(
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     mut report_state: S,
     bind: B,
     run: R,
@@ -99,9 +104,28 @@ where
 
     report_state(ServiceLifecycleState::Running);
 
-    let res = run(bound).await;
+    let run_fut = run(bound);
+    tokio::pin!(run_fut);
 
-    report_state(ServiceLifecycleState::StopPending);
+    let mut stop_pending_reported = false;
+    if *shutdown_rx.borrow() {
+        report_state(ServiceLifecycleState::StopPending);
+        stop_pending_reported = true;
+    }
+
+    let res = loop {
+        tokio::select! {
+            biased;
+            stop_res = shutdown_rx.wait_for(|&stopped| stopped), if !stop_pending_reported => {
+                if stop_res.is_ok() {
+                    report_state(ServiceLifecycleState::StopPending);
+                }
+                stop_pending_reported = true;
+            }
+            res = &mut run_fut => break res,
+        }
+    };
+
     report_state(ServiceLifecycleState::Stopped {
         exit_code: if res.is_ok() { 0 } else { 1 },
     });
@@ -133,9 +157,9 @@ mod win_scm {
     use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
     use windows::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP_PENDING,
-        SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-        StartServiceCtrlDispatcherW,
+        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
+        SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SetServiceStatus, StartServiceCtrlDispatcherW,
     };
     use windows::core::{PCWSTR, PWSTR};
 
@@ -150,9 +174,35 @@ mod win_scm {
         rt_handle: tokio::runtime::Handle,
     }
 
+    struct ScmStatusState {
+        handle: SERVICE_STATUS_HANDLE,
+        checkpoint: u32,
+        stop_pending_reported: bool,
+    }
+
+    // SAFETY: `SERVICE_STATUS_HANDLE` is an opaque Win32 SCM handle that Windows
+    // permits calling `SetServiceStatus` with from both `service_main` and
+    // `service_control_handler` while the service is active. All accesses are
+    // serialized by `SCM_STATUS_STATE` and cleared before `service_main` returns.
+    unsafe impl Send for ScmStatusState {}
+
+    struct ServiceStateCleanup;
+
+    impl Drop for ServiceStateCleanup {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = SCM_STATUS_STATE.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = SHUTDOWN_TX.lock() {
+                *guard = None;
+            }
+        }
+    }
+
     static SERVICE_CONTEXT: Mutex<Option<ServiceRunContext>> = Mutex::new(None);
     static SERVICE_RESULT: Mutex<Option<Result<()>>> = Mutex::new(None);
     static SHUTDOWN_TX: Mutex<Option<watch::Sender<bool>>> = Mutex::new(None);
+    static SCM_STATUS_STATE: Mutex<Option<ScmStatusState>> = Mutex::new(None);
 
     fn win32_code_from_error(err: &windows::core::Error) -> u32 {
         let raw_hresult = err.code().0 as u32;
@@ -160,6 +210,59 @@ mod win_scm {
             raw_hresult & 0xFFFF
         } else {
             raw_hresult
+        }
+    }
+
+    fn report_scm_status(state: ServiceLifecycleState) {
+        let Ok(mut guard) = SCM_STATUS_STATE.lock() else {
+            return;
+        };
+        let Some(scm) = guard.as_mut() else {
+            return;
+        };
+
+        let (current_state, controls_accepted, win32_exit_code, wait_hint, next_checkpoint) =
+            match state {
+                ServiceLifecycleState::StartPending => {
+                    scm.checkpoint = scm.checkpoint.saturating_add(1);
+                    (SERVICE_START_PENDING, 0, NO_ERROR.0, 5_000, scm.checkpoint)
+                }
+                ServiceLifecycleState::Running => (
+                    SERVICE_RUNNING,
+                    SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                    NO_ERROR.0,
+                    0,
+                    0,
+                ),
+                ServiceLifecycleState::StopPending => {
+                    if scm.stop_pending_reported {
+                        return;
+                    }
+                    scm.stop_pending_reported = true;
+                    scm.checkpoint = scm.checkpoint.saturating_add(1);
+                    (SERVICE_STOP_PENDING, 0, NO_ERROR.0, 5_000, scm.checkpoint)
+                }
+                ServiceLifecycleState::Stopped { exit_code } => {
+                    (SERVICE_STOPPED, 0, exit_code, 0, 0)
+                }
+            };
+
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: current_state,
+            dwControlsAccepted: controls_accepted,
+            dwWin32ExitCode: win32_exit_code,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: next_checkpoint,
+            dwWaitHint: wait_hint,
+        };
+
+        // SAFETY: `scm.handle` was obtained from `RegisterServiceCtrlHandlerExW`
+        // for this active service instance (cleared before `service_main` returns),
+        // and `status` is a valid initialized struct on the stack for the duration
+        // of the FFI call.
+        if let Err(err) = unsafe { SetServiceStatus(scm.handle, &status) } {
+            warn!(error = %err, ?state, "SetServiceStatus failed");
         }
     }
 
@@ -171,6 +274,7 @@ mod win_scm {
     ) -> u32 {
         match classify_service_control(control) {
             ServiceControlAction::Stop => {
+                report_scm_status(ServiceLifecycleState::StopPending);
                 if let Ok(guard) = SHUTDOWN_TX.lock()
                     && let Some(tx) = guard.as_ref()
                 {
@@ -194,10 +298,11 @@ mod win_scm {
             return;
         };
 
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         if let Ok(mut guard) = SHUTDOWN_TX.lock() {
             *guard = Some(shutdown_tx);
         }
+        let _cleanup = ServiceStateCleanup;
 
         let service_name_wide: Vec<u16> = WINDOWS_SERVICE_NAME
             .encode_utf16()
@@ -217,9 +322,6 @@ mod win_scm {
             Ok(handle) => handle,
             Err(err) => {
                 error!(error = %err, "RegisterServiceCtrlHandlerExW failed");
-                if let Ok(mut guard) = SHUTDOWN_TX.lock() {
-                    *guard = None;
-                }
                 if let Ok(mut slot) = SERVICE_RESULT.lock() {
                     *slot = Some(Err(anyhow!("RegisterServiceCtrlHandlerExW failed: {err}")));
                 }
@@ -227,65 +329,30 @@ mod win_scm {
             }
         };
 
-        let mut checkpoint: u32 = 0;
-        let report_state = |state: ServiceLifecycleState| {
-            let (current_state, controls_accepted, win32_exit_code, wait_hint, next_checkpoint) =
-                match state {
-                    ServiceLifecycleState::StartPending => {
-                        checkpoint = checkpoint.saturating_add(1);
-                        (SERVICE_START_PENDING, 0, NO_ERROR.0, 5_000, checkpoint)
-                    }
-                    ServiceLifecycleState::Running => (
-                        SERVICE_RUNNING,
-                        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
-                        NO_ERROR.0,
-                        0,
-                        0,
-                    ),
-                    ServiceLifecycleState::StopPending => {
-                        checkpoint = checkpoint.saturating_add(1);
-                        (SERVICE_STOP_PENDING, 0, NO_ERROR.0, 5_000, checkpoint)
-                    }
-                    ServiceLifecycleState::Stopped { exit_code } => {
-                        (SERVICE_STOPPED, 0, exit_code, 0, 0)
-                    }
-                };
+        if let Ok(mut guard) = SCM_STATUS_STATE.lock() {
+            *guard = Some(ScmStatusState {
+                handle: status_handle,
+                checkpoint: 0,
+                stop_pending_reported: false,
+            });
+        }
 
-            let status = SERVICE_STATUS {
-                dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-                dwCurrentState: current_state,
-                dwControlsAccepted: controls_accepted,
-                dwWin32ExitCode: win32_exit_code,
-                dwServiceSpecificExitCode: 0,
-                dwCheckPoint: next_checkpoint,
-                dwWaitHint: wait_hint,
-            };
-
-            // SAFETY: `status_handle` was obtained from `RegisterServiceCtrlHandlerExW`
-            // for this service instance, and `status` is a valid initialized struct on
-            // the stack for the duration of the FFI call.
-            if let Err(err) = unsafe { SetServiceStatus(status_handle, &status) } {
-                warn!(error = %err, ?state, "SetServiceStatus failed");
-            }
-        };
-
+        let mut host_shutdown_rx = shutdown_rx.clone();
         let shutdown_fut = async move {
-            if *shutdown_rx.borrow() {
+            if *host_shutdown_rx.borrow() {
                 return;
             }
-            let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
+            let _ = host_shutdown_rx.wait_for(|&stopped| stopped).await;
         };
 
         let opts = ctx.opts;
         let res = ctx.rt_handle.block_on(run_service_lifecycle(
-            report_state,
+            shutdown_rx,
+            report_scm_status,
             || crate::bind_host(&opts),
             |(daemon, listener)| crate::run_host(daemon, listener, shutdown_fut),
         ));
 
-        if let Ok(mut guard) = SHUTDOWN_TX.lock() {
-            *guard = None;
-        }
         if let Ok(mut slot) = SERVICE_RESULT.lock() {
             *slot = Some(res);
         }
@@ -399,12 +466,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_service_lifecycle_reports_states_on_clean_stop() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut run_shutdown_rx = shutdown_rx.clone();
         let mut states = Vec::new();
         let res = run_service_lifecycle(
+            shutdown_rx,
             |state| states.push(state),
             || Ok("bound-host"),
             |bound| async move {
                 assert_eq!(bound, "bound-host");
+                let _ = shutdown_tx.send(true);
+                let _ = run_shutdown_rx.wait_for(|&stopped| stopped).await;
+                tokio::task::yield_now().await;
                 Ok(())
             },
         )
@@ -423,9 +496,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_run_service_lifecycle_reports_stop_pending_before_teardown_finishes() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum LifecycleEvent {
+            State(ServiceLifecycleState),
+            TeardownFinished,
+        }
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut run_shutdown_rx = shutdown_rx.clone();
+        let (running_tx, running_rx) = tokio::sync::oneshot::channel::<()>();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let report_events = std::sync::Arc::clone(&events);
+        let run_events = std::sync::Arc::clone(&events);
+
+        let stopper = tokio::spawn(async move {
+            let _ = running_rx.await;
+            let _ = shutdown_tx.send(true);
+        });
+
+        let res = run_service_lifecycle(
+            shutdown_rx,
+            move |state| {
+                report_events
+                    .lock()
+                    .expect("events mutex poisoned")
+                    .push(LifecycleEvent::State(state));
+            },
+            || Ok("bound-host"),
+            move |bound| async move {
+                assert_eq!(bound, "bound-host");
+                let _ = running_tx.send(());
+                let _ = run_shutdown_rx.wait_for(|&stopped| stopped).await;
+                tokio::task::yield_now().await;
+                run_events
+                    .lock()
+                    .expect("events mutex poisoned")
+                    .push(LifecycleEvent::TeardownFinished);
+                Ok(())
+            },
+        )
+        .await;
+
+        stopper.await.expect("stopper task panicked");
+        assert!(res.is_ok());
+
+        let recorded = events.lock().expect("events mutex poisoned").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                LifecycleEvent::State(ServiceLifecycleState::StartPending),
+                LifecycleEvent::State(ServiceLifecycleState::Running),
+                LifecycleEvent::State(ServiceLifecycleState::StopPending),
+                LifecycleEvent::TeardownFinished,
+                LifecycleEvent::State(ServiceLifecycleState::Stopped { exit_code: 0 }),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn test_run_service_lifecycle_reports_stopped_nonzero_on_bind_error() {
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let mut states = Vec::new();
         let res = run_service_lifecycle(
+            shutdown_rx,
             |state| states.push(state),
             || -> Result<()> { bail!("bind failed") },
             |()| async { Ok(()) },
@@ -444,8 +578,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_service_lifecycle_reports_stopped_nonzero_on_run_error() {
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let mut states = Vec::new();
         let res = run_service_lifecycle(
+            shutdown_rx,
             |state| states.push(state),
             || Ok(()),
             |()| async { bail!("runtime failed") },
@@ -458,7 +594,6 @@ mod tests {
             vec![
                 ServiceLifecycleState::StartPending,
                 ServiceLifecycleState::Running,
-                ServiceLifecycleState::StopPending,
                 ServiceLifecycleState::Stopped { exit_code: 1 },
             ]
         );
