@@ -79,7 +79,10 @@ files = [
     "docs/audit/11-traceability.md",
     "docs/audit/12-claude-validation.md",
     "docs/audit/13-evaluation.md",
+    "docs/audit/14-phase4-completeness.md",
+    "docs/audit/15-headless-greeter-research.md",
     "docs/audit/README.md",
+    "docs/headless-vkms-spike.md",
 ]
 
 [[components.registry]]
@@ -120,11 +123,16 @@ files = [
     "packaging/icons/perigee.icns",
     "packaging/icons/perigee.ico",
     "packaging/icons/perigee.png",
+    "packaging/linux/60-perigee-uinput.rules",
     "packaging/linux/AppRun",
     "packaging/linux/com.theinfomoose.Perigee.desktop",
     "packaging/linux/com.theinfomoose.Perigee.metainfo.xml",
     "packaging/linux/package-linux.sh",
+    "packaging/linux/perigee-capture-broker.service",
+    "packaging/linux/perigee-capture-broker.socket",
     "packaging/linux/perigee-host.service",
+    "packaging/linux/perigee-uinput.conf",
+    "packaging/linux/perigee.sysusers.conf",
     "packaging/macos/Info.plist",
     "packaging/macos/com.theinfomoose.perigee-host.plist",
     "packaging/macos/package-macos.sh",
@@ -174,9 +182,11 @@ files = [
     "crates/perigee-client/src/audio.rs",
     "crates/perigee-client/src/bridge.rs",
     "crates/perigee-client/src/connect.rs",
+    "crates/perigee-client/src/decode.rs",
     "crates/perigee-client/src/lib.rs",
     "crates/perigee-client/src/render.rs",
     "crates/perigee-client/src/session.rs",
+    "crates/perigee-client/src/window.rs",
 ]
 
 [[components.registry]]
@@ -192,7 +202,6 @@ files = [
     "crates/perigee-common/src/env.rs",
     "crates/perigee-common/src/lib.rs",
     "crates/perigee-common/src/models.rs",
-    "crates/perigee-common/src/vault.rs",
 ]
 
 [[components.registry]]
@@ -206,16 +215,25 @@ flags = []
 files = [
     "crates/perigee-host/Cargo.toml",
     "crates/perigee-host/src/audio.rs",
+    "crates/perigee-host/src/backends/broker.rs",
     "crates/perigee-host/src/backends/linux_capture.rs",
     "crates/perigee-host/src/backends/linux_input.rs",
     "crates/perigee-host/src/backends/macos.rs",
     "crates/perigee-host/src/backends/mod.rs",
+    "crates/perigee-host/src/backends/uinput.rs",
+    "crates/perigee-host/src/backends/wayland_dmabuf.rs",
+    "crates/perigee-host/src/backends/wayland_shm.rs",
     "crates/perigee-host/src/backends/windows.rs",
+    "crates/perigee-host/src/backends/worker.rs",
     "crates/perigee-host/src/daemon.rs",
     "crates/perigee-host/src/encoder.rs",
+    "crates/perigee-host/src/encoder_gst.rs",
+    "crates/perigee-host/src/headless.rs",
     "crates/perigee-host/src/host.rs",
     "crates/perigee-host/src/lib.rs",
     "crates/perigee-host/src/main.rs",
+    "crates/perigee-host/src/ppm.rs",
+    "crates/perigee-host/src/seat.rs",
 ]
 
 [[components.registry]]
@@ -229,10 +247,14 @@ flags = []
 files = [
     "crates/perigee-net/Cargo.toml",
     "crates/perigee-net/src/endpoint.rs",
+    "crates/perigee-net/src/fsutil.rs",
+    "crates/perigee-net/src/identity.rs",
     "crates/perigee-net/src/lib.rs",
     "crates/perigee-net/src/manager.rs",
     "crates/perigee-net/src/metrics.rs",
+    "crates/perigee-net/src/pairing.rs",
     "crates/perigee-net/src/socket.rs",
+    "crates/perigee-net/src/trust.rs",
     "crates/perigee-net/tests/quic_tests.rs",
 ]
 
@@ -277,26 +299,10 @@ component_type = "build_scripts"
 tech_stack = ["shell"]
 tags = []
 flags = []
-files = ["scripts/validate-step.sh"]
-
-[[components.registry]]
-id = "simply_transfer_core"
-name = "simply-transfer-core"
-relative_path = "vendor/ST_Rust_Age/simply-transfer-core"
-component_type = "rust_crate"
-tech_stack = ["rust"]
-tags = []
-flags = []
 files = [
-    "vendor/ST_Rust_Age/simply-transfer-core/Cargo.toml",
-    "vendor/ST_Rust_Age/simply-transfer-core/src/engine.rs",
-    "vendor/ST_Rust_Age/simply-transfer-core/src/firewall.rs",
-    "vendor/ST_Rust_Age/simply-transfer-core/src/lib.rs",
-    "vendor/ST_Rust_Age/simply-transfer-core/src/registry.rs",
-    "vendor/ST_Rust_Age/simply-transfer-core/src/russh_client.rs",
-    "vendor/ST_Rust_Age/simply-transfer-core/src/russh_server.rs",
-    "vendor/ST_Rust_Age/simply-transfer-core/src/ssh.rs",
-    "vendor/ST_Rust_Age/simply-transfer-core/src/ssh_server.rs",
+    "scripts/neon-dispatch",
+    "scripts/phased-step.sh",
+    "scripts/validate-step.sh",
 ]
 
 [[components.registry]]
@@ -313,6 +319,25 @@ files = [
     "vendor/ST_Rust_Age/simply-transfer-crypto/src/keys.rs",
     "vendor/ST_Rust_Age/simply-transfer-crypto/src/lib.rs",
     "vendor/ST_Rust_Age/simply-transfer-crypto/src/token.rs",
+]
+
+[[components.registry]]
+id = "simply_transfer_link"
+name = "simply-transfer-link"
+relative_path = "vendor/ST_Rust_Age/simply-transfer-link"
+component_type = "rust_crate"
+tech_stack = ["rust"]
+tags = []
+flags = []
+files = [
+    "vendor/ST_Rust_Age/simply-transfer-link/Cargo.toml",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/client.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/data.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/lib.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/paths.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/protocol.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/server.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/trust.rs",
 ]
 
 [[components.registry]]

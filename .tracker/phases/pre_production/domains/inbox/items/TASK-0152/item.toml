@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0152"
 type = "task"
 title = "Set FD_CLOEXEC on systemd-activated broker listener FD 3 and add unit tests for FD adoption and MAX_BROKER_CONCURRENT_WORKERS saturation (BUG-0045, TASK-0151)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-11-25T05:25:52Z"
-updated_at = "2026-11-25T05:25:52Z"
+updated_at = "2026-12-01T02:55:29Z"
 source_ref = "STEP 10BA"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0152@2026-12-01T02:52:16Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-01"
+commit = "a879907"
+summary = "STEP 10BA: Set `FD_CLOEXEC` on systemd-activated broker FD 3 and add broker concurrency/adoption tests (phased check PASS)"
