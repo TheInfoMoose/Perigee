@@ -1,9 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
+<!--
+  Provision the _perigee system account and /Library/Application Support/Perigee
+  (mode 0700, owned by _perigee:_perigee) before loading this daemon.
+  When running `perigee-host trust add`, set the config-dir option (or
+  PERIGEE_CONFIG_DIR) to "/Library/Application Support/Perigee".
+-->
 <dict>
     <key>Label</key>
     <string>com.theinfomoose.perigee-host</string>
+    <key>UserName</key>
+    <string>_perigee</string>
+    <key>GroupName</key>
+    <string>_perigee</string>
     <key>ProgramArguments</key>
     <array>
         <string>/Applications/Perigee.app/Contents/MacOS/perigee-host</string>
@@ -12,6 +22,8 @@
     <dict>
         <key>PERIGEE_BIND_ADDR</key>
         <string>127.0.0.1:4433</string>
+        <key>PERIGEE_CONFIG_DIR</key>
+        <string>/Library/Application Support/Perigee</string>
     </dict>
     <key>KeepAlive</key>
     <true/>

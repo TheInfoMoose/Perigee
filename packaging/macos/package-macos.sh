@@ -35,6 +35,7 @@ mkdir -p "${STAGE_TAR}/bin" "${STAGE_TAR}/share/launchd"
 
 install -m 0755 "${BIN_DIR}/perigee-ui" "${STAGE_TAR}/bin/perigee-ui"
 install -m 0755 "${BIN_DIR}/perigee-host" "${STAGE_TAR}/bin/perigee-host"
+install -m 0755 "${BIN_DIR}/perigee" "${STAGE_TAR}/bin/perigee"
 install -m 0644 "packaging/macos/com.theinfomoose.perigee-host.plist" "${STAGE_TAR}/share/launchd/"
 install -m 0644 "README.md" "${STAGE_TAR}/README.md"
 install -m 0644 "LICENSE" "${STAGE_TAR}/LICENSE"
@@ -52,6 +53,7 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 install -m 0755 "${BIN_DIR}/perigee-ui" "${APP_BUNDLE}/Contents/MacOS/perigee-ui"
 install -m 0755 "${BIN_DIR}/perigee-host" "${APP_BUNDLE}/Contents/MacOS/perigee-host"
+install -m 0755 "${BIN_DIR}/perigee" "${APP_BUNDLE}/Contents/MacOS/perigee"
 install -m 0644 "packaging/macos/com.theinfomoose.perigee-host.plist" "${APP_BUNDLE}/Contents/Resources/"
 sed "s/__VERSION__/${VERSION}/g" "packaging/macos/Info.plist" > "${APP_BUNDLE}/Contents/Info.plist"
 
