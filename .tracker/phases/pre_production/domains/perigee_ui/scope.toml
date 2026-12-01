@@ -49,6 +49,6 @@ created_at = "2026-12-01T12:00:33Z"
 [[items.tasks]]
 id = "TASK-0160"
 title = "Wire SettingsSection::Trust view and Message handlers in perigee-ui (FEAT-0003)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-01T12:00:33Z"
