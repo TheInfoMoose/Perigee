@@ -183,6 +183,6 @@ created_at = "2026-12-01T04:14:19Z"
 [[items.tasks]]
 id = "TASK-0156"
 title = 'Add non-root NT AUTHORITY\LocalService ServiceInstall with explicit --config-dir to Windows WiX installer (BUG-0010), and ship perigee.exe CLI in .zip and .msi (TASK-0067)'
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-01T04:14:19Z"

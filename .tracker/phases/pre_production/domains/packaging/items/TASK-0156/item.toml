@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0156"
 type = "task"
 title = 'Add non-root NT AUTHORITY\LocalService ServiceInstall with explicit --config-dir to Windows WiX installer (BUG-0010), and ship perigee.exe CLI in .zip and .msi (TASK-0067)'
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "packaging"
 created_at = "2026-12-01T04:14:19Z"
-updated_at = "2026-12-01T04:14:19Z"
+updated_at = "2026-12-01T04:28:30Z"
 source_ref = "STEP 11C"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 2
 iteration_count = 1
+last_timer_session = "TASK-0156@2026-12-01T04:26:28Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-01"
+commit = "0a2213f"
+summary = "STEP 11C: Add non-root `ServiceInstall` with explicit config dir to Windows WiX installer and ship `perigee.exe` CLI (phased check PASS)"
