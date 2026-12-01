@@ -14,6 +14,25 @@ use crate::{Message, PerigeeApp, TrustListKind};
 
 const TRUST_TEXT_MAX_CHARS: usize = 32;
 
+fn trust_drawer_content_inner_width(viewport_width: u32) -> f32 {
+    let vw = if viewport_width == 0 {
+        1440.0
+    } else {
+        viewport_width as f32
+    };
+    let drawer_w = 540.0_f32.min((vw - 24.0).max(200.0));
+    let nav_w = 200.0_f32.min(vw);
+    let min_content_w = 180.0_f32.min(vw);
+    let content_w = (drawer_w - 32.0 - 12.0 - nav_w).max(min_content_w);
+    (content_w - 28.0).max(0.0)
+}
+
+fn trust_text_max_chars(viewport_width: u32, font_size: u16) -> usize {
+    let inner_width = trust_drawer_content_inner_width(viewport_width);
+    let char_width = f32::from(font_size.max(1)) * 0.56;
+    ((inner_width / char_width).floor() as usize).clamp(1, TRUST_TEXT_MAX_CHARS)
+}
+
 fn wrap_text_lines(value: &str, max_chars: usize) -> Vec<String> {
     let limit = max_chars.max(1);
     let mut lines = Vec::new();
@@ -197,7 +216,7 @@ impl PerigeeApp {
                     .as_deref()
                     .unwrap_or("Not loaded"),
                 12,
-                TRUST_TEXT_MAX_CHARS,
+                trust_text_max_chars(self.core.window_width, 12),
             ),
             divider(),
             // List switcher (Known Hosts / Trusted Clients)
@@ -228,8 +247,16 @@ impl PerigeeApp {
                 items.push(column(
                     4,
                     vec![
-                        wrapped_text(&entry.label, 13, TRUST_TEXT_MAX_CHARS),
-                        wrapped_text(&entry.key_hex, 11, TRUST_TEXT_MAX_CHARS),
+                        wrapped_text(
+                            &entry.label,
+                            13,
+                            trust_text_max_chars(self.core.window_width, 13),
+                        ),
+                        wrapped_text(
+                            &entry.key_hex,
+                            11,
+                            trust_text_max_chars(self.core.window_width, 11),
+                        ),
                         button("Remove")
                             .on_press(Message::RemoveTrustedEntry {
                                 list: self.trust_state.active_list,
@@ -273,10 +300,18 @@ impl PerigeeApp {
 
         // Status and error feedback
         if let Some(ref status) = self.trust_state.status_message {
-            items.push(wrapped_text(status, 12, TRUST_TEXT_MAX_CHARS));
+            items.push(wrapped_text(
+                status,
+                12,
+                trust_text_max_chars(self.core.window_width, 12),
+            ));
         }
         if let Some(ref error) = self.trust_state.error_message {
-            items.push(wrapped_text(error, 12, TRUST_TEXT_MAX_CHARS));
+            items.push(wrapped_text(
+                error,
+                12,
+                trust_text_max_chars(self.core.window_width, 12),
+            ));
         }
 
         column(8, items)
@@ -902,6 +937,111 @@ mod tests {
                 .any(|entry| entry.label == "192.0.2.30:4433" && entry.key_hex == external_key_hex),
             "reopening settings drawer onto Trust section should reload known_hosts from disk"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_trust_text_max_chars_adapts_below_529px_and_caps_at_32() {
+        assert_eq!(trust_text_max_chars(0, 13), 32);
+        assert_eq!(trust_text_max_chars(800, 13), 32);
+        assert_eq!(trust_text_max_chars(1440, 12), 32);
+
+        for viewport_width in [480u32, 448u32] {
+            let inner_width = trust_drawer_content_inner_width(viewport_width);
+            for size in [13u16, 12u16, 11u16] {
+                let count = trust_text_max_chars(viewport_width, size);
+                assert!(
+                    (1..TRUST_TEXT_MAX_CHARS).contains(&count),
+                    "expected wrapped char limit at {viewport_width}px size {size} to be in 1..32, got {count}"
+                );
+                assert!(
+                    (count as f32) * f32::from(size) * 0.56 <= inner_width,
+                    "expected {count} chars at size {size} to fit inner_width={inner_width} at {viewport_width}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_settings_trust_wrapped_text_fits_below_529px_viewport() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "perigee-ui-drawer-trust-below-529-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp trust dir");
+
+        let (mut app, _) = PerigeeApp::new(Core::new());
+        app.session_controller.set_config_dir(&temp_dir);
+
+        let _ = app.update(Message::OpenSettingsDrawer);
+        let _ = app.update(Message::SelectSettingsSection(SettingsSection::Trust));
+        let _ = app.update(Message::UpdateTrustLabelInput(String::from(
+            "workstation-very-long-hostname.example.com:4433",
+        )));
+        let _ = app.update(Message::UpdateTrustKeyInput("ef".repeat(32)));
+        let _ = app.update(Message::AddTrustedEntry);
+
+        let long_feedback =
+            String::from("Trust store updated for workstation-very-long-hostname.example.com:4433");
+        app.trust_state.status_message = Some(long_feedback.clone());
+        app.trust_state.error_message = Some(long_feedback);
+
+        for width in [480u32, 448u32] {
+            let _ = app.update(Message::WindowResized(width, 600));
+            let scene = app.view_settings_drawer().layout_scene(width as f32, 600.0);
+
+            let content = scene
+                .boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
+                .expect("missing perigee-drawer-content in narrow Trust layout");
+            let scrollable = scene
+                .boxes
+                .iter()
+                .find(|b| {
+                    b.id > content.id && matches!(&b.node, cosmic::WidgetNode::Scrollable { .. })
+                })
+                .expect("missing WidgetNode::Scrollable inside perigee-drawer-content");
+            let close_btn = scene
+                .boxes
+                .iter()
+                .find(|b| {
+                    b.id > scrollable.id
+                        && matches!(
+                            &b.node,
+                            cosmic::WidgetNode::Button { label, .. } if label == "Close"
+                        )
+                })
+                .expect("missing Close button after Trust scrollable");
+
+            let text_boxes: Vec<_> = scene
+                .boxes
+                .iter()
+                .filter(|b| {
+                    b.id > scrollable.id
+                        && b.id < close_btn.id
+                        && matches!(&b.node, cosmic::WidgetNode::Text { .. })
+                })
+                .collect();
+            assert!(
+                !text_boxes.is_empty(),
+                "expected WidgetNode::Text boxes inside Trust scrollable at {width}x600"
+            );
+
+            for b in text_boxes {
+                assert!(
+                    b.x >= content.x - 0.5 && b.x + b.width <= content.x + content.width + 0.5,
+                    "text box id={} node={:?} overflows perigee-drawer-content at {width}x600: box=({}, w={}) content=({}, w={})",
+                    b.id,
+                    b.node,
+                    b.x,
+                    b.width,
+                    content.x,
+                    content.width
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
