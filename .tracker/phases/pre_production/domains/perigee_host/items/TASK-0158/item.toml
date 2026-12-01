@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0158"
+type = "task"
+title = "Implement Windows Service Control Manager (SCM) integration with console fallback in perigee-host (BUG-0047)"
+status = "open"
+severity = "medium"
+scope_ref = "perigee_host"
+created_at = "2026-12-01T12:00:33Z"
+updated_at = "2026-12-01T12:00:33Z"
+source_ref = "STEP 11BB"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
