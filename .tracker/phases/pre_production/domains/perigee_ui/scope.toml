@@ -39,9 +39,23 @@ created_at = "2026-12-01T12:27:56Z"
 [[items.bugs]]
 id = "BUG-0055"
 title = "Fixed TRUST_TEXT_MAX_CHARS=32 overflows perigee-drawer-content on viewports narrower than 529px"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-01T14:12:05Z"
+
+[[items.bugs]]
+id = "BUG-0056"
+title = "Unwrapped Settings/Help drawer headers and Trust Node Identity row overflow perigee-drawer-content on narrow viewports"
+status = "pending"
+severity = "low"
+created_at = "2026-12-01T22:33:23Z"
+
+[[items.bugs]]
+id = "BUG-0058"
+title = "test_settings_trust_wrapped_text_fits_below_529px_viewport checks outer drawer width instead of inner padded width"
+status = "pending"
+severity = "low"
+created_at = "2026-12-01T22:33:29Z"
 
 [[items.features]]
 id = "FEAT-0003"

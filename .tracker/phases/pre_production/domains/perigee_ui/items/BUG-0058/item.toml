@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0058"
+type = "bug"
+title = "test_settings_trust_wrapped_text_fits_below_529px_viewport checks outer drawer width instead of inner padded width"
+status = "pending"
+severity = "low"
+scope_ref = "perigee_ui"
+created_at = "2026-12-01T22:33:29Z"
+updated_at = "2026-12-01T22:33:49Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
