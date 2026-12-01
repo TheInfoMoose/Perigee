@@ -144,34 +144,77 @@ impl TrustUiState {
         Ok(())
     }
 
-    /// Removes `key_hex` from `list` in `dir`, updates status/error messages, and reloads
+    /// Removes an entry from `list` in `dir`, updates status/error messages, and reloads
     /// from `dir`.
-    pub fn remove_entry(&mut self, dir: &Path, list: TrustListKind, key_hex: &str) -> Result<bool> {
-        let key = match node_key_from_hex(key_hex) {
-            Ok(key) => key,
-            Err(err) => {
-                self.error_message = Some(format!("Invalid node key: {err:#}"));
-                self.status_message = None;
-                return Err(err);
-            }
-        };
+    ///
+    /// For [`TrustListKind::KnownHosts`], removal matches by `label` via
+    /// [`TrustedKeys::remove_label`] so sibling labels pinned to the same host key are preserved.
+    /// For [`TrustListKind::TrustedClients`], removal matches by `key_hex` via
+    /// [`TrustedKeys::remove`].
+    pub fn remove_entry(
+        &mut self,
+        dir: &Path,
+        list: TrustListKind,
+        label: &str,
+        key_hex: &str,
+    ) -> Result<bool> {
+        let removed = match list {
+            TrustListKind::KnownHosts => {
+                let trimmed_label = label.trim();
+                if trimmed_label.is_empty() {
+                    let msg = String::from("Trust label must be non-empty.");
+                    self.error_message = Some(msg.clone());
+                    self.status_message = None;
+                    return Err(anyhow!(msg));
+                }
 
-        let path = dir.join(list.file_name());
-        let store = match TrustedKeys::load(&path) {
-            Ok(store) => store,
-            Err(err) => {
-                self.error_message = Some(format!("{err:#}"));
-                self.status_message = None;
-                return Err(err);
-            }
-        };
+                let path = dir.join(list.file_name());
+                let store = match TrustedKeys::load(&path) {
+                    Ok(store) => store,
+                    Err(err) => {
+                        self.error_message = Some(format!("{err:#}"));
+                        self.status_message = None;
+                        return Err(err);
+                    }
+                };
 
-        let removed = match store.remove(&key) {
-            Ok(removed) => removed,
-            Err(err) => {
-                self.error_message = Some(format!("{err:#}"));
-                self.status_message = None;
-                return Err(err);
+                match store.remove_label(trimmed_label) {
+                    Ok(removed) => removed,
+                    Err(err) => {
+                        self.error_message = Some(format!("{err:#}"));
+                        self.status_message = None;
+                        return Err(err);
+                    }
+                }
+            }
+            TrustListKind::TrustedClients => {
+                let key = match node_key_from_hex(key_hex) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        self.error_message = Some(format!("Invalid node key: {err:#}"));
+                        self.status_message = None;
+                        return Err(err);
+                    }
+                };
+
+                let path = dir.join(list.file_name());
+                let store = match TrustedKeys::load(&path) {
+                    Ok(store) => store,
+                    Err(err) => {
+                        self.error_message = Some(format!("{err:#}"));
+                        self.status_message = None;
+                        return Err(err);
+                    }
+                };
+
+                match store.remove(&key) {
+                    Ok(removed) => removed,
+                    Err(err) => {
+                        self.error_message = Some(format!("{err:#}"));
+                        self.status_message = None;
+                        return Err(err);
+                    }
+                }
             }
         };
 
@@ -273,7 +316,7 @@ mod tests {
         assert!(fresh.error_message.is_none());
 
         let removed = fresh
-            .remove_entry(&dir, TrustListKind::KnownHosts, &key_hex)
+            .remove_entry(&dir, TrustListKind::KnownHosts, "192.0.2.10:4433", &key_hex)
             .expect("remove_entry should succeed");
         assert!(removed);
         assert!(fresh.known_hosts.is_empty());
@@ -344,6 +387,46 @@ mod tests {
         assert_eq!(on_disk.entries().len(), 1);
         assert_eq!(on_disk.entries()[0].label, "testuser-laptop");
         assert_eq!(node_key_to_hex(&on_disk.entries()[0].key), valid_key);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trust_ui_state_remove_known_host_preserves_sibling_label_with_same_key() {
+        let dir = temp_trust_dir("known-host-sibling-label");
+        let key_hex = "ab".repeat(32);
+        let mut state = TrustUiState::default();
+        state.reload(&dir);
+        state.active_list = TrustListKind::KnownHosts;
+
+        state.label_input = String::from("192.0.2.10:4433");
+        state.key_input = key_hex.clone();
+        state.add_entry(&dir).expect("first pin should succeed");
+
+        state.label_input = String::from("192.0.2.11:4433");
+        state.key_input = key_hex.clone();
+        state.add_entry(&dir).expect("second pin should succeed");
+
+        assert_eq!(state.known_hosts.len(), 2);
+
+        let removed = state
+            .remove_entry(&dir, TrustListKind::KnownHosts, "192.0.2.10:4433", &key_hex)
+            .expect("remove_entry should succeed");
+        assert!(removed);
+        assert!(state.error_message.is_none());
+        assert_eq!(
+            state.known_hosts,
+            vec![TrustEntryView {
+                label: String::from("192.0.2.11:4433"),
+                key_hex: key_hex.clone(),
+            }]
+        );
+
+        let on_disk = TrustedKeys::load(dir.join(KNOWN_HOSTS_FILE_NAME))
+            .expect("known_hosts should reload cleanly");
+        assert_eq!(on_disk.entries().len(), 1);
+        assert_eq!(on_disk.entries()[0].label, "192.0.2.11:4433");
+        assert_eq!(node_key_to_hex(&on_disk.entries()[0].key), key_hex);
 
         let _ = fs::remove_dir_all(&dir);
     }

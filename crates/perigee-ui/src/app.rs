@@ -121,6 +121,7 @@ pub enum Message {
     AddTrustedEntry,
     RemoveTrustedEntry {
         list: TrustListKind,
+        label: String,
         key_hex: String,
     },
     OpenDiagnosticsDrawer,
@@ -590,6 +591,14 @@ impl PerigeeApp {
             }
             Message::OpenSettingsDrawer => {
                 self.settings_drawer_open = true;
+                if self.active_settings_section == SettingsSection::Trust {
+                    match self.session_controller.config_dir() {
+                        Ok(dir) => self.trust_state.reload(&dir),
+                        Err(err) => {
+                            self.trust_state.error_message = Some(format!("{err:#}"));
+                        }
+                    }
+                }
             }
             Message::CloseSettingsDrawer => {
                 self.settings_drawer_open = false;
@@ -629,16 +638,18 @@ impl PerigeeApp {
                     self.trust_state.error_message = Some(format!("{err:#}"));
                 }
             },
-            Message::RemoveTrustedEntry { list, key_hex } => {
-                match self.session_controller.config_dir() {
-                    Ok(dir) => {
-                        let _ = self.trust_state.remove_entry(&dir, list, &key_hex);
-                    }
-                    Err(err) => {
-                        self.trust_state.error_message = Some(format!("{err:#}"));
-                    }
+            Message::RemoveTrustedEntry {
+                list,
+                label,
+                key_hex,
+            } => match self.session_controller.config_dir() {
+                Ok(dir) => {
+                    let _ = self.trust_state.remove_entry(&dir, list, &label, &key_hex);
                 }
-            }
+                Err(err) => {
+                    self.trust_state.error_message = Some(format!("{err:#}"));
+                }
+            },
             Message::OpenDiagnosticsDrawer => {
                 self.diagnostics_drawer_open = true;
             }

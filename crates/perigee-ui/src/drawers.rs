@@ -194,6 +194,7 @@ impl PerigeeApp {
                         button("Remove")
                             .on_press(Message::RemoveTrustedEntry {
                                 list: self.trust_state.active_list,
+                                label: entry.label.clone(),
                                 key_hex: entry.key_hex.clone(),
                             })
                             .into(),
@@ -616,6 +617,7 @@ mod tests {
         // Remove the trusted client entry and verify it disappears
         let _ = app.update(Message::RemoveTrustedEntry {
             list: TrustListKind::TrustedClients,
+            label: String::from("testuser-desktop"),
             key_hex: client_key.clone(),
         });
 
@@ -685,6 +687,46 @@ mod tests {
             content.y,
             content.width,
             content.height
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_open_settings_drawer_reloads_trust_state_when_trust_active() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "perigee-ui-drawer-trust-reopen-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp trust dir");
+
+        let (mut app, _) = PerigeeApp::new(Core::new());
+        app.session_controller.set_config_dir(&temp_dir);
+
+        let _ = app.update(Message::OpenSettingsDrawer);
+        let _ = app.update(Message::SelectSettingsSection(SettingsSection::Trust));
+        assert!(app.trust_state.known_hosts.is_empty());
+
+        let _ = app.update(Message::CloseSettingsDrawer);
+
+        let external_key_hex = "ef".repeat(32);
+        let external_key = perigee_net::node_key_from_hex(&external_key_hex)
+            .expect("valid test hex key should parse");
+        let store =
+            perigee_net::TrustedKeys::load(temp_dir.join(perigee_net::KNOWN_HOSTS_FILE_NAME))
+                .expect("known_hosts should load cleanly");
+        store
+            .pin(external_key, "192.0.2.30:4433")
+            .expect("external pin should persist");
+
+        let _ = app.update(Message::OpenSettingsDrawer);
+        assert!(app.settings_drawer_open);
+        assert!(
+            app.trust_state
+                .known_hosts
+                .iter()
+                .any(|entry| entry.label == "192.0.2.30:4433" && entry.key_hex == external_key_hex),
+            "reopening settings drawer onto Trust section should reload known_hosts from disk"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
