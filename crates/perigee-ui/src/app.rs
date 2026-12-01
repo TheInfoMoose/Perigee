@@ -18,7 +18,7 @@ use perigee_protocol::WireMessage;
 
 use crate::{
     AddDesktopModalState, AddDesktopModalTab, HelpSection, SessionConnectOutcome, SettingsSection,
-    UiSessionController, VpnAdapterBinding,
+    TrustListKind, TrustUiState, UiSessionController, VpnAdapterBinding,
 };
 
 /// Symbolic theme-adaptive icon identifier used in the application header bar.
@@ -73,6 +73,7 @@ pub struct PerigeeApp {
     pub add_modal_state: AddDesktopModalState,
     pub settings_drawer_open: bool,
     pub active_settings_section: SettingsSection,
+    pub trust_state: TrustUiState,
     pub diagnostics_drawer_open: bool,
     pub active_help_section: HelpSection,
     pub persistence_config: Option<cosmic_config::Config>,
@@ -113,6 +114,15 @@ pub enum Message {
     OpenSettingsDrawer,
     CloseSettingsDrawer,
     SelectSettingsSection(SettingsSection),
+    RefreshTrustState,
+    SelectTrustList(TrustListKind),
+    UpdateTrustLabelInput(String),
+    UpdateTrustKeyInput(String),
+    AddTrustedEntry,
+    RemoveTrustedEntry {
+        list: TrustListKind,
+        key_hex: String,
+    },
     OpenDiagnosticsDrawer,
     CloseDiagnosticsDrawer,
     SelectHelpSection(HelpSection),
@@ -239,6 +249,7 @@ impl PerigeeApp {
             add_modal_state: AddDesktopModalState::default(),
             settings_drawer_open: false,
             active_settings_section: SettingsSection::General,
+            trust_state: TrustUiState::default(),
             diagnostics_drawer_open: false,
             active_help_section: HelpSection::Documentation,
             persistence_config: None,
@@ -585,6 +596,48 @@ impl PerigeeApp {
             }
             Message::SelectSettingsSection(sec) => {
                 self.active_settings_section = sec;
+                if sec == SettingsSection::Trust {
+                    match self.session_controller.config_dir() {
+                        Ok(dir) => self.trust_state.reload(&dir),
+                        Err(err) => {
+                            self.trust_state.error_message = Some(format!("{err:#}"));
+                        }
+                    }
+                }
+            }
+            Message::RefreshTrustState => match self.session_controller.config_dir() {
+                Ok(dir) => self.trust_state.reload(&dir),
+                Err(err) => {
+                    self.trust_state.error_message = Some(format!("{err:#}"));
+                }
+            },
+            Message::SelectTrustList(list) => {
+                self.trust_state.active_list = list;
+                self.trust_state.error_message = None;
+            }
+            Message::UpdateTrustLabelInput(label) => {
+                self.trust_state.label_input = label;
+            }
+            Message::UpdateTrustKeyInput(key) => {
+                self.trust_state.key_input = key;
+            }
+            Message::AddTrustedEntry => match self.session_controller.config_dir() {
+                Ok(dir) => {
+                    let _ = self.trust_state.add_entry(&dir);
+                }
+                Err(err) => {
+                    self.trust_state.error_message = Some(format!("{err:#}"));
+                }
+            },
+            Message::RemoveTrustedEntry { list, key_hex } => {
+                match self.session_controller.config_dir() {
+                    Ok(dir) => {
+                        let _ = self.trust_state.remove_entry(&dir, list, &key_hex);
+                    }
+                    Err(err) => {
+                        self.trust_state.error_message = Some(format!("{err:#}"));
+                    }
+                }
             }
             Message::OpenDiagnosticsDrawer => {
                 self.diagnostics_drawer_open = true;

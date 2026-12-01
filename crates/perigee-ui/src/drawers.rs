@@ -5,9 +5,11 @@
 //! bottom-right Help menu from the visual layout mockup.
 
 use cosmic::Element;
-use cosmic::widget::{button, column, container, divider, nav_button, row, text};
+use cosmic::widget::{
+    button, column, container, divider, nav_button, row, segmented_button, text, text_input,
+};
 
-use crate::{Message, PerigeeApp};
+use crate::{Message, PerigeeApp, TrustListKind};
 
 /// Settings Drawer Section (matching Mockup top-right Settings menu)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,6 +21,7 @@ pub enum SettingsSection {
     Groups,
     Profiles,
     Vpn,
+    Trust,
 }
 
 impl SettingsSection {
@@ -31,6 +34,7 @@ impl SettingsSection {
             Self::Groups => "Groups",
             Self::Profiles => "Profiles",
             Self::Vpn => "VPN",
+            Self::Trust => "Trust & Identity",
         }
     }
 
@@ -43,6 +47,7 @@ impl SettingsSection {
             Self::Groups => "user-bookmarks-symbolic",
             Self::Profiles => "avatar-default-symbolic",
             Self::Vpn => "network-vpn-symbolic",
+            Self::Trust => "security-high-symbolic",
         }
     }
 }
@@ -80,7 +85,7 @@ impl HelpSection {
 }
 
 impl PerigeeApp {
-    /// Settings Context Drawer (`General`, `Keyboard`, `Resolution | Scaling`, `Groups`, `Profiles`, `VPN`)
+    /// Settings Context Drawer (`General`, `Keyboard`, `Resolution | Scaling`, `Groups`, `Profiles`, `VPN`, `Trust & Identity`)
     /// rendered as a two-pane split overlay (`perigee-drawer-nav` on the left with symbolic icons and
     /// `perigee-drawer-content` on the right).
     pub fn view_settings_drawer(&self) -> Element<'_, Message> {
@@ -91,6 +96,7 @@ impl PerigeeApp {
             SettingsSection::Groups,
             SettingsSection::Profiles,
             SettingsSection::Vpn,
+            SettingsSection::Trust,
         ]
         .into_iter()
         .map(|sec| {
@@ -104,29 +110,122 @@ impl PerigeeApp {
 
         let nav_pane = container(cosmic::CLASS_DRAWER_NAV, column(6, nav_items));
 
-        let detail_pane = container(
-            cosmic::CLASS_DRAWER_CONTENT,
-            column(
-                10,
-                vec![
-                    text(format!(
-                        "Settings: {}",
-                        self.active_settings_section.label()
-                    ))
-                    .size(16)
-                    .into(),
-                    divider(),
-                    button("Close")
-                        .on_press(Message::CloseSettingsDrawer)
-                        .into(),
-                ],
-            ),
+        let mut detail_items: Vec<Element<'_, Message>> = vec![
+            text(format!(
+                "Settings: {}",
+                self.active_settings_section.label()
+            ))
+            .size(16)
+            .into(),
+            divider(),
+        ];
+
+        if self.active_settings_section == SettingsSection::Trust {
+            detail_items.push(self.view_trust_settings_panel());
+        }
+
+        detail_items.push(
+            button("Close")
+                .on_press(Message::CloseSettingsDrawer)
+                .into(),
         );
+
+        let detail_pane = container(cosmic::CLASS_DRAWER_CONTENT, column(10, detail_items));
 
         container(
             cosmic::CLASS_SETTINGS_DRAWER,
             row(12, vec![nav_pane, detail_pane]),
         )
+    }
+
+    fn view_trust_settings_panel(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = vec![
+            // Local node identity header and public key
+            row(
+                8,
+                vec![
+                    text("Node Identity").size(14).into(),
+                    button("Refresh")
+                        .on_press(Message::RefreshTrustState)
+                        .into(),
+                ],
+            ),
+            text(
+                self.trust_state
+                    .node_key_hex
+                    .as_deref()
+                    .unwrap_or("Not loaded"),
+            )
+            .size(12)
+            .into(),
+            divider(),
+            // List switcher (Known Hosts / Trusted Clients)
+            row(
+                6,
+                vec![
+                    segmented_button("Known Hosts")
+                        .selected(self.trust_state.active_list == TrustListKind::KnownHosts)
+                        .on_press(Message::SelectTrustList(TrustListKind::KnownHosts))
+                        .into(),
+                    segmented_button("Trusted Clients")
+                        .selected(self.trust_state.active_list == TrustListKind::TrustedClients)
+                        .on_press(Message::SelectTrustList(TrustListKind::TrustedClients))
+                        .into(),
+                ],
+            ),
+        ];
+
+        // Active trust list entries
+        let active_entries = self.trust_state.active_entries();
+        if active_entries.is_empty() {
+            items.push(text("No trusted entries").size(13).into());
+        } else {
+            for entry in active_entries {
+                items.push(row(
+                    8,
+                    vec![
+                        column(
+                            2,
+                            vec![
+                                text(entry.label.clone()).size(13).into(),
+                                text(entry.key_hex.clone()).size(11).into(),
+                            ],
+                        ),
+                        button("Remove")
+                            .on_press(Message::RemoveTrustedEntry {
+                                list: self.trust_state.active_list,
+                                key_hex: entry.key_hex.clone(),
+                            })
+                            .into(),
+                    ],
+                ));
+            }
+        }
+
+        items.push(divider());
+
+        // Add new trust entry form
+        items.push(
+            text_input("Host address or label", &self.trust_state.label_input)
+                .on_input(Message::UpdateTrustLabelInput)
+                .into(),
+        );
+        items.push(
+            text_input("64-char hex public key", &self.trust_state.key_input)
+                .on_input(Message::UpdateTrustKeyInput)
+                .into(),
+        );
+        items.push(button("Add").on_press(Message::AddTrustedEntry).into());
+
+        // Status and error feedback
+        if let Some(ref status) = self.trust_state.status_message {
+            items.push(text(status.clone()).size(12).into());
+        }
+        if let Some(ref error) = self.trust_state.error_message {
+            items.push(text(error.clone()).size(12).into());
+        }
+
+        column(8, items)
     }
 
     /// Help / Diagnostics Drawer (`Documentation`, `Troubleshooting`, `Report Bug`, `Feature Request`)
@@ -444,5 +543,150 @@ mod tests {
             })
             .expect("missing active Documentation NavRow button in view_help_drawer");
         assert!(doc_nav_btn.x >= help_nav.x);
+    }
+
+    #[test]
+    fn test_settings_trust_section_shows_identity_and_manages_entries() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("perigee-ui-drawer-trust-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp trust dir");
+
+        let (mut app, _) = PerigeeApp::new(Core::new());
+        app.session_controller.set_config_dir(&temp_dir);
+
+        // Open settings drawer and select Trust & Identity
+        let _ = app.update(Message::OpenSettingsDrawer);
+        let _ = app.update(Message::SelectSettingsSection(SettingsSection::Trust));
+        assert_eq!(app.active_settings_section, SettingsSection::Trust);
+
+        let node_key_hex = app
+            .trust_state
+            .node_key_hex
+            .clone()
+            .expect("node_key_hex should be loaded on selecting Trust");
+        assert_eq!(node_key_hex.len(), 64);
+
+        let initial_texts = Application::view(&app).collect_text();
+        assert!(
+            initial_texts
+                .iter()
+                .any(|t| t == "Settings: Trust & Identity"),
+            "missing Settings: Trust & Identity header"
+        );
+        assert!(
+            initial_texts.iter().any(|t| t == "Node Identity"),
+            "missing Node Identity label"
+        );
+        assert!(
+            initial_texts.iter().any(|t| t == &node_key_hex),
+            "missing generated 64-hex node_key_hex in rendered view"
+        );
+
+        // Add a known_hosts entry and verify it renders and persists
+        let known_host_key = "ab".repeat(32);
+        let _ = app.update(Message::UpdateTrustLabelInput(String::from(
+            "192.0.2.20:4433",
+        )));
+        let _ = app.update(Message::UpdateTrustKeyInput(known_host_key.clone()));
+        let _ = app.update(Message::AddTrustedEntry);
+
+        let after_add_host = Application::view(&app).collect_text();
+        assert!(after_add_host.iter().any(|t| t == "192.0.2.20:4433"));
+        assert!(after_add_host.iter().any(|t| t == &known_host_key));
+
+        let persisted_hosts =
+            perigee_net::TrustedKeys::load(temp_dir.join(perigee_net::KNOWN_HOSTS_FILE_NAME))
+                .expect("known_hosts should persist cleanly");
+        assert_eq!(persisted_hosts.entries().len(), 1);
+        assert_eq!(persisted_hosts.entries()[0].label, "192.0.2.20:4433");
+
+        // Switch to TrustedClients, add "testuser-desktop", and verify it renders
+        let client_key = "cd".repeat(32);
+        let _ = app.update(Message::SelectTrustList(TrustListKind::TrustedClients));
+        let _ = app.update(Message::UpdateTrustLabelInput(String::from(
+            "testuser-desktop",
+        )));
+        let _ = app.update(Message::UpdateTrustKeyInput(client_key.clone()));
+        let _ = app.update(Message::AddTrustedEntry);
+
+        let after_add_client = Application::view(&app).collect_text();
+        assert!(after_add_client.iter().any(|t| t == "testuser-desktop"));
+        assert!(after_add_client.iter().any(|t| t == &client_key));
+
+        // Remove the trusted client entry and verify it disappears
+        let _ = app.update(Message::RemoveTrustedEntry {
+            list: TrustListKind::TrustedClients,
+            key_hex: client_key.clone(),
+        });
+
+        let after_remove_client = Application::view(&app).collect_text();
+        assert!(!after_remove_client.iter().any(|t| t == "testuser-desktop"));
+        assert!(!after_remove_client.iter().any(|t| t == &client_key));
+        assert!(
+            after_remove_client
+                .iter()
+                .any(|t| t == "No trusted entries")
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_settings_trust_section_narrow_viewport_and_long_text_layout() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "perigee-ui-drawer-trust-narrow-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp trust dir");
+
+        let (mut app, _) = PerigeeApp::new(Core::new());
+        app.session_controller.set_config_dir(&temp_dir);
+
+        let _ = app.update(Message::OpenSettingsDrawer);
+        let _ = app.update(Message::SelectSettingsSection(SettingsSection::Trust));
+        let _ = app.update(Message::UpdateTrustLabelInput(String::from(
+            "workstation-very-long-hostname.example.com:4433",
+        )));
+        let _ = app.update(Message::UpdateTrustKeyInput("ef".repeat(32)));
+        let _ = app.update(Message::AddTrustedEntry);
+
+        let scene = app.view_settings_drawer().layout_scene(800.0, 600.0);
+        let nav = scene
+            .boxes
+            .iter()
+            .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_NAV))
+            .expect("missing perigee-drawer-nav in narrow Trust layout");
+        let content = scene
+            .boxes
+            .iter()
+            .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
+            .expect("missing perigee-drawer-content in narrow Trust layout");
+
+        assert!(nav.width > 0.0 && nav.height > 0.0);
+        assert!(content.width > 0.0 && content.height > 0.0);
+        assert!(
+            nav.x >= 0.0
+                && nav.y >= 0.0
+                && nav.x + nav.width <= 800.0
+                && nav.y + nav.height <= 600.0,
+            "perigee-drawer-nav out of 800x600 bounds: x={} y={} w={} h={}",
+            nav.x,
+            nav.y,
+            nav.width,
+            nav.height
+        );
+        assert!(
+            content.x >= 0.0
+                && content.y >= 0.0
+                && content.x + content.width <= 800.0
+                && content.y + content.height <= 600.0,
+            "perigee-drawer-content out of 800x600 bounds: x={} y={} w={} h={}",
+            content.x,
+            content.y,
+            content.width,
+            content.height
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
