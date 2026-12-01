@@ -64,7 +64,7 @@ created_at = "2026-11-21T20:22:41Z"
 [[items.bugs]]
 id = "BUG-0017"
 title = "Declare the acl dependency in the rpm package"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-11-22T14:54:49Z"
 
@@ -81,6 +81,20 @@ title = "perigee-host.service RestrictAddressFamilies omits AF_NETLINK needed by
 status = "closed"
 severity = "low"
 created_at = "2026-11-25T04:31:20Z"
+
+[[items.bugs]]
+id = "BUG-0048"
+title = 'Windows perigee.wxs LockPermissions uses NT AUTHORITY\LocalService in User without Domain, causing Error 1609'
+status = "pending"
+severity = "high"
+created_at = "2026-12-01T04:44:22Z"
+
+[[items.bugs]]
+id = "BUG-0049"
+title = "macOS launchd plist comment omits sudo -u _perigee for trust add, risking EACCES on 0600 files"
+status = "pending"
+severity = "low"
+created_at = "2026-12-01T04:44:25Z"
 
 [[items.tasks]]
 id = "TASK-0027"
