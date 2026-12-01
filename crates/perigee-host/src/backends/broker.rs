@@ -596,17 +596,13 @@ impl CaptureBroker {
     pub fn bind_broker_listener(socket_path: &Path) -> Result<UnixListener> {
         let listen_fds = std::env::var("LISTEN_FDS").ok();
         let listen_pid = std::env::var("LISTEN_PID").ok();
-        if listen_fds.as_deref() == Some("1")
-            && listen_pid
-                .as_deref()
-                .and_then(|pid| pid.parse::<u32>().ok())
-                == Some(std::process::id())
-        {
+        if let Some(listener) = adopt_systemd_listener(
+            3,
+            listen_fds.as_deref(),
+            listen_pid.as_deref(),
+            std::process::id(),
+        )? {
             info!("Adopting systemd-activated capture-broker Unix socket (FD 3)");
-            // SAFETY: systemd socket activation guarantees FD 3 is an open, listening Unix
-            // domain socket exclusively inherited by this process when LISTEN_FDS=1 and
-            // LISTEN_PID matches our PID.
-            let listener = unsafe { UnixListener::from_raw_fd(3) };
             return Ok(listener);
         }
 
@@ -657,6 +653,44 @@ impl CaptureBroker {
         }
         Ok(())
     }
+}
+
+/// Adopts a systemd-activated listening socket file descriptor when `LISTEN_FDS == Some("1")`
+/// and `LISTEN_PID` matches `current_pid`, marking the descriptor `FD_CLOEXEC` before wrapping
+/// it in a [`UnixListener`].
+fn adopt_systemd_listener(
+    fd: RawFd,
+    listen_fds: Option<&str>,
+    listen_pid: Option<&str>,
+    current_pid: u32,
+) -> Result<Option<UnixListener>> {
+    if listen_fds != Some("1")
+        || listen_pid.and_then(|pid| pid.parse::<u32>().ok()) != Some(current_pid)
+    {
+        return Ok(None);
+    }
+
+    // SAFETY: `fcntl(F_GETFD)` only reads the descriptor flags for `fd` and does not transfer
+    // ownership or dereference pointers.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to read FD flags on systemd listener FD {fd}"));
+    }
+
+    // SAFETY: `fcntl(F_SETFD)` sets the valid `FD_CLOEXEC` flag on `fd` and does not transfer
+    // ownership or dereference pointers.
+    let set_result = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    if set_result < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to set FD_CLOEXEC on systemd listener FD {fd}"));
+    }
+
+    // SAFETY: systemd socket activation (or the test caller) guarantees `fd` is an open,
+    // listening Unix domain socket exclusively inherited by this process when `LISTEN_FDS=1`
+    // and `LISTEN_PID` matches `current_pid`, and `FD_CLOEXEC` has been set above.
+    let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    Ok(Some(listener))
 }
 
 #[cfg(test)]
@@ -889,5 +923,149 @@ mod tests {
         let _ = std::fs::remove_file(&socket_path);
 
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_adopt_systemd_listener_sets_fd_cloexec() {
+        let socket_path = temp_socket_path("adopt-systemd");
+        let listener = CaptureBroker::bind_broker_listener(&socket_path).unwrap();
+
+        // SAFETY: `listener` owns a valid open file descriptor; `dup` duplicates it without
+        // `FD_CLOEXEC` set on the returned descriptor.
+        let duped_fd = unsafe { libc::dup(listener.as_raw_fd()) };
+        assert!(duped_fd >= 0, "libc::dup failed");
+
+        let read_flags = |fd: RawFd| -> libc::c_int {
+            // SAFETY: `fd` is a valid open file descriptor owned by this test.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0, "fcntl(F_GETFD) failed");
+            flags
+        };
+
+        assert_eq!(
+            read_flags(duped_fd) & libc::FD_CLOEXEC,
+            0,
+            "duped FD should start with FD_CLOEXEC cleared"
+        );
+
+        let pid = std::process::id();
+        let pid_str = pid.to_string();
+        let other_pid_str = pid.wrapping_add(1).to_string();
+
+        assert!(
+            adopt_systemd_listener(duped_fd, Some("1"), Some(&other_pid_str), pid)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read_flags(duped_fd) & libc::FD_CLOEXEC,
+            0,
+            "mismatched LISTEN_PID must not modify FD_CLOEXEC"
+        );
+
+        assert!(
+            adopt_systemd_listener(duped_fd, Some("2"), Some(&pid_str), pid)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read_flags(duped_fd) & libc::FD_CLOEXEC,
+            0,
+            "LISTEN_FDS != 1 must not modify FD_CLOEXEC"
+        );
+
+        let adopted = adopt_systemd_listener(duped_fd, Some("1"), Some(&pid_str), pid)
+            .unwrap()
+            .expect("expected systemd listener to be adopted");
+        assert_ne!(
+            read_flags(adopted.as_raw_fd()) & libc::FD_CLOEXEC,
+            0,
+            "adopted listener FD must have FD_CLOEXEC set"
+        );
+
+        drop(adopted);
+        drop(listener);
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[test]
+    fn test_broker_rejects_when_max_concurrent_workers_reached() {
+        // SAFETY: geteuid and getegid only read the calling process's credentials; they cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        assert!(
+            uid != 0 && gid != 0,
+            "test_broker_rejects_when_max_concurrent_workers_reached requires non-root uid/gid"
+        );
+
+        let socket_path = temp_socket_path("max-workers");
+        let listener = CaptureBroker::bind_broker_listener(&socket_path).unwrap();
+        let broker = Arc::new(CaptureBroker::with_loginctl(
+            fake_worker_command("printf 'ready\\n'; while IFS= read -r _; do :; done"),
+            "seat0",
+            Arc::new(CannedLoginctl {
+                session_id: Some("c8".to_string()),
+                uid,
+                gid,
+                runtime_dir: std::env::temp_dir(),
+            }),
+        ));
+
+        let accept_broker = Arc::clone(&broker);
+        let accept_thread = std::thread::spawn(move || {
+            let mut handlers = Vec::with_capacity(MAX_BROKER_CONCURRENT_WORKERS + 1);
+            for _ in 0..=MAX_BROKER_CONCURRENT_WORKERS {
+                let (stream, _) = listener.accept().unwrap();
+                let handler_broker = Arc::clone(&accept_broker);
+                handlers.push(std::thread::spawn(move || {
+                    handler_broker.handle_connection(stream);
+                }));
+            }
+            (listener, handlers)
+        });
+
+        let mut active_workers = Vec::with_capacity(MAX_BROKER_CONCURRENT_WORKERS);
+        for _ in 0..MAX_BROKER_CONCURRENT_WORKERS {
+            let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto)
+                .unwrap()
+                .expect("expected active session worker");
+            let mut reader = BufReader::new(&worker.stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "ready\n");
+            drop(reader);
+            active_workers.push(worker);
+        }
+
+        let err = request_broker_worker(&socket_path, 0, CaptureMode::Auto).unwrap_err();
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("too many active workers"),
+            "expected concurrency saturation error, got: {err_msg}"
+        );
+
+        let (listener, handlers) = accept_thread.join().unwrap();
+        drop(active_workers);
+        for handle in handlers {
+            handle.join().unwrap();
+        }
+
+        let final_broker = Arc::clone(&broker);
+        let final_server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            final_broker.handle_connection(stream);
+        });
+
+        let recovered_worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto)
+            .unwrap()
+            .expect("expected worker after active slots were released");
+        let mut reader = BufReader::new(&recovered_worker.stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        drop(reader);
+        drop(recovered_worker);
+
+        final_server.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
     }
 }
