@@ -81,6 +81,6 @@ created_at = "2026-12-01T13:30:07Z"
 [[items.tasks]]
 id = "TASK-0163"
 title = "Fix Trust & Identity drawer layout overflow, add vertical scrolling, and tighten child-bounds layout test (BUG-0050)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-01T13:30:07Z"

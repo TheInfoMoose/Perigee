@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0163"
 type = "task"
 title = "Fix Trust & Identity drawer layout overflow, add vertical scrolling, and tighten child-bounds layout test (BUG-0050)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_ui"
 created_at = "2026-12-01T13:30:07Z"
-updated_at = "2026-12-01T13:30:07Z"
+updated_at = "2026-12-01T13:46:50Z"
 source_ref = "STEP 11CC"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 7
 iteration_count = 1
+last_timer_session = "TASK-0163@2026-12-01T13:39:41Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-01"
+commit = "1363f29"
+summary = "STEP 11CC: Fix Trust & Identity drawer layout overflow, add vertical scrolling, and tighten child-bounds layout test (`BUG-0050`) (phased check PASS)"
