@@ -78,7 +78,7 @@
         <CreateFolder>
           <Permission User="SYSTEM" GenericAll="yes" />
           <Permission User="Administrators" GenericAll="yes" />
-          <Permission User="NT AUTHORITY\LocalService" GenericAll="yes" />
+          <Permission Domain="NT AUTHORITY" User="LocalService" GenericAll="yes" />
         </CreateFolder>
       </Component>
     </ComponentGroup>

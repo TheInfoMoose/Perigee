@@ -4,8 +4,13 @@
 <!--
   Provision the _perigee system account and /Library/Application Support/Perigee
   (mode 0700, owned by _perigee:_perigee) before loading this daemon.
-  When running `perigee-host trust add`, set the config-dir option (or
-  PERIGEE_CONFIG_DIR) to "/Library/Application Support/Perigee".
+  Run `perigee-host` admin commands (`trust add`, `identity`, `pair`) as `_perigee`
+  using `sudo -u _perigee` (for example:
+    sudo -u _perigee env PERIGEE_CONFIG_DIR="/Library/Application Support/Perigee" \
+      /Applications/Perigee.app/Contents/MacOS/perigee-host trust add ...
+  or pass the config-dir option pointing to "/Library/Application Support/Perigee")
+  because 0600 trust and identity files are owned by the invoking user and would
+  otherwise be unreadable by `_perigee`.
 -->
 <dict>
     <key>Label</key>
