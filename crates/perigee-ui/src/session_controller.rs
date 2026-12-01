@@ -275,6 +275,12 @@ impl UiSessionController {
         self.config_dir = Some(dir.into());
     }
 
+    /// Returns the effective Perigee config directory (`set_config_dir` override or
+    /// [`perigee_net::default_config_dir`]).
+    pub fn config_dir(&self) -> Result<PathBuf> {
+        self.client_config_dir()
+    }
+
     fn client_config_dir(&self) -> Result<PathBuf> {
         self.config_dir
             .clone()

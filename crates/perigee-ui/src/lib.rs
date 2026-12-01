@@ -10,12 +10,14 @@ pub mod drawers;
 pub mod modal;
 pub mod session_controller;
 pub mod shader;
+pub mod trust;
 
 pub use app::*;
 pub use drawers::*;
 pub use modal::*;
 pub use session_controller::*;
 pub use shader::*;
+pub use trust::*;
 
 use cosmic::Application;
 use perigee_common::ConnectionProfile;
