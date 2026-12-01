@@ -91,3 +91,10 @@ title = "Fix Trust & Identity drawer layout overflow, add vertical scrolling, an
 status = "closed"
 severity = "medium"
 created_at = "2026-12-01T13:30:07Z"
+
+[[items.tasks]]
+id = "TASK-0165"
+title = "Adapt Trust & Identity wrapped-text width for viewports narrower than 529px (BUG-0055)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-01T20:44:34Z"

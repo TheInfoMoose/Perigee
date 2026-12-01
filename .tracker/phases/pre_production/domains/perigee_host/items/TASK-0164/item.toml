@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0164"
+type = "task"
+title = "Prevent SERVICE_STOP_PENDING after SERVICE_STOPPED in Windows SCM status tracking (BUG-0054)"
+status = "open"
+severity = "medium"
+scope_ref = "perigee_host"
+created_at = "2026-12-01T20:44:34Z"
+updated_at = "2026-12-01T20:44:34Z"
+source_ref = "STEP 11DA"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
