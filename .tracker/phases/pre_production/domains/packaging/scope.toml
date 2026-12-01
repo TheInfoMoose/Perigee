@@ -176,7 +176,7 @@ created_at = "2026-12-01T04:14:19Z"
 [[items.tasks]]
 id = "TASK-0155"
 title = "Configure non-root _perigee user and explicit PERIGEE_CONFIG_DIR in macOS launchd plist (BUG-0010), and ship perigee CLI in macOS tarball and .app/.dmg (TASK-0067)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-01T04:14:19Z"
 

@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0155"
 type = "task"
 title = "Configure non-root _perigee user and explicit PERIGEE_CONFIG_DIR in macOS launchd plist (BUG-0010), and ship perigee CLI in macOS tarball and .app/.dmg (TASK-0067)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "packaging"
 created_at = "2026-12-01T04:14:19Z"
-updated_at = "2026-12-01T04:14:19Z"
+updated_at = "2026-12-01T04:26:28Z"
 source_ref = "STEP 11B"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 2
 iteration_count = 1
+last_timer_session = "TASK-0155@2026-12-01T04:23:56Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-01"
+commit = "2c2fffe"
+summary = "STEP 11B: Configure non-root user and explicit config dir in macOS launchd plist and ship `perigee` CLI (phased check PASS)"
