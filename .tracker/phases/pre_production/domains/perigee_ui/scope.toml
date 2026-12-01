@@ -42,7 +42,7 @@ created_at = "2026-11-20T02:43:56Z"
 [[items.tasks]]
 id = "TASK-0159"
 title = "Add TrustUiState model and file-backed node identity / known_hosts / trusted_clients operations in perigee-ui (FEAT-0003)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-01T12:00:33Z"
 
