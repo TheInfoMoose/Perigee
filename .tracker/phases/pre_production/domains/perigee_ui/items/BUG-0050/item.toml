@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0050"
+type = "bug"
+title = "Trust & Identity drawer overflows 268px content pane, placing Remove button off-screen"
+status = "pending"
+severity = "high"
+scope_ref = "perigee_ui"
+created_at = "2026-12-01T12:27:52Z"
+updated_at = "2026-12-01T12:28:20Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

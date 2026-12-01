@@ -190,9 +190,16 @@ created_at = "2026-11-25T04:31:17Z"
 [[items.bugs]]
 id = "BUG-0047"
 title = "Windows PerigeeHost service fails with Error 1053 because perigee-host.exe lacks Windows SCM support"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-12-01T04:44:19Z"
+
+[[items.bugs]]
+id = "BUG-0053"
+title = "Windows SCM service reports SERVICE_STOP_PENDING after teardown instead of on stop control"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-01T12:27:58Z"
 
 [[items.features]]
 id = "FEAT-0002"
