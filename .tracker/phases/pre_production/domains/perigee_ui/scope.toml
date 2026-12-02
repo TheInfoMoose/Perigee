@@ -151,6 +151,6 @@ created_at = "2026-12-02T04:54:42Z"
 [[items.tasks]]
 id = "TASK-0169"
 title = 'Restore narrow WidgetNode::Scrollable/post-scrollable "Close" assertions at 480x600/448x600 and test the 489px/490px horizontal-vs-stacked Trust "Node Identity" + "Refresh" breakpoint (BUG-0062)'
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-02T04:54:42Z"
