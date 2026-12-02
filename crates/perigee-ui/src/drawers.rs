@@ -1566,4 +1566,133 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_trust_feedback_messages_wrap_on_word_boundaries() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "perigee-ui-trust-feedback-wrap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp trust dir");
+
+        let (mut app, _) = PerigeeApp::new(Core::new());
+        app.session_controller.set_config_dir(&temp_dir);
+
+        let _ = app.update(Message::OpenSettingsDrawer);
+        let _ = app.update(Message::SelectSettingsSection(SettingsSection::Trust));
+        app.trust_state.status_message = Some(String::from(
+            "Saved trusted host certificate for workstation.example.com",
+        ));
+        app.trust_state.error_message = Some(String::from(
+            "Failed to parse public key fingerprint for remote peer",
+        ));
+
+        let viewports: [(u32, u32, &[&str], &[&str]); 3] = [
+            (
+                1440,
+                900,
+                &[
+                    "Saved trusted host certificate",
+                    "for workstation.example.com",
+                ],
+                &["Failed to parse public key", "fingerprint for remote peer"],
+            ),
+            (
+                480,
+                600,
+                &[
+                    "Saved trusted host",
+                    "certificate for",
+                    "workstation.example.com",
+                ],
+                &["Failed to parse public key", "fingerprint for remote peer"],
+            ),
+            (
+                448,
+                600,
+                &[
+                    "Saved trusted host",
+                    "certificate for",
+                    "workstation.example.co",
+                    "m",
+                ],
+                &[
+                    "Failed to parse public",
+                    "key fingerprint for",
+                    "remote peer",
+                ],
+            ),
+        ];
+
+        for (width, height, expected_status, expected_error) in viewports {
+            let _ = app.update(Message::WindowResized(width, height));
+
+            let labels = app.view_settings_drawer().collect_text();
+            assert!(
+                labels
+                    .windows(expected_status.len())
+                    .any(|w| w == expected_status),
+                "expected adjacent status lines {expected_status:?} at {width}x{height} in {labels:?}"
+            );
+            assert!(
+                labels
+                    .windows(expected_error.len())
+                    .any(|w| w == expected_error),
+                "expected adjacent error lines {expected_error:?} at {width}x{height} in {labels:?}"
+            );
+
+            for line in expected_status.iter().chain(expected_error.iter()) {
+                assert_eq!(
+                    *line,
+                    line.trim(),
+                    "feedback line had leading/trailing whitespace at {width}x{height}: {line:?}"
+                );
+            }
+
+            let scene = app
+                .view_settings_drawer()
+                .layout_scene(width as f32, height as f32);
+            let content = scene
+                .boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
+                .unwrap_or_else(|| panic!("missing perigee-drawer-content at {width}x{height}"));
+            let inner_left = content.x + 14.0;
+            let inner_right = content.x + content.width - 14.0;
+
+            for expected_line in expected_status.iter().chain(expected_error.iter()) {
+                let matching_boxes: Vec<_> = scene
+                    .boxes
+                    .iter()
+                    .filter(|b| {
+                        b.id > content.id
+                            && matches!(
+                                &b.node,
+                                cosmic::WidgetNode::Text { content: text, .. }
+                                    if text == expected_line
+                            )
+                    })
+                    .collect();
+                assert!(
+                    !matching_boxes.is_empty(),
+                    "missing WidgetNode::Text box for {expected_line:?} inside perigee-drawer-content at {width}x{height}"
+                );
+                for b in matching_boxes {
+                    assert!(
+                        b.x >= inner_left - 0.5
+                            && b.x + b.width <= inner_right + 0.5
+                            && b.x + b.width <= width as f32,
+                        "text box {expected_line:?} (id={}) overflows perigee-drawer-content inner bounds at {width}x{height}: box=({}, w={}) inner=[{}, {}]",
+                        b.id,
+                        b.x,
+                        b.width,
+                        inner_left,
+                        inner_right
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
