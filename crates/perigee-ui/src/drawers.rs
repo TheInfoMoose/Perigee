@@ -170,13 +170,13 @@ impl PerigeeApp {
 
         let nav_pane = container(cosmic::CLASS_DRAWER_NAV, column(6, nav_items));
 
+        let header_text = format!("Settings: {}", self.active_settings_section.label());
         let mut detail_items: Vec<Element<'_, Message>> = vec![
-            text(format!(
-                "Settings: {}",
-                self.active_settings_section.label()
-            ))
-            .size(16)
-            .into(),
+            wrapped_text(
+                &header_text,
+                16,
+                trust_text_max_chars(self.core.window_width, 16),
+            ),
             divider(),
         ];
 
@@ -199,8 +199,21 @@ impl PerigeeApp {
     }
 
     fn view_trust_settings_panel(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![
-            // Local node identity header and public key
+        let identity_header = if trust_drawer_content_inner_width(self.core.window_width) < 194.0 {
+            column(
+                4,
+                vec![
+                    wrapped_text(
+                        "Node Identity",
+                        14,
+                        trust_text_max_chars(self.core.window_width, 14),
+                    ),
+                    button("Refresh")
+                        .on_press(Message::RefreshTrustState)
+                        .into(),
+                ],
+            )
+        } else {
             row(
                 8,
                 vec![
@@ -209,7 +222,12 @@ impl PerigeeApp {
                         .on_press(Message::RefreshTrustState)
                         .into(),
                 ],
-            ),
+            )
+        };
+
+        let mut items: Vec<Element<'_, Message>> = vec![
+            // Local node identity header and public key
+            identity_header,
             wrapped_text(
                 self.trust_state
                     .node_key_hex
@@ -339,14 +357,17 @@ impl PerigeeApp {
 
         let nav_pane = container(cosmic::CLASS_DRAWER_NAV, column(6, nav_items));
 
+        let header_text = format!("Help: {}", self.active_help_section.label());
         let detail_pane = container(
             cosmic::CLASS_DRAWER_CONTENT,
             column(
                 10,
                 vec![
-                    text(format!("Help: {}", self.active_help_section.label()))
-                        .size(16)
-                        .into(),
+                    wrapped_text(
+                        &header_text,
+                        16,
+                        trust_text_max_chars(self.core.window_width, 16),
+                    ),
                     divider(),
                     button("Close")
                         .on_press(Message::CloseDiagnosticsDrawer)
@@ -408,7 +429,16 @@ mod tests {
             let _ = app.update(Message::SelectSettingsSection(section));
             assert_eq!(app.active_settings_section, section);
             let drawer_labels = app.view_settings_drawer().collect_text();
-            assert!(drawer_labels.iter().any(|t| t == expected_header));
+            let expected_lines = wrap_text_lines(
+                expected_header,
+                trust_text_max_chars(app.core.window_width, 16),
+            );
+            for line in expected_lines {
+                assert!(
+                    drawer_labels.iter().any(|t| t == &line),
+                    "expected wrapped header line {line:?} for {expected_header:?} in {drawer_labels:?}"
+                );
+            }
         }
 
         // Close settings drawer
@@ -996,50 +1026,125 @@ mod tests {
                 .iter()
                 .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
                 .expect("missing perigee-drawer-content in narrow Trust layout");
-            let scrollable = scene
-                .boxes
-                .iter()
-                .find(|b| {
-                    b.id > content.id && matches!(&b.node, cosmic::WidgetNode::Scrollable { .. })
-                })
-                .expect("missing WidgetNode::Scrollable inside perigee-drawer-content");
-            let close_btn = scene
-                .boxes
-                .iter()
-                .find(|b| {
-                    b.id > scrollable.id
-                        && matches!(
-                            &b.node,
-                            cosmic::WidgetNode::Button { label, .. } if label == "Close"
-                        )
-                })
-                .expect("missing Close button after Trust scrollable");
 
-            let text_boxes: Vec<_> = scene
-                .boxes
-                .iter()
-                .filter(|b| {
-                    b.id > scrollable.id
-                        && b.id < close_btn.id
-                        && matches!(&b.node, cosmic::WidgetNode::Text { .. })
-                })
-                .collect();
+            let content_children: Vec<_> =
+                scene.boxes.iter().filter(|b| b.id > content.id).collect();
             assert!(
-                !text_boxes.is_empty(),
-                "expected WidgetNode::Text boxes inside Trust scrollable at {width}x600"
+                !content_children.is_empty(),
+                "expected child boxes inside perigee-drawer-content at {width}x600"
+            );
+            assert!(
+                content_children.iter().any(|b| matches!(
+                    &b.node,
+                    cosmic::WidgetNode::Button { label, .. } if label == "Refresh"
+                )),
+                "missing Refresh button box inside perigee-drawer-content at {width}x600"
             );
 
-            for b in text_boxes {
+            let inner_left = content.x + 14.0;
+            let inner_right = content.x + content.width - 14.0;
+            for b in content_children {
                 assert!(
-                    b.x >= content.x - 0.5 && b.x + b.width <= content.x + content.width + 0.5,
-                    "text box id={} node={:?} overflows perigee-drawer-content at {width}x600: box=({}, w={}) content=({}, w={})",
+                    b.x >= inner_left - 0.5
+                        && b.x + b.width <= inner_right + 0.5
+                        && b.x + b.width <= width as f32,
+                    "box id={} node={:?} overflows perigee-drawer-content inner bounds at {width}x600: box=({}, w={}) inner=[{}, {}]",
                     b.id,
                     b.node,
                     b.x,
                     b.width,
-                    content.x,
-                    content.width
+                    inner_left,
+                    inner_right
                 );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_settings_and_help_drawer_headers_fit_inner_width_across_viewports() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "perigee-ui-drawer-headers-fit-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp trust dir");
+
+        let (mut app, _) = PerigeeApp::new(Core::new());
+        app.session_controller.set_config_dir(&temp_dir);
+
+        let viewports = [(1440u32, 900u32), (800, 600), (480, 600), (448, 600)];
+        let settings_sections = [
+            SettingsSection::General,
+            SettingsSection::Keyboard,
+            SettingsSection::ResolutionScaling,
+            SettingsSection::Groups,
+            SettingsSection::Profiles,
+            SettingsSection::Vpn,
+            SettingsSection::Trust,
+        ];
+        let help_sections = [
+            HelpSection::Documentation,
+            HelpSection::Troubleshooting,
+            HelpSection::ReportBug,
+            HelpSection::FeatureRequest,
+        ];
+
+        for (w, h) in viewports {
+            let _ = app.update(Message::WindowResized(w, h));
+
+            for section in settings_sections {
+                let _ = app.update(Message::SelectSettingsSection(section));
+                let scene = app.view_settings_drawer().layout_scene(w as f32, h as f32);
+                let content = scene
+                    .boxes
+                    .iter()
+                    .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
+                    .expect("missing perigee-drawer-content in settings drawer");
+                let inner_left = content.x + 14.0;
+                let inner_right = content.x + content.width - 14.0;
+                for b in scene.boxes.iter().filter(|b| b.id > content.id) {
+                    assert!(
+                        b.x >= inner_left - 0.5
+                            && b.x + b.width <= inner_right + 0.5
+                            && b.x + b.width <= w as f32,
+                        "settings section {:?} box id={} node={:?} overflows inner bounds at {w}x{h}: box=({}, w={}) inner=[{}, {}]",
+                        section,
+                        b.id,
+                        b.node,
+                        b.x,
+                        b.width,
+                        inner_left,
+                        inner_right
+                    );
+                }
+            }
+
+            for section in help_sections {
+                let _ = app.update(Message::SelectHelpSection(section));
+                let scene = app.view_help_drawer().layout_scene(w as f32, h as f32);
+                let content = scene
+                    .boxes
+                    .iter()
+                    .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
+                    .expect("missing perigee-drawer-content in help drawer");
+                let inner_left = content.x + 14.0;
+                let inner_right = content.x + content.width - 14.0;
+                for b in scene.boxes.iter().filter(|b| b.id > content.id) {
+                    assert!(
+                        b.x >= inner_left - 0.5
+                            && b.x + b.width <= inner_right + 0.5
+                            && b.x + b.width <= w as f32,
+                        "help section {:?} box id={} node={:?} overflows inner bounds at {w}x{h}: box=({}, w={}) inner=[{}, {}]",
+                        section,
+                        b.id,
+                        b.node,
+                        b.x,
+                        b.width,
+                        inner_left,
+                        inner_right
+                    );
+                }
             }
         }
 
