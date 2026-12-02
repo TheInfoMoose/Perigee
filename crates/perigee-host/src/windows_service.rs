@@ -66,7 +66,9 @@ pub struct ScmStatusTransition {
 ///
 /// Once [`ServiceLifecycleState::Stopped`] has been reported, every subsequent
 /// transition (including a racing `StopPending` from the control handler) is
-/// suppressed. `StopPending` is also deduplicated so it is reported at most once.
+/// suppressed. Once [`ServiceLifecycleState::StopPending`] has been reported,
+/// backward `StartPending` / `Running` transitions and duplicate `StopPending`
+/// reports are suppressed until the terminal `Stopped` transition.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ScmStatusTracker {
     checkpoint: u32,
@@ -89,16 +91,24 @@ impl ScmStatusTracker {
 
         match state {
             ServiceLifecycleState::StartPending => {
+                if self.stop_pending_reported {
+                    return None;
+                }
                 self.checkpoint = self.checkpoint.saturating_add(1);
                 Some(ScmStatusTransition {
                     state,
                     checkpoint: self.checkpoint,
                 })
             }
-            ServiceLifecycleState::Running => Some(ScmStatusTransition {
-                state,
-                checkpoint: 0,
-            }),
+            ServiceLifecycleState::Running => {
+                if self.stop_pending_reported {
+                    return None;
+                }
+                Some(ScmStatusTransition {
+                    state,
+                    checkpoint: 0,
+                })
+            }
             ServiceLifecycleState::StopPending => {
                 if self.stop_pending_reported {
                     return None;
@@ -759,5 +769,76 @@ mod tests {
             })
         );
         assert_eq!(tracker.transition(ServiceLifecycleState::StopPending), None);
+    }
+
+    #[test]
+    fn test_scm_status_tracker_rejects_backward_transitions_after_stop_pending() {
+        let mut tracker = ScmStatusTracker::default();
+        assert_eq!(
+            tracker.transition(ServiceLifecycleState::StartPending),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::StartPending,
+                checkpoint: 1,
+            })
+        );
+        assert_eq!(
+            tracker.transition(ServiceLifecycleState::StopPending),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::StopPending,
+                checkpoint: 2,
+            })
+        );
+        assert_eq!(
+            tracker.transition(ServiceLifecycleState::StartPending),
+            None
+        );
+        assert_eq!(tracker.transition(ServiceLifecycleState::Running), None);
+        assert_eq!(tracker.transition(ServiceLifecycleState::StopPending), None);
+        assert_eq!(
+            tracker.transition(ServiceLifecycleState::Stopped { exit_code: 0 }),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::Stopped { exit_code: 0 },
+                checkpoint: 0,
+            })
+        );
+        assert_eq!(tracker.transition(ServiceLifecycleState::Running), None);
+
+        let mut running_tracker = ScmStatusTracker::default();
+        assert_eq!(
+            running_tracker.transition(ServiceLifecycleState::StartPending),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::StartPending,
+                checkpoint: 1,
+            })
+        );
+        assert_eq!(
+            running_tracker.transition(ServiceLifecycleState::Running),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::Running,
+                checkpoint: 0,
+            })
+        );
+        assert_eq!(
+            running_tracker.transition(ServiceLifecycleState::StopPending),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::StopPending,
+                checkpoint: 2,
+            })
+        );
+        assert_eq!(
+            running_tracker.transition(ServiceLifecycleState::Running),
+            None
+        );
+        assert_eq!(
+            running_tracker.transition(ServiceLifecycleState::StartPending),
+            None
+        );
+        assert_eq!(
+            running_tracker.transition(ServiceLifecycleState::Stopped { exit_code: 1 }),
+            Some(ScmStatusTransition {
+                state: ServiceLifecycleState::Stopped { exit_code: 1 },
+                checkpoint: 0,
+            })
+        );
     }
 }
