@@ -71,6 +71,65 @@ fn wrapped_text(value: &str, font_size: u16, max_chars: usize) -> Element<'stati
     }
 }
 
+fn wrap_prose_lines(value: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    let mut lines = Vec::new();
+    for raw_line in value.split('\n') {
+        if raw_line.trim().is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_chars = 0usize;
+        for token in raw_line.split_whitespace() {
+            let token_chars = token.chars().count();
+            if token_chars > limit {
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                    current_chars = 0;
+                }
+                for chunk in wrap_text_lines(token, limit) {
+                    let chunk_chars = chunk.chars().count();
+                    if chunk_chars == limit {
+                        lines.push(chunk);
+                    } else {
+                        current = chunk;
+                        current_chars = chunk_chars;
+                    }
+                }
+            } else if current.is_empty() {
+                current.push_str(token);
+                current_chars = token_chars;
+            } else if current_chars + 1 + token_chars <= limit {
+                current.push(' ');
+                current.push_str(token);
+                current_chars += 1 + token_chars;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(token);
+                current_chars = token_chars;
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    lines
+}
+
+fn wrapped_prose_text(value: &str, font_size: u16, max_chars: usize) -> Element<'static, Message> {
+    match <[String; 1]>::try_from(wrap_prose_lines(value, max_chars)) {
+        Ok([line]) => text(line).size(font_size).into(),
+        Err(lines) => column(
+            2,
+            lines
+                .into_iter()
+                .map(|line| text(line).size(font_size).into())
+                .collect(),
+        ),
+    }
+}
+
 /// Settings Drawer Section (matching Mockup top-right Settings menu)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
@@ -172,7 +231,7 @@ impl PerigeeApp {
 
         let header_text = format!("Settings: {}", self.active_settings_section.label());
         let mut detail_items: Vec<Element<'_, Message>> = vec![
-            wrapped_text(
+            wrapped_prose_text(
                 &header_text,
                 16,
                 trust_text_max_chars(self.core.window_width, 16),
@@ -203,7 +262,7 @@ impl PerigeeApp {
             column(
                 4,
                 vec![
-                    wrapped_text(
+                    wrapped_prose_text(
                         "Node Identity",
                         14,
                         trust_text_max_chars(self.core.window_width, 14),
@@ -318,14 +377,14 @@ impl PerigeeApp {
 
         // Status and error feedback
         if let Some(ref status) = self.trust_state.status_message {
-            items.push(wrapped_text(
+            items.push(wrapped_prose_text(
                 status,
                 12,
                 trust_text_max_chars(self.core.window_width, 12),
             ));
         }
         if let Some(ref error) = self.trust_state.error_message {
-            items.push(wrapped_text(
+            items.push(wrapped_prose_text(
                 error,
                 12,
                 trust_text_max_chars(self.core.window_width, 12),
@@ -363,7 +422,7 @@ impl PerigeeApp {
             column(
                 10,
                 vec![
-                    wrapped_text(
+                    wrapped_prose_text(
                         &header_text,
                         16,
                         trust_text_max_chars(self.core.window_width, 16),
@@ -413,32 +472,28 @@ mod tests {
         assert!(open_labels.iter().any(|t| t == "VPN"));
         assert!(open_labels.iter().any(|t| t == "Close"));
 
-        // Navigate across all SettingsSection variants
-        let sections = [
-            (SettingsSection::Keyboard, "Settings: Keyboard"),
+        // Navigate across all non-Trust SettingsSection variants
+        let sections: [(SettingsSection, &[&str]); 6] = [
+            (SettingsSection::Keyboard, &["Settings: Keyboard"]),
             (
                 SettingsSection::ResolutionScaling,
-                "Settings: Resolution | Scaling",
+                &["Settings: Resolution |", "Scaling"],
             ),
-            (SettingsSection::Groups, "Settings: Groups"),
-            (SettingsSection::Profiles, "Settings: Profiles"),
-            (SettingsSection::Vpn, "Settings: VPN"),
-            (SettingsSection::General, "Settings: General"),
+            (SettingsSection::Groups, &["Settings: Groups"]),
+            (SettingsSection::Profiles, &["Settings: Profiles"]),
+            (SettingsSection::Vpn, &["Settings: VPN"]),
+            (SettingsSection::General, &["Settings: General"]),
         ];
-        for (section, expected_header) in sections {
+        for (section, expected_lines) in sections {
             let _ = app.update(Message::SelectSettingsSection(section));
             assert_eq!(app.active_settings_section, section);
             let drawer_labels = app.view_settings_drawer().collect_text();
-            let expected_lines = wrap_text_lines(
-                expected_header,
-                trust_text_max_chars(app.core.window_width, 16),
+            assert!(
+                drawer_labels
+                    .windows(expected_lines.len())
+                    .any(|w| w == expected_lines),
+                "expected adjacent header lines {expected_lines:?} for {section:?} in {drawer_labels:?}"
             );
-            for line in expected_lines {
-                assert!(
-                    drawer_labels.iter().any(|t| t == &line),
-                    "expected wrapped header line {line:?} for {expected_header:?} in {drawer_labels:?}"
-                );
-            }
         }
 
         // Close settings drawer
@@ -1145,6 +1200,173 @@ mod tests {
                         inner_right
                     );
                 }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_wrap_prose_lines_preserves_word_boundaries_across_drawer_headers() {
+        assert_eq!(
+            wrap_prose_lines("Settings: Resolution | Scaling", 29),
+            vec!["Settings: Resolution |", "Scaling"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Settings: Resolution | Scaling", 20),
+            vec!["Settings: Resolution", "| Scaling"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Settings: Resolution | Scaling", 16),
+            vec!["Settings:", "Resolution |", "Scaling"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Settings: General", 16),
+            vec!["Settings:", "General"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Settings: Trust & Identity", 20),
+            vec!["Settings: Trust &", "Identity"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Settings: Trust & Identity", 16),
+            vec!["Settings: Trust", "& Identity"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Help: Troubleshooting", 20),
+            vec!["Help:", "Troubleshooting"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Help: Troubleshooting", 16),
+            vec!["Help:", "Troubleshooting"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Help: Feature Request", 20),
+            vec!["Help: Feature", "Request"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Help: Feature Request", 16),
+            vec!["Help: Feature", "Request"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Help: Documentation", 16),
+            vec!["Help:", "Documentation"]
+        );
+        assert_eq!(
+            wrap_prose_lines("prefix superlongtoken1234567890 end", 10),
+            vec!["prefix", "superlongt", "oken123456", "7890 end"]
+        );
+        assert_eq!(
+            wrap_prose_lines("Line one\n\nLine two", 20),
+            vec!["Line one", "", "Line two"]
+        );
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "perigee-ui-drawer-prose-wrap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp trust dir");
+
+        let (mut app, _) = PerigeeApp::new(Core::new());
+        app.session_controller.set_config_dir(&temp_dir);
+
+        // 480x600 viewport
+        let _ = app.update(Message::WindowResized(480, 600));
+        let settings_480: [(SettingsSection, &[&str]); 2] = [
+            (
+                SettingsSection::ResolutionScaling,
+                &["Settings: Resolution", "| Scaling"],
+            ),
+            (SettingsSection::Trust, &["Settings: Trust &", "Identity"]),
+        ];
+        for (section, expected_lines) in settings_480 {
+            let _ = app.update(Message::SelectSettingsSection(section));
+            let labels = app.view_settings_drawer().collect_text();
+            assert!(
+                labels
+                    .windows(expected_lines.len())
+                    .any(|w| w == expected_lines),
+                "expected adjacent settings header {expected_lines:?} at 480x600 for {section:?} in {labels:?}"
+            );
+            for line in expected_lines {
+                assert_eq!(
+                    *line,
+                    line.trim(),
+                    "header line had leading/trailing whitespace: {line:?}"
+                );
+            }
+        }
+
+        let help_480: [(HelpSection, &[&str]); 2] = [
+            (HelpSection::Troubleshooting, &["Help:", "Troubleshooting"]),
+            (HelpSection::FeatureRequest, &["Help: Feature", "Request"]),
+        ];
+        for (section, expected_lines) in help_480 {
+            let _ = app.update(Message::SelectHelpSection(section));
+            let labels = app.view_help_drawer().collect_text();
+            assert!(
+                labels
+                    .windows(expected_lines.len())
+                    .any(|w| w == expected_lines),
+                "expected adjacent help header {expected_lines:?} at 480x600 for {section:?} in {labels:?}"
+            );
+            for line in expected_lines {
+                assert_eq!(
+                    *line,
+                    line.trim(),
+                    "header line had leading/trailing whitespace: {line:?}"
+                );
+            }
+        }
+
+        // 448x600 viewport
+        let _ = app.update(Message::WindowResized(448, 600));
+        let settings_448: [(SettingsSection, &[&str]); 3] = [
+            (SettingsSection::General, &["Settings:", "General"]),
+            (SettingsSection::Trust, &["Settings: Trust", "& Identity"]),
+            (
+                SettingsSection::ResolutionScaling,
+                &["Settings:", "Resolution |", "Scaling"],
+            ),
+        ];
+        for (section, expected_lines) in settings_448 {
+            let _ = app.update(Message::SelectSettingsSection(section));
+            let labels = app.view_settings_drawer().collect_text();
+            assert!(
+                labels
+                    .windows(expected_lines.len())
+                    .any(|w| w == expected_lines),
+                "expected adjacent settings header {expected_lines:?} at 448x600 for {section:?} in {labels:?}"
+            );
+            for line in expected_lines {
+                assert_eq!(
+                    *line,
+                    line.trim(),
+                    "header line had leading/trailing whitespace: {line:?}"
+                );
+            }
+        }
+
+        let help_448: [(HelpSection, &[&str]); 3] = [
+            (HelpSection::Troubleshooting, &["Help:", "Troubleshooting"]),
+            (HelpSection::Documentation, &["Help:", "Documentation"]),
+            (HelpSection::FeatureRequest, &["Help: Feature", "Request"]),
+        ];
+        for (section, expected_lines) in help_448 {
+            let _ = app.update(Message::SelectHelpSection(section));
+            let labels = app.view_help_drawer().collect_text();
+            assert!(
+                labels
+                    .windows(expected_lines.len())
+                    .any(|w| w == expected_lines),
+                "expected adjacent help header {expected_lines:?} at 448x600 for {section:?} in {labels:?}"
+            );
+            for line in expected_lines {
+                assert_eq!(
+                    *line,
+                    line.trim(),
+                    "header line had leading/trailing whitespace: {line:?}"
+                );
             }
         }
 
