@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0169"
+type = "task"
+title = 'Restore narrow WidgetNode::Scrollable/post-scrollable "Close" assertions at 480x600/448x600 and test the 489px/490px horizontal-vs-stacked Trust "Node Identity" + "Refresh" breakpoint (BUG-0062)'
+status = "open"
+severity = "medium"
+scope_ref = "perigee_ui"
+created_at = "2026-12-02T04:54:42Z"
+updated_at = "2026-12-02T04:54:42Z"
+source_ref = "STEP 11FB"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
