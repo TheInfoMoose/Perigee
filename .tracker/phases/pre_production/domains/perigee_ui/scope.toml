@@ -112,3 +112,10 @@ title = "Adapt Trust & Identity wrapped-text width for viewports narrower than 5
 status = "closed"
 severity = "medium"
 created_at = "2026-12-01T20:44:34Z"
+
+[[items.tasks]]
+id = "TASK-0167"
+title = 'Wrap Settings/Help drawer headers, adapt narrow Trust "Node Identity" + "Refresh" row (BUG-0056), and tighten narrow-viewport Trust layout assertions to inner padded bounds (BUG-0058)'
+status = "open"
+severity = "medium"
+created_at = "2026-12-02T01:22:19Z"

@@ -452,3 +452,10 @@ title = "Prevent SERVICE_STOP_PENDING after SERVICE_STOPPED in Windows SCM statu
 status = "closed"
 severity = "medium"
 created_at = "2026-12-01T20:44:34Z"
+
+[[items.tasks]]
+id = "TASK-0166"
+title = "Reject backward StartPending/Running transitions after StopPending in ScmStatusTracker (BUG-0059)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-02T01:22:19Z"
