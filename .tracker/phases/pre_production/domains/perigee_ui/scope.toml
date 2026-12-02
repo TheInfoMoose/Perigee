@@ -60,23 +60,30 @@ created_at = "2026-12-01T22:33:29Z"
 [[items.bugs]]
 id = "BUG-0060"
 title = "Settings and Help drawer headers split words mid-word (including 'Scalin'/'g' at 1440px)"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-02T03:43:59Z"
 
 [[items.bugs]]
 id = "BUG-0061"
 title = "test_settings_drawer_navigation_and_visibility header assertion is tautological"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-02T03:44:01Z"
 
 [[items.bugs]]
 id = "BUG-0062"
 title = "Narrow Trust drawer layout tests omit horizontal-row breakpoint check and Scrollable/Close assertions"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-02T03:44:04Z"
+
+[[items.bugs]]
+id = "BUG-0063"
+title = "Trust status_message and error_message prose-wrapping call sites lack word-boundary test assertions"
+status = "pending"
+severity = "low"
+created_at = "2026-12-02T11:54:10Z"
 
 [[items.features]]
 id = "FEAT-0003"

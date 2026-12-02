@@ -90,5 +90,5 @@ type = "rust_crate"
 path = "domains/perigee_cli"
 
 [summary]
-total_items = 234
-completed_items = 208
+total_items = 235
+completed_items = 211

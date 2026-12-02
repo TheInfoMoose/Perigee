@@ -2,11 +2,11 @@
 id = "BUG-0061"
 type = "bug"
 title = "test_settings_drawer_navigation_and_visibility header assertion is tautological"
-status = "pending"
+status = "closed"
 severity = "low"
 scope_ref = "perigee_ui"
 created_at = "2026-12-02T03:44:01Z"
-updated_at = "2026-12-02T03:44:16Z"
+updated_at = "2026-12-02T11:57:50Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-02"
+commit = "ddb85c1"
+summary = "Replaced tautological wrap_text_lines assertion in test_settings_drawer_navigation_and_visibility with explicit adjacent header line checks in STEP 11FA"

@@ -2,11 +2,11 @@
 id = "BUG-0062"
 type = "bug"
 title = "Narrow Trust drawer layout tests omit horizontal-row breakpoint check and Scrollable/Close assertions"
-status = "pending"
+status = "closed"
 severity = "low"
 scope_ref = "perigee_ui"
 created_at = "2026-12-02T03:44:04Z"
-updated_at = "2026-12-02T03:44:18Z"
+updated_at = "2026-12-02T12:00:52Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-02"
+commit = "d361f41"
+summary = "Restored Scrollable and post-scrollable Close assertions at 480x600/448x600 and added 489px/490px Trust Node Identity + Refresh breakpoint test in STEP 11FB"
