@@ -1112,6 +1112,200 @@ mod tests {
                     inner_right
                 );
             }
+
+            let (scroll_idx, scroll_box) = scene
+                .boxes
+                .iter()
+                .enumerate()
+                .find(|(_, b)| {
+                    b.id > content.id && matches!(b.node, cosmic::WidgetNode::Scrollable { .. })
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing WidgetNode::Scrollable inside perigee-drawer-content at {width}x600"
+                    )
+                });
+            assert!(
+                scroll_box.width > 0.0 && scroll_box.height > 0.0,
+                "expected non-empty WidgetNode::Scrollable bounds at {width}x600, got ({}, {})",
+                scroll_box.width,
+                scroll_box.height
+            );
+            let scroll_end = scroll_idx + cosmic::widget_subtree_count(&scroll_box.node);
+            assert!(
+                scene.boxes[(scroll_idx + 1)..scroll_end]
+                    .iter()
+                    .any(|b| matches!(b.node, cosmic::WidgetNode::Text { .. })),
+                "expected WidgetNode::Text inside scrollable subtree at {width}x600"
+            );
+
+            let (close_idx, close_box) = scene
+                .boxes
+                .iter()
+                .enumerate()
+                .find(|(_, b)| {
+                    b.id > content.id
+                        && matches!(&b.node, cosmic::WidgetNode::Button { label, .. } if label == "Close")
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing Close button inside perigee-drawer-content at {width}x600")
+                });
+            assert!(
+                close_idx >= scroll_end && close_box.id > scroll_box.id,
+                "expected Close button strictly after scrollable subtree at {width}x600: close_idx={close_idx} scroll_end={scroll_end} close_id={} scroll_id={}",
+                close_box.id,
+                scroll_box.id
+            );
+            assert!(
+                close_box.y >= scroll_box.y + scroll_box.height - 0.5,
+                "expected Close button below scrollable at {width}x600: close_y={} scroll_bottom={}",
+                close_box.y,
+                scroll_box.y + scroll_box.height
+            );
+            assert!(
+                close_box.y + close_box.height <= 600.0,
+                "expected Close button inside 600px viewport height at {width}x600: close_bottom={}",
+                close_box.y + close_box.height
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_trust_identity_header_row_and_stack_breakpoint() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "perigee-ui-drawer-trust-breakpoint-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp trust dir");
+
+        let (mut app, _) = PerigeeApp::new(Core::new());
+        app.session_controller.set_config_dir(&temp_dir);
+
+        let _ = app.update(Message::OpenSettingsDrawer);
+        let _ = app.update(Message::SelectSettingsSection(SettingsSection::Trust));
+
+        for (w, h) in [(490u32, 600u32), (800, 600), (1440, 900)] {
+            let _ = app.update(Message::WindowResized(w, h));
+            let scene = app.view_settings_drawer().layout_scene(w as f32, h as f32);
+
+            let content = scene
+                .boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
+                .unwrap_or_else(|| panic!("missing perigee-drawer-content at {w}x{h}"));
+            let identity = scene
+                .boxes
+                .iter()
+                .find(|b| {
+                    b.id > content.id
+                        && matches!(&b.node, cosmic::WidgetNode::Text { content, .. } if content == "Node Identity")
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing Node Identity text box inside content at {w}x{h}")
+                });
+            let refresh = scene
+                .boxes
+                .iter()
+                .find(|b| {
+                    b.id > content.id
+                        && matches!(&b.node, cosmic::WidgetNode::Button { label, .. } if label == "Refresh")
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing Refresh button box inside content at {w}x{h}")
+                });
+
+            let inner_left = content.x + 14.0;
+            let inner_right = content.x + content.width - 14.0;
+            for (name, b) in [("Node Identity", identity), ("Refresh", refresh)] {
+                assert!(
+                    b.x >= inner_left - 0.5
+                        && b.x + b.width <= inner_right + 0.5
+                        && b.x + b.width <= w as f32,
+                    "{name} overflows perigee-drawer-content inner bounds at {w}x{h}: box=({}, w={}) inner=[{}, {}]",
+                    b.x,
+                    b.width,
+                    inner_left,
+                    inner_right
+                );
+            }
+
+            assert!(
+                refresh.x >= identity.x + identity.width - 0.5,
+                "expected Refresh to the right of Node Identity at {w}x{h}: identity=({}, w={}) refresh.x={}",
+                identity.x,
+                identity.width,
+                refresh.x
+            );
+            assert!(
+                identity.y + identity.height > refresh.y && refresh.y + refresh.height > identity.y,
+                "expected Node Identity and Refresh to overlap vertically at {w}x{h}: identity=({}, h={}) refresh=({}, h={})",
+                identity.y,
+                identity.height,
+                refresh.y,
+                refresh.height
+            );
+        }
+
+        for (w, h) in [(489u32, 600u32), (480, 600), (448, 600)] {
+            let _ = app.update(Message::WindowResized(w, h));
+            let scene = app.view_settings_drawer().layout_scene(w as f32, h as f32);
+
+            let content = scene
+                .boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_DRAWER_CONTENT))
+                .unwrap_or_else(|| panic!("missing perigee-drawer-content at {w}x{h}"));
+            let identity = scene
+                .boxes
+                .iter()
+                .find(|b| {
+                    b.id > content.id
+                        && matches!(&b.node, cosmic::WidgetNode::Text { content, .. } if content == "Node Identity")
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing Node Identity text box inside content at {w}x{h}")
+                });
+            let refresh = scene
+                .boxes
+                .iter()
+                .find(|b| {
+                    b.id > content.id
+                        && matches!(&b.node, cosmic::WidgetNode::Button { label, .. } if label == "Refresh")
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing Refresh button box inside content at {w}x{h}")
+                });
+
+            let inner_left = content.x + 14.0;
+            let inner_right = content.x + content.width - 14.0;
+            for (name, b) in [("Node Identity", identity), ("Refresh", refresh)] {
+                assert!(
+                    b.x >= inner_left - 0.5
+                        && b.x + b.width <= inner_right + 0.5
+                        && b.x + b.width <= w as f32,
+                    "{name} overflows perigee-drawer-content inner bounds at {w}x{h}: box=({}, w={}) inner=[{}, {}]",
+                    b.x,
+                    b.width,
+                    inner_left,
+                    inner_right
+                );
+            }
+
+            assert!(
+                refresh.y >= identity.y + identity.height - 0.5,
+                "expected Refresh stacked below Node Identity at {w}x{h}: identity=({}, h={}) refresh.y={}",
+                identity.y,
+                identity.height,
+                refresh.y
+            );
+            assert!(
+                (refresh.x - identity.x).abs() <= 0.5,
+                "expected Refresh left-aligned with Node Identity at {w}x{h}: identity.x={} refresh.x={}",
+                identity.x,
+                refresh.x
+            );
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
