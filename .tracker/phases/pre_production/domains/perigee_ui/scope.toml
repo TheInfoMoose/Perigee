@@ -161,3 +161,10 @@ title = 'Restore narrow WidgetNode::Scrollable/post-scrollable "Close" assertion
 status = "closed"
 severity = "medium"
 created_at = "2026-12-02T04:54:42Z"
+
+[[items.tasks]]
+id = "TASK-0170"
+title = "Assert rendered word-boundary wrapping and inner padded bounds for Trust status_message and error_message across 1440x900, 480x600, and 448x600 (BUG-0063)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-02T12:09:55Z"
