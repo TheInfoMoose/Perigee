@@ -144,7 +144,7 @@ created_at = "2026-12-02T01:22:19Z"
 [[items.tasks]]
 id = "TASK-0168"
 title = "Word-wrap prose Settings/Help drawer headers (BUG-0060) and replace tautological header assertion in test_settings_drawer_navigation_and_visibility (BUG-0061)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-02T04:54:42Z"
 
