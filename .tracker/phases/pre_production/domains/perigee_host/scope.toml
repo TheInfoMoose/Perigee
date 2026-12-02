@@ -211,7 +211,7 @@ created_at = "2026-12-01T14:12:04Z"
 [[items.bugs]]
 id = "BUG-0059"
 title = "ScmStatusTracker::transition allows backward StartPending/Running transitions after StopPending"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-01T22:33:31Z"
 

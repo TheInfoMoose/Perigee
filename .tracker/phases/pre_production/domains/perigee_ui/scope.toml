@@ -46,16 +46,37 @@ created_at = "2026-12-01T14:12:05Z"
 [[items.bugs]]
 id = "BUG-0056"
 title = "Unwrapped Settings/Help drawer headers and Trust Node Identity row overflow perigee-drawer-content on narrow viewports"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-01T22:33:23Z"
 
 [[items.bugs]]
 id = "BUG-0058"
 title = "test_settings_trust_wrapped_text_fits_below_529px_viewport checks outer drawer width instead of inner padded width"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-01T22:33:29Z"
+
+[[items.bugs]]
+id = "BUG-0060"
+title = "Settings and Help drawer headers split words mid-word (including 'Scalin'/'g' at 1440px)"
+status = "pending"
+severity = "low"
+created_at = "2026-12-02T03:43:59Z"
+
+[[items.bugs]]
+id = "BUG-0061"
+title = "test_settings_drawer_navigation_and_visibility header assertion is tautological"
+status = "pending"
+severity = "low"
+created_at = "2026-12-02T03:44:01Z"
+
+[[items.bugs]]
+id = "BUG-0062"
+title = "Narrow Trust drawer layout tests omit horizontal-row breakpoint check and Scrollable/Close assertions"
+status = "pending"
+severity = "low"
+created_at = "2026-12-02T03:44:04Z"
 
 [[items.features]]
 id = "FEAT-0003"

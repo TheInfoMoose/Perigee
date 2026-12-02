@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0060"
+type = "bug"
+title = "Settings and Help drawer headers split words mid-word (including 'Scalin'/'g' at 1440px)"
+status = "pending"
+severity = "low"
+scope_ref = "perigee_ui"
+created_at = "2026-12-02T03:43:59Z"
+updated_at = "2026-12-02T03:44:13Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
