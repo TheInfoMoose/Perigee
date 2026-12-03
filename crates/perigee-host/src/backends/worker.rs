@@ -5,7 +5,7 @@
 //! session's uid and gid, no supplementary groups and no ambient capabilities.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,18 @@ const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Polling interval while waiting for a capture worker to exit.
 const WORKER_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Maximum raw frame payload accepted across the `capture-worker` stdout pipe (64 MiB).
+pub const WORKER_MAX_PIPE_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// 4-byte LE magic sentinel (`b"PRF1"`) introducing a raw binary worker frame header.
+/// Strictly above `MAX_WIRE_FRAME_BYTES` and distinct from `0x7fff_ffff`.
+const WORKER_RAW_FRAME_MAGIC: u32 = 0x5052_4631;
+
+/// Fixed byte length of the raw binary worker frame header following [`WORKER_RAW_FRAME_MAGIC`]:
+/// `frame_index` (8) + `timestamp_us` (8) + `display_id` (4) + `width` (4) + `height` (4) +
+/// `stride` (4) + `pixel_format` (1) + `payload_len` (4).
+const WORKER_RAW_FRAME_HEADER_LEN: usize = 37;
 
 /// The program and leading arguments that start a capture worker:
 /// `perigee-host capture-worker` or `perigee host capture-worker`.
@@ -65,20 +77,36 @@ impl WorkerCommand {
         self.build_with_mode(session, output, CaptureMode::Auto)
     }
 
-    /// Builds the worker process for `session` with the given `capture_mode`: its uid and gid
-    /// (when they differ from ours), no supplementary groups, no ambient capabilities, a cleared
-    /// environment with `XDG_RUNTIME_DIR` set, stdin piped as the parent's lifeline (nothing is
-    /// ever written to it; closing it tells the worker to exit), and stdout piped for frames.
+    /// Builds the worker process for `session` with the given `capture_mode` and [`crate::HostCodec::Raw`].
     pub fn build_with_mode(
         &self,
         session: &ActiveSession,
         output: usize,
         capture_mode: CaptureMode,
     ) -> Command {
+        self.build_with_options(session, output, capture_mode, crate::HostCodec::Raw)
+    }
+
+    /// Builds the worker process for `session` with the given `capture_mode` and `codec`: its uid
+    /// and gid (when they differ from ours), no supplementary groups, no ambient capabilities, a
+    /// cleared environment with `XDG_RUNTIME_DIR` set, stdin piped as the parent's lifeline
+    /// (nothing is ever written to it; closing it tells the worker to exit), and stdout piped for
+    /// frames.
+    pub fn build_with_options(
+        &self,
+        session: &ActiveSession,
+        output: usize,
+        capture_mode: CaptureMode,
+        codec: crate::HostCodec,
+    ) -> Command {
         let mode_arg = match capture_mode {
             CaptureMode::Auto => "auto",
             CaptureMode::Dmabuf => "dmabuf",
             CaptureMode::Shm => "shm",
+        };
+        let codec_arg = match codec {
+            crate::HostCodec::Raw => "raw",
+            crate::HostCodec::Av1 => "av1",
         };
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix_args)
@@ -87,6 +115,8 @@ impl WorkerCommand {
             .arg(output.to_string())
             .arg("--capture-mode")
             .arg(mode_arg)
+            .arg("--codec")
+            .arg(codec_arg)
             .env_clear()
             .env("XDG_RUNTIME_DIR", &session.runtime_dir)
             .env("HOME", "/")
@@ -142,14 +172,118 @@ pub enum WorkerMessage {
     DisplayLayout(Vec<MonitorInfo>),
 }
 
-/// Reads one length-prefixed `WireMessage::Video` or `TopologyMessage::DisplayLayout` message
-/// from a capture worker.
+/// Validates raw frame dimensions and buffer bounds for the worker binary pipe protocol.
+fn validate_worker_frame_geometry(
+    width: u32,
+    height: u32,
+    stride: u32,
+    payload_len: usize,
+) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("capture worker frame has zero dimension ({width}x{height})");
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("capture worker frame width overflows"))?;
+    let stride_usize = stride as usize;
+    if stride_usize < row_bytes {
+        bail!("capture worker frame stride {stride} is smaller than row width {row_bytes}");
+    }
+    if payload_len > WORKER_MAX_PIPE_FRAME_BYTES {
+        bail!(
+            "capture worker frame payload {payload_len} exceeds {WORKER_MAX_PIPE_FRAME_BYTES}-byte pipe limit"
+        );
+    }
+    let min_len = stride_usize
+        .checked_mul((height as usize) - 1)
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or_else(|| anyhow::anyhow!("capture worker frame dimensions overflow"))?;
+    if payload_len < min_len {
+        bail!(
+            "capture worker frame payload {payload_len} is smaller than required {min_len} bytes for {width}x{height} stride {stride}"
+        );
+    }
+    Ok(())
+}
+
+/// Writes one raw BGRA8/RGBA8 [`CapturedFrame`] directly to a capture worker stdout pipe using the
+/// zero-postcard binary frame format (up to [`WORKER_MAX_PIPE_FRAME_BYTES`]).
+pub fn write_worker_frame(writer: &mut impl Write, frame: &CapturedFrame) -> Result<()> {
+    let pixel_format_tag: u8 = match frame.pixel_format {
+        PixelFormat::Bgra8 => 0,
+        PixelFormat::Rgba8 => 1,
+        other => bail!("capture worker cannot write {other:?} frame"),
+    };
+    validate_worker_frame_geometry(frame.width, frame.height, frame.stride, frame.data.len())?;
+    let payload_len = u32::try_from(frame.data.len())
+        .context("capture worker frame payload length overflows u32")?;
+
+    let mut header = [0u8; 4 + WORKER_RAW_FRAME_HEADER_LEN];
+    header[0..4].copy_from_slice(&WORKER_RAW_FRAME_MAGIC.to_le_bytes());
+    header[4..12].copy_from_slice(&frame.frame_index.to_le_bytes());
+    header[12..20].copy_from_slice(&frame.timestamp_us.to_le_bytes());
+    header[20..24].copy_from_slice(&frame.display_id.to_le_bytes());
+    header[24..28].copy_from_slice(&frame.width.to_le_bytes());
+    header[28..32].copy_from_slice(&frame.height.to_le_bytes());
+    header[32..36].copy_from_slice(&frame.stride.to_le_bytes());
+    header[36] = pixel_format_tag;
+    header[37..41].copy_from_slice(&payload_len.to_le_bytes());
+
+    writer
+        .write_all(&header)
+        .context("failed to write capture worker frame header")?;
+    writer
+        .write_all(&frame.data[..payload_len as usize])
+        .context("failed to write capture worker frame payload")?;
+    Ok(())
+}
+
+/// Reads one message from a capture worker: either a raw binary frame introduced by
+/// [`WORKER_RAW_FRAME_MAGIC`] or a length-prefixed `WireMessage::Video` /
+/// `TopologyMessage::DisplayLayout`.
 pub fn read_worker_message(reader: &mut impl Read) -> Result<WorkerMessage> {
-    let mut len = [0u8; 4];
+    let mut prefix = [0u8; 4];
     reader
-        .read_exact(&mut len)
+        .read_exact(&mut prefix)
         .context("capture worker closed its output")?;
-    let len = u32::from_le_bytes(len) as usize;
+    let leading = u32::from_le_bytes(prefix);
+    if leading == WORKER_RAW_FRAME_MAGIC {
+        let mut header = [0u8; WORKER_RAW_FRAME_HEADER_LEN];
+        reader
+            .read_exact(&mut header)
+            .context("capture worker sent a truncated raw frame header")?;
+        let frame_index = u64::from_le_bytes(header[0..8].try_into().expect("8-byte slice"));
+        let timestamp_us = u64::from_le_bytes(header[8..16].try_into().expect("8-byte slice"));
+        let display_id = u32::from_le_bytes(header[16..20].try_into().expect("4-byte slice"));
+        let width = u32::from_le_bytes(header[20..24].try_into().expect("4-byte slice"));
+        let height = u32::from_le_bytes(header[24..28].try_into().expect("4-byte slice"));
+        let stride = u32::from_le_bytes(header[28..32].try_into().expect("4-byte slice"));
+        let pixel_format = match header[32] {
+            0 => PixelFormat::Bgra8,
+            1 => PixelFormat::Rgba8,
+            tag => bail!("capture worker sent an unknown pixel format tag {tag}"),
+        };
+        let payload_len =
+            u32::from_le_bytes(header[33..37].try_into().expect("4-byte slice")) as usize;
+        validate_worker_frame_geometry(width, height, stride, payload_len)?;
+        let mut data = vec![0u8; payload_len];
+        reader
+            .read_exact(&mut data)
+            .context("capture worker sent a truncated raw frame payload")?;
+        return Ok(WorkerMessage::Frame(CapturedFrame {
+            frame_index,
+            timestamp_us,
+            display_id,
+            width,
+            height,
+            stride,
+            pixel_format,
+            data,
+            is_dmabuf_or_metal_handle: false,
+        }));
+    }
+
+    let len = leading as usize;
     if len > MAX_WIRE_FRAME_BYTES {
         bail!("capture worker sent a {len}-byte frame");
     }
@@ -761,7 +895,9 @@ mod tests {
                 "--output",
                 "0",
                 "--capture-mode",
-                "auto"
+                "auto",
+                "--codec",
+                "raw"
             ]
         );
         let envs: Vec<(String, Option<String>)> = cmd
@@ -1107,7 +1243,15 @@ mod tests {
             .collect();
         assert_eq!(
             args,
-            ["capture-worker", "--output", "2", "--capture-mode", "auto"]
+            [
+                "capture-worker",
+                "--output",
+                "2",
+                "--capture-mode",
+                "auto",
+                "--codec",
+                "raw"
+            ]
         );
 
         let worker = WorkerCapturer::new(command, 2);
@@ -1141,7 +1285,9 @@ mod tests {
                 "--output",
                 "1",
                 "--capture-mode",
-                "dmabuf"
+                "dmabuf",
+                "--codec",
+                "raw"
             ]
         );
 
@@ -1380,6 +1526,162 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "broker thread should exit cleanly within 1s, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_write_and_read_worker_frame_4k_roundtrip_and_bounds() {
+        let width: u32 = 3840;
+        let height: u32 = 2160;
+        let stride: u32 = width * 4;
+        let byte_len = (stride as usize) * (height as usize);
+        assert_eq!(byte_len, 33_177_600);
+        assert!(byte_len > MAX_WIRE_FRAME_BYTES);
+
+        let mut data = vec![0x5au8; byte_len];
+        data[0] = 0x11;
+        data[byte_len - 1] = 0xee;
+
+        let frame = CapturedFrame {
+            frame_index: 42,
+            timestamp_us: 987_654_321,
+            display_id: 2,
+            width,
+            height,
+            stride,
+            pixel_format: PixelFormat::Bgra8,
+            data,
+            is_dmabuf_or_metal_handle: true,
+        };
+
+        let mut wire = Vec::with_capacity(4 + WORKER_RAW_FRAME_HEADER_LEN + byte_len);
+        write_worker_frame(&mut wire, &frame).expect("write 4K raw worker frame");
+        assert_eq!(wire.len(), 4 + WORKER_RAW_FRAME_HEADER_LEN + byte_len);
+
+        let decoded = read_worker_frame(&mut wire.as_slice()).expect("read 4K raw worker frame");
+        assert_eq!(decoded.frame_index, frame.frame_index);
+        assert_eq!(decoded.timestamp_us, frame.timestamp_us);
+        assert_eq!(decoded.display_id, frame.display_id);
+        assert_eq!(decoded.width, width);
+        assert_eq!(decoded.height, height);
+        assert_eq!(decoded.stride, stride);
+        assert_eq!(decoded.pixel_format, PixelFormat::Bgra8);
+        assert_eq!(decoded.data.len(), byte_len);
+        assert_eq!(decoded.data[0], 0x11);
+        assert_eq!(decoded.data[byte_len - 1], 0xee);
+        assert!(!decoded.is_dmabuf_or_metal_handle);
+
+        // DisplayLayout ahead of a raw binary frame on the same pipe must still round-trip.
+        let monitors = vec![MonitorInfo {
+            monitor_id: 1,
+            name: "DP-1".to_string(),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale_factor: 1.0,
+            refresh_rate_hz: 60,
+            is_primary: true,
+        }];
+        let mut combined =
+            encode_length_prefixed(&WireMessage::Topology(TopologyMessage::DisplayLayout {
+                monitors: monitors.clone(),
+            }))
+            .unwrap();
+        let small_frame = CapturedFrame {
+            frame_index: 1,
+            timestamp_us: 10,
+            display_id: 1,
+            width: 2,
+            height: 1,
+            stride: 8,
+            pixel_format: PixelFormat::Rgba8,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            is_dmabuf_or_metal_handle: false,
+        };
+        write_worker_frame(&mut combined, &small_frame).unwrap();
+        let mut cursor = combined.as_slice();
+        match read_worker_message(&mut cursor).unwrap() {
+            WorkerMessage::DisplayLayout(decoded_monitors) => {
+                assert_eq!(decoded_monitors, monitors);
+            }
+            other => panic!("expected DisplayLayout, got {other:?}"),
+        }
+        let decoded_small = read_worker_frame(&mut cursor).unwrap();
+        assert_eq!(decoded_small.pixel_format, PixelFormat::Rgba8);
+        assert_eq!(decoded_small.data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // Unknown pixel format tag must error.
+        let mut bad_format = Vec::new();
+        write_worker_frame(&mut bad_format, &small_frame).unwrap();
+        bad_format[36] = 2;
+        assert!(read_worker_frame(&mut bad_format.as_slice()).is_err());
+
+        // Truncated body must error.
+        let mut valid_small = Vec::new();
+        write_worker_frame(&mut valid_small, &small_frame).unwrap();
+        let mut truncated = &valid_small[..valid_small.len() - 1];
+        assert!(read_worker_frame(&mut truncated).is_err());
+
+        // payload_len > WORKER_MAX_PIPE_FRAME_BYTES must error.
+        let mut oversized = valid_small.clone();
+        let too_big = (WORKER_MAX_PIPE_FRAME_BYTES as u32) + 1;
+        oversized[37..41].copy_from_slice(&too_big.to_le_bytes());
+        assert!(read_worker_frame(&mut oversized.as_slice()).is_err());
+    }
+
+    #[test]
+    fn test_worker_command_build_with_options_passes_codec_flag() {
+        let command = WorkerCommand {
+            program: PathBuf::from("/usr/bin/perigee-host"),
+            prefix_args: Vec::new(),
+        };
+        let session = ActiveSession {
+            id: "c1".to_string(),
+            uid: 1000,
+            gid: 1000,
+            user_name: "testuser".to_string(),
+            class: "user".to_string(),
+            session_type: "wayland".to_string(),
+            runtime_dir: PathBuf::from("/run/user/1000"),
+        };
+
+        let av1_cmd =
+            command.build_with_options(&session, 1, CaptureMode::Dmabuf, crate::HostCodec::Av1);
+        let av1_args: Vec<String> = av1_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            av1_args,
+            [
+                "capture-worker",
+                "--output",
+                "1",
+                "--capture-mode",
+                "dmabuf",
+                "--codec",
+                "av1",
+            ]
+        );
+
+        let raw_cmd =
+            command.build_with_options(&session, 1, CaptureMode::Dmabuf, crate::HostCodec::Raw);
+        let raw_args: Vec<String> = raw_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            raw_args,
+            [
+                "capture-worker",
+                "--output",
+                "1",
+                "--capture-mode",
+                "dmabuf",
+                "--codec",
+                "raw",
+            ]
         );
     }
 }

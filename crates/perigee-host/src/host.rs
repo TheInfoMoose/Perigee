@@ -16,10 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
-/// Pause between capture-worker frames (10 fps).
-#[cfg(target_os = "linux")]
-const WORKER_FRAME_INTERVAL: Duration = Duration::from_millis(100);
-
 /// Default UDP socket bind address for `perigee-host` (loopback-only).
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:4433";
 
@@ -242,6 +238,7 @@ pub enum HostTool {
     CaptureWorker {
         output: usize,
         capture_mode: CaptureMode,
+        codec: HostCodec,
     },
     /// Privileged, network-isolated Linux capture broker listening on Unix socket `socket`.
     CaptureBroker { socket: PathBuf },
@@ -505,12 +502,13 @@ fn parse_snapshot_args(args: &[String]) -> Result<HostTool> {
 fn parse_capture_worker_args(args: &[String]) -> Result<HostTool> {
     let mut output = 0usize;
     let mut capture_mode = CaptureMode::Auto;
+    let mut codec = HostCodec::Raw;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
         let Some(value) = args.get(i + 1).filter(|v| !v.is_empty()) else {
             bail!(
-                "usage: perigee-host capture-worker [--output <INDEX>] [--capture-mode <auto|dmabuf|shm>]"
+                "usage: perigee-host capture-worker [--output <INDEX>] [--capture-mode <auto|dmabuf|shm>] [--codec <raw|av1>]"
             );
         };
         match flag {
@@ -523,8 +521,11 @@ fn parse_capture_worker_args(args: &[String]) -> Result<HostTool> {
                 capture_mode = parse_capture_mode(value)
                     .with_context(|| format!("invalid --capture-mode '{value}'"))?;
             }
+            "--codec" => {
+                codec = parse_codec(value).with_context(|| format!("invalid --codec '{value}'"))?;
+            }
             _ => bail!(
-                "usage: perigee-host capture-worker [--output <INDEX>] [--capture-mode <auto|dmabuf|shm>]"
+                "usage: perigee-host capture-worker [--output <INDEX>] [--capture-mode <auto|dmabuf|shm>] [--codec <raw|av1>]"
             ),
         }
         i += 2;
@@ -532,6 +533,7 @@ fn parse_capture_worker_args(args: &[String]) -> Result<HostTool> {
     Ok(HostTool::CaptureWorker {
         output,
         capture_mode,
+        codec,
     })
 }
 
@@ -657,8 +659,48 @@ fn watch_lifeline<R: std::io::Read + Send + 'static>(
     })
 }
 
-/// Fits a captured frame to the wire budget so `RawVideoEncoder` passes it through unscaled.
+/// Returns the `(max_frame_bytes, frame_interval)` budget for `capture-worker` under `codec`.
 #[cfg(target_os = "linux")]
+fn worker_frame_budget_and_interval(codec: HostCodec) -> (usize, Duration) {
+    match codec {
+        HostCodec::Raw => (
+            crate::RAW_FRAME_MAX_BYTES,
+            Duration::from_nanos(1_000_000_000 / u64::from(crate::daemon::LIVE_RAW_FPS)),
+        ),
+        HostCodec::Av1 => (
+            crate::backends::worker::WORKER_MAX_PIPE_FRAME_BYTES,
+            Duration::from_nanos(1_000_000_000 / u64::from(crate::daemon::LIVE_AV1_FPS)),
+        ),
+    }
+}
+
+/// Prepares a captured frame for the `capture-worker` pipe under `codec`: returns tightly packed
+/// frames within the codec's byte budget untouched, and otherwise packs/fits them via
+/// [`crate::fit_raw_frame`].
+#[cfg(target_os = "linux")]
+fn prepare_worker_frame(
+    frame: &crate::CapturedFrame,
+    codec: HostCodec,
+) -> anyhow::Result<crate::CapturedFrame> {
+    let (max_bytes, _) = worker_frame_budget_and_interval(codec);
+    let packed_row = frame.width.checked_mul(4);
+    let expected_len = (frame.stride as usize).checked_mul(frame.height as usize);
+    if matches!(
+        frame.pixel_format,
+        perigee_protocol::PixelFormat::Bgra8 | perigee_protocol::PixelFormat::Rgba8
+    ) && frame.width > 0
+        && frame.height > 0
+        && packed_row == Some(frame.stride)
+        && expected_len == Some(frame.data.len())
+        && frame.data.len() <= max_bytes
+    {
+        return Ok(frame.clone());
+    }
+    crate::fit_raw_frame(frame, max_bytes)
+}
+
+/// Fits a captured frame to the wire budget so `RawVideoEncoder` passes it through unscaled.
+#[cfg(all(target_os = "linux", test))]
 fn worker_frame_message(
     frame: &crate::CapturedFrame,
 ) -> anyhow::Result<perigee_protocol::WireMessage> {
@@ -765,6 +807,7 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
             HostTool::CaptureWorker {
                 output,
                 capture_mode,
+                codec,
             } => {
                 use std::io::Write;
 
@@ -799,18 +842,20 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                         return Ok("capture-worker: the reader closed the pipe".to_string());
                     }
                 }
+                let (_, frame_interval) = worker_frame_budget_and_interval(*codec);
                 loop {
+                    let loop_start = std::time::Instant::now();
                     let frame = capturer.capture_next_frame()?;
-                    let message = worker_frame_message(&frame)?;
-                    let framed = perigee_protocol::encode_length_prefixed(&message)?;
-                    if stdout
-                        .write_all(&framed)
-                        .and_then(|()| stdout.flush())
-                        .is_err()
+                    let prepared = prepare_worker_frame(&frame, *codec)?;
+                    if crate::backends::worker::write_worker_frame(&mut stdout, &prepared).is_err()
+                        || stdout.flush().is_err()
                     {
                         return Ok("capture-worker: the reader closed the pipe".to_string());
                     }
-                    std::thread::sleep(WORKER_FRAME_INTERVAL);
+                    let remaining = frame_interval.saturating_sub(loop_start.elapsed());
+                    if !remaining.is_zero() {
+                        std::thread::sleep(remaining);
+                    }
                 }
             }
             HostTool::CaptureBroker { socket } => {
@@ -1715,6 +1760,7 @@ mod tests {
             HostCommand::Tool(HostTool::CaptureWorker {
                 output: 0,
                 capture_mode: CaptureMode::Auto,
+                codec: HostCodec::Raw,
             })
         );
         let two: Vec<String> = ["capture-worker", "--output", "2"]
@@ -1726,6 +1772,7 @@ mod tests {
             HostCommand::Tool(HostTool::CaptureWorker {
                 output: 2,
                 capture_mode: CaptureMode::Auto,
+                codec: HostCodec::Raw,
             })
         );
         let bad: Vec<String> = ["capture-worker", "--bogus"]
@@ -1786,6 +1833,7 @@ mod tests {
             HostCommand::Tool(HostTool::CaptureWorker {
                 output: 1,
                 capture_mode: CaptureMode::Shm,
+                codec: HostCodec::Raw,
             })
         );
         assert_eq!(
@@ -1793,6 +1841,7 @@ mod tests {
             HostCommand::Tool(HostTool::CaptureWorker {
                 output: 0,
                 capture_mode: CaptureMode::Auto,
+                codec: HostCodec::Raw,
             })
         );
         assert!(
@@ -1934,5 +1983,86 @@ mod tests {
         assert!(
             parse_host_args(&s(&["capture-broker", "--unknown"]), HostOptions::default()).is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_prepare_worker_frame_preserves_full_res_under_av1_and_fits_raw() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            worker_frame_budget_and_interval(HostCodec::Av1),
+            (
+                crate::backends::worker::WORKER_MAX_PIPE_FRAME_BYTES,
+                Duration::from_nanos(1_000_000_000 / 30),
+            )
+        );
+        assert_eq!(
+            worker_frame_budget_and_interval(HostCodec::Raw),
+            (
+                crate::RAW_FRAME_MAX_BYTES,
+                Duration::from_nanos(1_000_000_000 / 10),
+            )
+        );
+
+        assert_eq!(
+            parse_host_args(
+                &s(&["capture-worker", "--codec", "av1"]),
+                HostOptions::default(),
+            )
+            .unwrap(),
+            HostCommand::Tool(HostTool::CaptureWorker {
+                output: 0,
+                capture_mode: CaptureMode::Auto,
+                codec: HostCodec::Av1,
+            })
+        );
+        assert!(
+            parse_host_args(
+                &s(&["capture-worker", "--codec", "bogus"]),
+                HostOptions::default(),
+            )
+            .is_err()
+        );
+
+        let frame_1080p = crate::CapturedFrame {
+            frame_index: 1,
+            timestamp_us: 100,
+            display_id: 1,
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            pixel_format: perigee_protocol::PixelFormat::Bgra8,
+            data: vec![0x22u8; 1920 * 1080 * 4],
+            is_dmabuf_or_metal_handle: false,
+        };
+        let av1_1080p = prepare_worker_frame(&frame_1080p, HostCodec::Av1).unwrap();
+        assert_eq!((av1_1080p.width, av1_1080p.height), (1920, 1080));
+        assert_eq!(av1_1080p.stride, 1920 * 4);
+        assert_eq!(av1_1080p.data.len(), 8_294_400);
+
+        let raw_1080p = prepare_worker_frame(&frame_1080p, HostCodec::Raw).unwrap();
+        assert!(raw_1080p.data.len() <= crate::RAW_FRAME_MAX_BYTES);
+        assert!(raw_1080p.width < 1920 && raw_1080p.height < 1080);
+
+        let frame_4k = crate::CapturedFrame {
+            frame_index: 2,
+            timestamp_us: 200,
+            display_id: 1,
+            width: 3840,
+            height: 2160,
+            stride: 3840 * 4,
+            pixel_format: perigee_protocol::PixelFormat::Bgra8,
+            data: vec![0x33u8; 3840 * 2160 * 4],
+            is_dmabuf_or_metal_handle: false,
+        };
+        let av1_4k = prepare_worker_frame(&frame_4k, HostCodec::Av1).unwrap();
+        assert_eq!((av1_4k.width, av1_4k.height), (3840, 2160));
+        assert_eq!(av1_4k.stride, 3840 * 4);
+        assert_eq!(av1_4k.data.len(), 33_177_600);
+
+        let raw_4k = prepare_worker_frame(&frame_4k, HostCodec::Raw).unwrap();
+        assert!(raw_4k.data.len() <= crate::RAW_FRAME_MAX_BYTES);
+        assert!(raw_4k.width < 3840 && raw_4k.height < 2160);
     }
 }

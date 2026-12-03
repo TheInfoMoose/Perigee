@@ -15,7 +15,7 @@ Environment=PERIGEE_CONFIG_DIR=/var/lib/perigee
 Environment=PERIGEE_BROKER_SOCKET=/run/perigee/capture-broker.sock
 # Set PERIGEE_BIND_INTERFACE=<vpn interface> (e.g. wg0) in a drop-in;
 # without it the host listens on 127.0.0.1:4433 only.
-ExecStart=/usr/bin/perigee-host --media follow-seat
+ExecStart=/usr/bin/perigee-host --media follow-seat --codec av1
 Restart=on-failure
 RestartSec=5
 # CAP_NET_RAW: SO_BINDTODEVICE for --interface / PERIGEE_BIND_INTERFACE.
