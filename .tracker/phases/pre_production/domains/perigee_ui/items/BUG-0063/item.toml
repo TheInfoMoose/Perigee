@@ -2,11 +2,11 @@
 id = "BUG-0063"
 type = "bug"
 title = "Trust status_message and error_message prose-wrapping call sites lack word-boundary test assertions"
-status = "pending"
+status = "closed"
 severity = "low"
 scope_ref = "perigee_ui"
 created_at = "2026-12-02T11:54:10Z"
-updated_at = "2026-12-02T11:54:56Z"
+updated_at = "2026-12-03T01:44:25Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-03"
+commit = "fab15af"
+summary = "Phase 11g review PASS: STEP 11GA added rendered word-boundary wrapping and inner padded bounds test for Trust status_message and error_message"

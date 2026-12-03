@@ -81,7 +81,7 @@ created_at = "2026-12-02T03:44:04Z"
 [[items.bugs]]
 id = "BUG-0063"
 title = "Trust status_message and error_message prose-wrapping call sites lack word-boundary test assertions"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-02T11:54:10Z"
 
