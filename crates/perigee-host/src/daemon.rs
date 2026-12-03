@@ -488,18 +488,20 @@ impl HostSessionEngine {
         self.stop_tx.subscribe()
     }
 
-    /// Spawns the main GPU frame capture loop and 20 ms Opus audio loopback stream.
+    /// Spawns the main GPU frame capture loop.
     pub async fn run_capture_loop(&self, outgoing_tx: mpsc::Sender<WireMessage>) -> Result<()> {
         self.run_capture_loop_with_video(outgoing_tx.clone(), outgoing_tx)
             .await
     }
 
     /// Spawns the main GPU frame capture loop (sending video frames to `video_tx` with
-    /// non-blocking drop on backpressure) and the 20 ms Opus audio loopback stream on
-    /// `outgoing_tx`.
+    /// non-blocking drop on backpressure).
+    ///
+    /// Stand-in audio loopback is intentionally not started here until real Opus capture
+    /// is implemented (`FEAT-0012`).
     pub async fn run_capture_loop_with_video(
         &self,
-        outgoing_tx: mpsc::Sender<WireMessage>,
+        _outgoing_tx: mpsc::Sender<WireMessage>,
         video_tx: mpsc::Sender<WireMessage>,
     ) -> Result<()> {
         info!(
@@ -639,10 +641,6 @@ impl HostSessionEngine {
                 }
             }
         });
-
-        self.audio_capturer
-            .start_loopback_capture(outgoing_tx)
-            .await?;
 
         Ok(())
     }
@@ -1349,8 +1347,8 @@ mod tests {
         LoopbackPeers, QuicClientTransport, QuicServerListener, QuicTransportConfig,
     };
     use perigee_protocol::{
-        AudioCodec, AudioDirection, ClipboardPayload, ElementState, InputEvent, MonitorInfo,
-        MouseButtonCode, VirtualChannelMessage, encode_length_prefixed,
+        ClipboardPayload, ElementState, InputEvent, MonitorInfo, MouseButtonCode,
+        VirtualChannelMessage, encode_length_prefixed,
     };
 
     struct FailingCapturer;
@@ -1450,9 +1448,6 @@ mod tests {
                     assert_eq!(v.height, monitors[0].height);
                     assert!(v.is_keyframe);
                 }
-                WireMessage::Audio(a) => {
-                    assert_eq!(a.codec, AudioCodec::Opus);
-                }
                 other => panic!("Unexpected wire message from capture loop: {other:?}"),
             }
 
@@ -1540,10 +1535,9 @@ mod tests {
         assert_eq!(session.session_id, session_token);
         assert_eq!(daemon.active_session_count().await, 1);
 
-        // 3. Receive outbound Video and Audio frames pumped over QUIC unidirectional streams
-        let mut saw_video = false;
-        let mut saw_audio = false;
-        for _ in 0..16 {
+        // 3. Receive outbound Video frames pumped over QUIC unidirectional streams and verify zero unsolicited Audio
+        let mut video_frames = 0usize;
+        for _ in 0..3 {
             let msg = tokio::time::timeout(Duration::from_secs(5), client_conn.recv_uni_message())
                 .await
                 .expect("Timed out waiting for outbound media stream")
@@ -1554,26 +1548,17 @@ mod tests {
                     assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
                     assert_eq!(v.codec, VideoCodec::RawBgra);
                     assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
-                    saw_video = true;
+                    video_frames += 1;
                 }
                 WireMessage::Audio(a) => {
-                    assert_eq!(a.codec, AudioCodec::Opus);
-                    assert_eq!(a.direction, AudioDirection::HostToClientSpeaker);
-                    saw_audio = true;
+                    panic!("Unexpected unsolicited WireMessage::Audio over QUIC stream: {a:?}");
                 }
                 _ => {}
             }
-            if saw_video && saw_audio {
-                break;
-            }
         }
         assert!(
-            saw_video,
-            "Expected outbound VideoFrameMessage over QUIC stream"
-        );
-        assert!(
-            saw_audio,
-            "Expected outbound AudioFrameMessage over QUIC stream"
+            video_frames >= 3,
+            "Expected multiple outbound VideoFrameMessages over QUIC stream"
         );
 
         // 4. Send inbound QUIC datagrams (InputEvent + FrameAck) and verify routing to HostSessionEngine
@@ -1856,10 +1841,7 @@ mod tests {
             .await
             .expect("Surviving session 2 should continue streaming media")
             .expect("Failed to receive media on surviving session 2");
-        assert!(matches!(
-            c2_media,
-            WireMessage::Video(_) | WireMessage::Audio(_)
-        ));
+        assert!(matches!(c2_media, WireMessage::Video(_)));
 
         daemon.shutdown_all_sessions().await;
         assert!(!s2.is_running());
@@ -2504,5 +2486,74 @@ mod tests {
             assert_eq!(av1_msg.width, STANDIN_FRAME_WIDTH);
             assert_eq!(av1_msg.height, STANDIN_FRAME_HEIGHT);
         }
+    }
+
+    #[tokio::test]
+    async fn test_capture_loop_emits_no_standin_audio() {
+        let session = HostSessionEngine::new(
+            "no-standin-audio-test".to_string(),
+            CaptureBackendType::WaylandPipeWire,
+            EncoderConfig::default(),
+        )
+        .expect("HostSessionEngine::new should succeed");
+
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(32);
+        let (video_tx, mut video_rx) = mpsc::channel(32);
+        session
+            .run_capture_loop_with_video(outgoing_tx, video_tx)
+            .await
+            .expect("run_capture_loop_with_video should succeed");
+
+        assert!(
+            !session.audio_capturer.is_capturing(),
+            "HostSessionEngine must not start stand-in audio capture automatically"
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut video_count = 0usize;
+        while let Ok(msg) = video_rx.try_recv() {
+            match msg {
+                WireMessage::Video(v) => {
+                    assert_eq!(v.width, STANDIN_FRAME_WIDTH);
+                    assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
+                    assert_eq!(v.codec, VideoCodec::RawBgra);
+                    assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
+                    video_count += 1;
+                }
+                other => panic!("Expected only WireMessage::Video on video_rx, got {other:?}"),
+            }
+        }
+        if video_count == 0 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), video_rx.recv())
+                .await
+                .expect("Timed out waiting for VideoFrameMessage")
+                .expect("video_rx closed before yielding a frame");
+            match msg {
+                WireMessage::Video(v) => {
+                    assert_eq!(v.width, STANDIN_FRAME_WIDTH);
+                    assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
+                    assert_eq!(v.codec, VideoCodec::RawBgra);
+                    assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
+                    video_count += 1;
+                }
+                other => panic!("Expected WireMessage::Video on video_rx, got {other:?}"),
+            }
+        }
+        assert!(video_count >= 1, "Expected at least one valid video frame");
+
+        let mut audio_count = 0usize;
+        while let Ok(msg) = outgoing_rx.try_recv() {
+            if matches!(msg, WireMessage::Audio(_)) {
+                audio_count += 1;
+            }
+        }
+        assert_eq!(
+            audio_count, 0,
+            "Expected zero WireMessage::Audio messages on outgoing_rx"
+        );
+        assert!(!session.audio_capturer.is_capturing());
+
+        session.stop();
     }
 }

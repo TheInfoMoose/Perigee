@@ -270,9 +270,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use tokio::sync::mpsc;
 
-    use perigee_protocol::{
-        AudioCodec, AudioDirection, ControlMessage, HandshakeMessage, VideoCodec, WireMessage,
-    };
+    use perigee_protocol::{ControlMessage, HandshakeMessage, VideoCodec, WireMessage};
 
     #[tokio::test]
     async fn test_forced_keyframe_on_packet_loss() {
@@ -386,42 +384,52 @@ mod tests {
         assert!(session_2.is_running());
         assert!(daemon.get_session(&session_id_1).await.is_some());
 
-        // Start capture + 20ms Opus audio loopback on session_1 and verify emitted frames
+        // Start capture on session_1 and verify emitted frames contain valid video and zero unsolicited audio
         let (wire_tx, mut wire_rx) = mpsc::channel(32);
         session_1.run_capture_loop(wire_tx).await.unwrap();
-        assert!(session_1.audio_capturer.is_capturing());
+        assert!(!session_1.audio_capturer.is_capturing());
 
         let mut saw_video = false;
         let mut saw_audio = false;
-        for _ in 0..10 {
-            if let Some(msg) = wire_rx.recv().await {
-                match msg {
-                    WireMessage::Video(v) => {
-                        assert_eq!(v.width, STANDIN_FRAME_WIDTH);
-                        assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
-                        assert_eq!(v.codec, VideoCodec::RawBgra);
-                        assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
-                        saw_video = true;
-                    }
-                    WireMessage::Audio(a) => {
-                        assert_eq!(a.codec, AudioCodec::Opus);
-                        assert_eq!(a.direction, AudioDirection::HostToClientSpeaker);
-                        assert_eq!(a.channels, OPUS_CHANNELS);
-                        assert_eq!(a.sample_rate, OPUS_SAMPLE_RATE_HZ);
-                        assert_eq!(a.payload.len(), OPUS_PAYLOAD_BYTES);
-                        saw_audio = true;
-                    }
-                    _ => {}
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(80);
+        while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, wire_rx.recv()).await {
+            match msg {
+                WireMessage::Video(v) => {
+                    assert_eq!(v.width, STANDIN_FRAME_WIDTH);
+                    assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
+                    assert_eq!(v.codec, VideoCodec::RawBgra);
+                    assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
+                    saw_video = true;
                 }
-                if saw_video && saw_audio {
-                    break;
+                WireMessage::Audio(_) => {
+                    saw_audio = true;
                 }
+                _ => {}
+            }
+        }
+        if !saw_video {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(2), wire_rx.recv())
+                .await
+                .expect("Timed out waiting for VideoFrameMessage")
+                .expect("wire_rx closed before yielding a frame");
+            match msg {
+                WireMessage::Video(v) => {
+                    assert_eq!(v.width, STANDIN_FRAME_WIDTH);
+                    assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
+                    assert_eq!(v.codec, VideoCodec::RawBgra);
+                    assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
+                    saw_video = true;
+                }
+                WireMessage::Audio(_) => {
+                    saw_audio = true;
+                }
+                _ => {}
             }
         }
         assert!(saw_video, "Capture loop should emit VideoFrameMessage");
         assert!(
-            saw_audio,
-            "Audio loopback should emit 20ms Opus AudioFrameMessage"
+            !saw_audio,
+            "Capture loop must not emit unsolicited stand-in AudioFrameMessage"
         );
 
         // Terminate session_1 and verify it stops and is removed from active_sessions

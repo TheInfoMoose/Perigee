@@ -81,7 +81,7 @@ async fn test_real_host_and_client_full_lifecycle() {
     .expect("timed out waiting for active_session_count == 1");
     assert_eq!(daemon.active_session_count().await, 1);
 
-    // c. take_video_rx() yields at least one DecodedFrameSurface.
+    // c. take_video_rx() yields at least one valid full-frame DecodedFrameSurface and zero unsolicited audio.
     let mut video_rx = session
         .take_video_rx()
         .expect("video_rx should be available");
@@ -89,7 +89,15 @@ async fn test_real_host_and_client_full_lifecycle() {
         .await
         .expect("timed out waiting for DecodedFrameSurface")
         .expect("video_rx closed before yielding a frame");
-    assert!(!frame.data.is_empty());
+    let validation = frame.validate();
+    validation.expect("default StandIn+Raw frame must be a valid full BGRA8 buffer");
+    assert_eq!(frame.width, perigee_host::STANDIN_FRAME_WIDTH);
+    assert_eq!(frame.height, perigee_host::STANDIN_FRAME_HEIGHT);
+    assert_eq!(frame.data.len(), (frame.width * frame.height * 4) as usize);
+    assert!(
+        session.bridge.pipeline.audio_buffer.lock().await.is_empty(),
+        "no fake stand-in Opus frames should be pushed over QUIC"
+    );
 
     // d. Send a MouseMove input event over the session input channel.
     tokio::time::timeout(
