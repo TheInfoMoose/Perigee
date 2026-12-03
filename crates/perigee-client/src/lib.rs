@@ -22,5 +22,5 @@ pub use render::*;
 pub use session::*;
 pub use window::{
     MIN_VIEWER_HEIGHT, MIN_VIEWER_WIDTH, ViewerWindowConfig, ViewportRect,
-    compute_letterbox_viewport, format_window_title, run_viewer_window,
+    compute_letterbox_viewport, format_window_title, map_surface_point_to_frame, run_viewer_window,
 };

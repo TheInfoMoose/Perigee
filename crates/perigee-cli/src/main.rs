@@ -206,6 +206,7 @@ async fn run_connect_window(
     let video_rx = session
         .take_video_rx()
         .ok_or_else(|| anyhow!("client session video receiver is unavailable"))?;
+    let input_tx = session.input_tx.clone();
 
     let (window_shutdown_tx, mut window_shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -279,7 +280,7 @@ async fn run_connect_window(
         ..Default::default()
     };
     let window_result = tokio::task::block_in_place(|| {
-        run_viewer_window(viewer_config, video_rx, window_shutdown_tx)
+        run_viewer_window(viewer_config, video_rx, input_tx, window_shutdown_tx)
     });
     let host_terminated = lifecycle_task.await?;
     window_result?;

@@ -11,14 +11,17 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
-use perigee_protocol::PixelFormat;
+use perigee_protocol::{
+    ElementState as ProtocolElementState, InputEvent, KeyModifiers, MouseButtonCode, PixelFormat,
+    WheelUnit,
+};
 use tokio::sync::mpsc::error::TryRecvError;
 use tracing::{debug, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::render::{DecodedFrameSurface, WgpuRenderPipeline};
@@ -115,6 +118,272 @@ pub fn compute_letterbox_viewport(
         width,
         height,
     }
+}
+
+/// Maps a pointer position in surface pixel coordinates into the remote frame's pixel
+/// coordinates (`[0, frame_w - 1] x [0, frame_h - 1]`), inverting the letterbox viewport
+/// computed by [`compute_letterbox_viewport`] and clamping points inside letterbox/pillarbox
+/// bars to the frame edges.
+///
+/// Returns `None` if the viewport is degenerate (any zero dimension) or if either input
+/// coordinate is non-finite.
+pub fn map_surface_point_to_frame(
+    surface_x: f64,
+    surface_y: f64,
+    surface_w: u32,
+    surface_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(f64, f64)> {
+    let vp = compute_letterbox_viewport(surface_w, surface_h, frame_w, frame_h);
+    if vp.width <= 0.0 || vp.height <= 0.0 || !surface_x.is_finite() || !surface_y.is_finite() {
+        return None;
+    }
+
+    let norm_x = ((surface_x - f64::from(vp.x)) / f64::from(vp.width)).clamp(0.0, 1.0);
+    let norm_y = ((surface_y - f64::from(vp.y)) / f64::from(vp.height)).clamp(0.0, 1.0);
+
+    Some((
+        norm_x * f64::from(frame_w.saturating_sub(1)),
+        norm_y * f64::from(frame_h.saturating_sub(1)),
+    ))
+}
+
+/// Returns `true` strictly when the viewer's local exit chord (`Ctrl+Alt+Shift+Q`) is pressed.
+///
+/// Bare `Escape` and `Ctrl+Q` return `false` so they are forwarded to the remote host.
+fn is_viewer_exit_chord(
+    physical_key: PhysicalKey,
+    logical_key: &Key,
+    modifiers: ModifiersState,
+    state: ElementState,
+) -> bool {
+    if state != ElementState::Pressed {
+        return false;
+    }
+    if !(modifiers.control_key() && modifiers.alt_key() && modifiers.shift_key()) {
+        return false;
+    }
+    physical_key == PhysicalKey::Code(KeyCode::KeyQ)
+        || matches!(logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("q"))
+}
+
+fn map_winit_element_state(state: ElementState) -> ProtocolElementState {
+    match state {
+        ElementState::Pressed => ProtocolElementState::Pressed,
+        ElementState::Released => ProtocolElementState::Released,
+    }
+}
+
+/// Translates a `winit` mouse button into the wire protocol [`MouseButtonCode`].
+fn map_winit_mouse_button(button: MouseButton) -> MouseButtonCode {
+    match button {
+        MouseButton::Left => MouseButtonCode::Left,
+        MouseButton::Right => MouseButtonCode::Right,
+        MouseButton::Middle => MouseButtonCode::Middle,
+        MouseButton::Back => MouseButtonCode::Back,
+        MouseButton::Forward => MouseButtonCode::Forward,
+        MouseButton::Other(n) => MouseButtonCode::Other(n),
+    }
+}
+
+/// Translates a `winit` mouse wheel delta into [`InputEvent::MouseWheel`], returning `None`
+/// for non-finite or zero deltas.
+fn map_winit_mouse_wheel(delta: MouseScrollDelta) -> Option<InputEvent> {
+    match delta {
+        MouseScrollDelta::LineDelta(dx, dy) => {
+            if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+                return None;
+            }
+            Some(InputEvent::MouseWheel {
+                delta_x: dx,
+                delta_y: dy,
+                unit: WheelUnit::Line,
+            })
+        }
+        MouseScrollDelta::PixelDelta(pos) => {
+            if !pos.x.is_finite() || !pos.y.is_finite() || (pos.x == 0.0 && pos.y == 0.0) {
+                return None;
+            }
+            let dx = pos.x as f32;
+            let dy = pos.y as f32;
+            if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+                return None;
+            }
+            Some(InputEvent::MouseWheel {
+                delta_x: dx,
+                delta_y: dy,
+                unit: WheelUnit::Pixel,
+            })
+        }
+    }
+}
+
+fn physical_key_to_evdev_scancode(physical_key: PhysicalKey) -> u32 {
+    let PhysicalKey::Code(code) = physical_key else {
+        return 0;
+    };
+    match code {
+        KeyCode::Escape => 1,
+        KeyCode::Digit1 => 2,
+        KeyCode::Digit2 => 3,
+        KeyCode::Digit3 => 4,
+        KeyCode::Digit4 => 5,
+        KeyCode::Digit5 => 6,
+        KeyCode::Digit6 => 7,
+        KeyCode::Digit7 => 8,
+        KeyCode::Digit8 => 9,
+        KeyCode::Digit9 => 10,
+        KeyCode::Digit0 => 11,
+        KeyCode::Minus => 12,
+        KeyCode::Equal => 13,
+        KeyCode::Backspace => 14,
+        KeyCode::Tab => 15,
+        KeyCode::KeyQ => 16,
+        KeyCode::KeyW => 17,
+        KeyCode::KeyE => 18,
+        KeyCode::KeyR => 19,
+        KeyCode::KeyT => 20,
+        KeyCode::KeyY => 21,
+        KeyCode::KeyU => 22,
+        KeyCode::KeyI => 23,
+        KeyCode::KeyO => 24,
+        KeyCode::KeyP => 25,
+        KeyCode::BracketLeft => 26,
+        KeyCode::BracketRight => 27,
+        KeyCode::Enter => 28,
+        KeyCode::ControlLeft => 29,
+        KeyCode::KeyA => 30,
+        KeyCode::KeyS => 31,
+        KeyCode::KeyD => 32,
+        KeyCode::KeyF => 33,
+        KeyCode::KeyG => 34,
+        KeyCode::KeyH => 35,
+        KeyCode::KeyJ => 36,
+        KeyCode::KeyK => 37,
+        KeyCode::KeyL => 38,
+        KeyCode::Semicolon => 39,
+        KeyCode::Quote => 40,
+        KeyCode::Backquote => 41,
+        KeyCode::ShiftLeft => 42,
+        KeyCode::Backslash => 43,
+        KeyCode::KeyZ => 44,
+        KeyCode::KeyX => 45,
+        KeyCode::KeyC => 46,
+        KeyCode::KeyV => 47,
+        KeyCode::KeyB => 48,
+        KeyCode::KeyN => 49,
+        KeyCode::KeyM => 50,
+        KeyCode::Comma => 51,
+        KeyCode::Period => 52,
+        KeyCode::Slash => 53,
+        KeyCode::ShiftRight => 54,
+        KeyCode::AltLeft => 56,
+        KeyCode::Space => 57,
+        KeyCode::CapsLock => 58,
+        KeyCode::F1 => 59,
+        KeyCode::F2 => 60,
+        KeyCode::F3 => 61,
+        KeyCode::F4 => 62,
+        KeyCode::F5 => 63,
+        KeyCode::F6 => 64,
+        KeyCode::F7 => 65,
+        KeyCode::F8 => 66,
+        KeyCode::F9 => 67,
+        KeyCode::F10 => 68,
+        KeyCode::F11 => 87,
+        KeyCode::F12 => 88,
+        KeyCode::ControlRight => 97,
+        KeyCode::AltRight => 100,
+        KeyCode::Home => 102,
+        KeyCode::ArrowUp => 103,
+        KeyCode::PageUp => 104,
+        KeyCode::ArrowLeft => 105,
+        KeyCode::ArrowRight => 106,
+        KeyCode::End => 107,
+        KeyCode::ArrowDown => 108,
+        KeyCode::PageDown => 109,
+        KeyCode::Insert => 110,
+        KeyCode::Delete => 111,
+        KeyCode::SuperLeft => 125,
+        KeyCode::SuperRight => 126,
+        _ => 0,
+    }
+}
+
+fn logical_key_to_code(logical_key: &Key) -> u32 {
+    match logical_key {
+        Key::Character(ch) => {
+            let mut chars = ch.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => u32::from(c),
+                _ => 0,
+            }
+        }
+        Key::Named(named) => match named {
+            NamedKey::Escape => 0x1b,
+            NamedKey::Enter => 0xff0d,
+            NamedKey::Tab => 0xff09,
+            NamedKey::Backspace => 0xff08,
+            NamedKey::Space => u32::from(b' '),
+            NamedKey::Delete => 0xffff,
+            NamedKey::Insert => 0xff63,
+            NamedKey::Home => 0xff50,
+            NamedKey::End => 0xff57,
+            NamedKey::PageUp => 0xff55,
+            NamedKey::PageDown => 0xff56,
+            NamedKey::ArrowLeft => 0xff51,
+            NamedKey::ArrowUp => 0xff52,
+            NamedKey::ArrowRight => 0xff53,
+            NamedKey::ArrowDown => 0xff54,
+            NamedKey::F1 => 0xffbe,
+            NamedKey::F2 => 0xffbf,
+            NamedKey::F3 => 0xffc0,
+            NamedKey::F4 => 0xffc1,
+            NamedKey::F5 => 0xffc2,
+            NamedKey::F6 => 0xffc3,
+            NamedKey::F7 => 0xffc4,
+            NamedKey::F8 => 0xffc5,
+            NamedKey::F9 => 0xffc6,
+            NamedKey::F10 => 0xffc7,
+            NamedKey::F11 => 0xffc8,
+            NamedKey::F12 => 0xffc9,
+            NamedKey::CapsLock => 0xffe5,
+            NamedKey::Shift => 0xffe1,
+            NamedKey::Control => 0xffe3,
+            NamedKey::Alt => 0xffe9,
+            NamedKey::Super => 0xffeb,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Translates a `winit` keyboard event into [`InputEvent::KeyEvent`], returning `None` only
+/// when neither a hardware `evdev` scancode nor a logical key code can be resolved.
+fn map_winit_key_event(
+    physical_key: PhysicalKey,
+    logical_key: &Key,
+    state: ElementState,
+    modifiers: ModifiersState,
+) -> Option<InputEvent> {
+    let scancode = physical_key_to_evdev_scancode(physical_key);
+    let key_code = logical_key_to_code(logical_key);
+    if scancode == 0 && key_code == 0 {
+        return None;
+    }
+
+    Some(InputEvent::KeyEvent {
+        key_code,
+        scancode,
+        state: map_winit_element_state(state),
+        modifiers: KeyModifiers {
+            shift: modifiers.shift_key(),
+            ctrl: modifiers.control_key(),
+            alt: modifiers.alt_key(),
+            logo: modifiers.super_key(),
+        },
+    })
 }
 
 /// Formats the viewer window title, truncating overly long base strings safely on
@@ -527,9 +796,12 @@ impl GpuState {
 struct ViewerApp {
     config: ViewerWindowConfig,
     frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+    input_tx: tokio::sync::mpsc::Sender<InputEvent>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     gpu: Option<GpuState>,
     pending_frame: Option<DecodedFrameSurface>,
+    last_frame_size: Option<(u32, u32)>,
+    last_pointer_pos: Option<(f64, f64)>,
     modifiers: ModifiersState,
     disconnected: bool,
     fatal_error: Option<anyhow::Error>,
@@ -559,6 +831,8 @@ impl ViewerApp {
         let Some(frame) = latest else {
             return false;
         };
+
+        self.last_frame_size = Some((frame.width, frame.height));
 
         if let Some(ref mut gpu) = self.gpu {
             if let Err(err) = gpu.upload_frame(&frame, &self.config.title) {
@@ -597,10 +871,11 @@ impl ApplicationHandler for ViewerApp {
 
         match GpuState::new(Arc::clone(&window)) {
             Ok(mut gpu) => {
-                if let Some(frame) = self.pending_frame.take()
-                    && let Err(err) = gpu.upload_frame(&frame, &self.config.title)
-                {
-                    warn!(error = %err, "Failed to upload initial pending frame");
+                if let Some(frame) = self.pending_frame.take() {
+                    self.last_frame_size = Some((frame.width, frame.height));
+                    if let Err(err) = gpu.upload_frame(&frame, &self.config.title) {
+                        warn!(error = %err, "Failed to upload initial pending frame");
+                    }
                 }
                 gpu.window.request_redraw();
                 self.gpu = Some(gpu);
@@ -635,19 +910,59 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let (Some(gpu), Some((frame_w, frame_h))) =
+                    (self.gpu.as_ref(), self.last_frame_size)
+                    && let Some((fx, fy)) = map_surface_point_to_frame(
+                        position.x,
+                        position.y,
+                        gpu.surface_config.width,
+                        gpu.surface_config.height,
+                        frame_w,
+                        frame_h,
+                    )
+                {
+                    self.last_pointer_pos = Some((fx, fy));
+                    let _ = self.input_tx.try_send(InputEvent::MouseMove {
+                        monitor_id: 0,
+                        x: fx,
+                        y: fy,
+                        is_absolute: true,
+                    });
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (x, y) = self.last_pointer_pos.unwrap_or((0.0, 0.0));
+                let _ = self.input_tx.try_send(InputEvent::MouseButton {
+                    button: map_winit_mouse_button(button),
+                    state: map_winit_element_state(state),
+                    x,
+                    y,
+                });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(ev) = map_winit_mouse_wheel(delta) {
+                    let _ = self.input_tx.try_send(ev);
+                }
+            }
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
-                if key_event.state == ElementState::Pressed {
-                    let is_escape = matches!(key_event.logical_key, Key::Named(NamedKey::Escape));
-                    let is_ctrl_q = matches!(
-                        key_event.logical_key,
-                        Key::Character(ref ch) if ch.eq_ignore_ascii_case("q")
-                    ) && self.modifiers.control_key();
-                    if is_escape || is_ctrl_q {
-                        debug!("Viewer window exit shortcut triggered");
-                        self.signal_shutdown_and_exit(event_loop);
-                    }
+                if is_viewer_exit_chord(
+                    key_event.physical_key,
+                    &key_event.logical_key,
+                    self.modifiers,
+                    key_event.state,
+                ) {
+                    debug!("Viewer window exit shortcut triggered");
+                    self.signal_shutdown_and_exit(event_loop);
+                } else if let Some(ev) = map_winit_key_event(
+                    key_event.physical_key,
+                    &key_event.logical_key,
+                    key_event.state,
+                    self.modifiers,
+                ) {
+                    let _ = self.input_tx.try_send(ev);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -683,10 +998,11 @@ impl ApplicationHandler for ViewerApp {
 }
 
 /// Runs the bare `wgpu` + `winit` viewer window on the calling thread until the user closes it,
-/// presses `Escape` / `Ctrl+Q`, or `frame_rx` disconnects.
+/// presses `Ctrl+Alt+Shift+Q`, or `frame_rx` disconnects.
 pub fn run_viewer_window(
     config: ViewerWindowConfig,
     frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+    input_tx: tokio::sync::mpsc::Sender<InputEvent>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     let event_loop = EventLoop::new().context("Failed to create winit event loop")?;
@@ -695,9 +1011,12 @@ pub fn run_viewer_window(
     let mut app = ViewerApp {
         config,
         frame_rx,
+        input_tx,
         shutdown_tx: shutdown_tx.clone(),
         gpu: None,
         pending_frame: None,
+        last_frame_size: None,
+        last_pointer_pos: None,
         modifiers: ModifiersState::empty(),
         disconnected: false,
         fatal_error: None,
@@ -846,6 +1165,279 @@ mod tests {
         assert_eq!(
             classify_surface_recovery(&wgpu::CurrentSurfaceTexture::Validation),
             SurfaceRecoveryAction::Error
+        );
+    }
+
+    #[test]
+    fn test_map_surface_point_to_frame_inverts_letterbox_and_clamps() {
+        // Narrowest supported window (320x240) displaying a 5120x1440 ultrawide frame:
+        // letterbox viewport is x=0, y=75, width=320, height=90.
+        let top_bar = map_surface_point_to_frame(
+            160.0,
+            10.0,
+            MIN_VIEWER_WIDTH,
+            MIN_VIEWER_HEIGHT,
+            5120,
+            1440,
+        )
+        .expect("top bar should map with clamping");
+        assert!((top_bar.0 - 2559.5).abs() < 1e-6);
+        assert_eq!(top_bar.1, 0.0);
+
+        let bottom_bar = map_surface_point_to_frame(
+            160.0,
+            230.0,
+            MIN_VIEWER_WIDTH,
+            MIN_VIEWER_HEIGHT,
+            5120,
+            1440,
+        )
+        .expect("bottom bar should map with clamping");
+        assert!((bottom_bar.0 - 2559.5).abs() < 1e-6);
+        assert_eq!(bottom_bar.1, 1439.0);
+
+        let center = map_surface_point_to_frame(
+            160.0,
+            120.0,
+            MIN_VIEWER_WIDTH,
+            MIN_VIEWER_HEIGHT,
+            5120,
+            1440,
+        )
+        .expect("center should map to frame midpoint");
+        assert!((center.0 - 2559.5).abs() < 1e-6);
+        assert!((center.1 - 719.5).abs() < 1e-6);
+
+        // Landscape surface (800x600) displaying a portrait frame (600x800):
+        // pillarbox viewport is x=175, y=0, width=450, height=600.
+        let left_bar =
+            map_surface_point_to_frame(50.0, 300.0, 800, 600, 600, 800).expect("left bar clamps");
+        assert_eq!(left_bar.0, 0.0);
+        assert!((left_bar.1 - 399.5).abs() < 1e-6);
+
+        let right_bar =
+            map_surface_point_to_frame(750.0, 300.0, 800, 600, 600, 800).expect("right bar clamps");
+        assert_eq!(right_bar.0, 599.0);
+        assert!((right_bar.1 - 399.5).abs() < 1e-6);
+
+        // Zero dimensions -> None.
+        for (sw, sh, fw, fh) in [
+            (0, 240, 1920, 1080),
+            (320, 0, 1920, 1080),
+            (320, 240, 0, 1080),
+        ] {
+            assert_eq!(map_surface_point_to_frame(10.0, 10.0, sw, sh, fw, fh), None);
+        }
+
+        // NaN and infinity -> None.
+        assert_eq!(
+            map_surface_point_to_frame(f64::NAN, 100.0, 800, 600, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            map_surface_point_to_frame(100.0, f64::INFINITY, 800, 600, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            map_surface_point_to_frame(f64::NEG_INFINITY, 100.0, 800, 600, 1920, 1080),
+            None
+        );
+    }
+
+    #[test]
+    fn test_viewer_exit_chord_and_keyboard_translation() {
+        let ctrl = ModifiersState::CONTROL;
+        let ctrl_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let ctrl_alt_shift = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+
+        // Bare Escape, Ctrl+Q, Ctrl+Alt+Q, and Released Ctrl+Alt+Shift+Q must NOT trigger exit.
+        assert!(!is_viewer_exit_chord(
+            PhysicalKey::Code(KeyCode::Escape),
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty(),
+            ElementState::Pressed,
+        ));
+        assert!(!is_viewer_exit_chord(
+            PhysicalKey::Code(KeyCode::KeyQ),
+            &Key::Character("q".into()),
+            ctrl,
+            ElementState::Pressed,
+        ));
+        assert!(!is_viewer_exit_chord(
+            PhysicalKey::Code(KeyCode::KeyQ),
+            &Key::Character("q".into()),
+            ctrl_alt,
+            ElementState::Pressed,
+        ));
+        assert!(!is_viewer_exit_chord(
+            PhysicalKey::Code(KeyCode::KeyQ),
+            &Key::Character("Q".into()),
+            ctrl_alt_shift,
+            ElementState::Released,
+        ));
+
+        // Pressed Ctrl+Alt+Shift+Q triggers exit.
+        assert!(is_viewer_exit_chord(
+            PhysicalKey::Code(KeyCode::KeyQ),
+            &Key::Character("Q".into()),
+            ctrl_alt_shift,
+            ElementState::Pressed,
+        ));
+
+        // Keyboard translation on both Pressed and Released.
+        for (winit_state, proto_state) in [
+            (ElementState::Pressed, ProtocolElementState::Pressed),
+            (ElementState::Released, ProtocolElementState::Released),
+        ] {
+            let esc = map_winit_key_event(
+                PhysicalKey::Code(KeyCode::Escape),
+                &Key::Named(NamedKey::Escape),
+                winit_state,
+                ModifiersState::empty(),
+            );
+            assert_eq!(
+                esc,
+                Some(InputEvent::KeyEvent {
+                    key_code: 0x1b,
+                    scancode: 1,
+                    state: proto_state,
+                    modifiers: KeyModifiers::default(),
+                })
+            );
+
+            let ctrl_q = map_winit_key_event(
+                PhysicalKey::Code(KeyCode::KeyQ),
+                &Key::Character("q".into()),
+                winit_state,
+                ctrl,
+            );
+            assert_eq!(
+                ctrl_q,
+                Some(InputEvent::KeyEvent {
+                    key_code: u32::from('q'),
+                    scancode: 16,
+                    state: proto_state,
+                    modifiers: KeyModifiers {
+                        shift: false,
+                        ctrl: true,
+                        alt: false,
+                        logo: false,
+                    },
+                })
+            );
+
+            let enter = map_winit_key_event(
+                PhysicalKey::Code(KeyCode::Enter),
+                &Key::Named(NamedKey::Enter),
+                winit_state,
+                ModifiersState::empty(),
+            );
+            assert_eq!(
+                enter,
+                Some(InputEvent::KeyEvent {
+                    key_code: 0xff0d,
+                    scancode: 28,
+                    state: proto_state,
+                    modifiers: KeyModifiers::default(),
+                })
+            );
+
+            let arrow_up = map_winit_key_event(
+                PhysicalKey::Code(KeyCode::ArrowUp),
+                &Key::Named(NamedKey::ArrowUp),
+                winit_state,
+                ModifiersState::empty(),
+            );
+            assert_eq!(
+                arrow_up,
+                Some(InputEvent::KeyEvent {
+                    key_code: 0xff52,
+                    scancode: 103,
+                    state: proto_state,
+                    modifiers: KeyModifiers::default(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn test_viewer_mouse_button_and_wheel_translation() {
+        assert_eq!(
+            map_winit_mouse_button(MouseButton::Left),
+            MouseButtonCode::Left
+        );
+        assert_eq!(
+            map_winit_mouse_button(MouseButton::Right),
+            MouseButtonCode::Right
+        );
+        assert_eq!(
+            map_winit_mouse_button(MouseButton::Middle),
+            MouseButtonCode::Middle
+        );
+        assert_eq!(
+            map_winit_mouse_button(MouseButton::Back),
+            MouseButtonCode::Back
+        );
+        assert_eq!(
+            map_winit_mouse_button(MouseButton::Forward),
+            MouseButtonCode::Forward
+        );
+        assert_eq!(
+            map_winit_mouse_button(MouseButton::Other(7)),
+            MouseButtonCode::Other(7)
+        );
+
+        assert_eq!(
+            map_winit_mouse_wheel(MouseScrollDelta::LineDelta(1.5, -2.0)),
+            Some(InputEvent::MouseWheel {
+                delta_x: 1.5,
+                delta_y: -2.0,
+                unit: WheelUnit::Line,
+            })
+        );
+        assert_eq!(
+            map_winit_mouse_wheel(MouseScrollDelta::PixelDelta(
+                winit::dpi::PhysicalPosition::new(12.0, -30.0)
+            )),
+            Some(InputEvent::MouseWheel {
+                delta_x: 12.0,
+                delta_y: -30.0,
+                unit: WheelUnit::Pixel,
+            })
+        );
+
+        // Zero deltas -> None.
+        assert_eq!(
+            map_winit_mouse_wheel(MouseScrollDelta::LineDelta(0.0, 0.0)),
+            None
+        );
+        assert_eq!(
+            map_winit_mouse_wheel(MouseScrollDelta::PixelDelta(
+                winit::dpi::PhysicalPosition::new(0.0, 0.0)
+            )),
+            None
+        );
+
+        // Non-finite deltas -> None.
+        assert_eq!(
+            map_winit_mouse_wheel(MouseScrollDelta::LineDelta(f32::NAN, 1.0)),
+            None
+        );
+        assert_eq!(
+            map_winit_mouse_wheel(MouseScrollDelta::LineDelta(0.0, f32::INFINITY)),
+            None
+        );
+        assert_eq!(
+            map_winit_mouse_wheel(MouseScrollDelta::PixelDelta(
+                winit::dpi::PhysicalPosition::new(f64::NAN, 5.0)
+            )),
+            None
+        );
+        assert_eq!(
+            map_winit_mouse_wheel(MouseScrollDelta::PixelDelta(
+                winit::dpi::PhysicalPosition::new(0.0, f64::NEG_INFINITY)
+            )),
+            None
         );
     }
 }
