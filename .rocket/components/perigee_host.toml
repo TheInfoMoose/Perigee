@@ -1,0 +1,283 @@
+id = "perigee_host"
+name = "perigee-host"
+kind = "service_core"
+description = "Unattended remote desktop host daemon, Wayland/DXGI/ScreenCaptureKit capture, AV1/hardware encode, uinput/SendInput/CGEvent input, seat broker, headless display & Opus audio."
+relative_path = "crates/perigee-host"
+tags = [
+    "daemon",
+    "wayland",
+    "cosmic",
+    "av1",
+    "uinput",
+    "macos",
+    "windows",
+    "r6",
+    "r12",
+]
+tech_stack = [
+    "rust",
+    "wayland",
+    "gbm",
+    "gstreamer",
+    "windows-rs",
+    "objc2",
+]
+files = [
+    "crates/perigee-host/Cargo.toml",
+    "crates/perigee-host/src/audio.rs",
+    "crates/perigee-host/src/backends/broker.rs",
+    "crates/perigee-host/src/backends/linux_capture.rs",
+    "crates/perigee-host/src/backends/linux_input.rs",
+    "crates/perigee-host/src/backends/macos.rs",
+    "crates/perigee-host/src/backends/mod.rs",
+    "crates/perigee-host/src/backends/uinput.rs",
+    "crates/perigee-host/src/backends/wayland_dmabuf.rs",
+    "crates/perigee-host/src/backends/wayland_shm.rs",
+    "crates/perigee-host/src/backends/windows.rs",
+    "crates/perigee-host/src/backends/worker.rs",
+    "crates/perigee-host/src/daemon.rs",
+    "crates/perigee-host/src/encoder.rs",
+    "crates/perigee-host/src/encoder_gst.rs",
+    "crates/perigee-host/src/headless.rs",
+    "crates/perigee-host/src/host.rs",
+    "crates/perigee-host/src/lib.rs",
+    "crates/perigee-host/src/main.rs",
+    "crates/perigee-host/src/ppm.rs",
+    "crates/perigee-host/src/seat.rs",
+    "crates/perigee-host/src/windows_service.rs",
+]
+flags = ["binary"]
+
+[position]
+col = 1
+row = 1
+
+[[features]]
+id = "host_rate_limiting"
+title = "Add host rate limiting, session caps and a ClientHello read timeout"
+pushed = true
+external_id = "FEAT-0002"
+
+[[features]]
+id = "headless_and_dynamic_resize"
+title = "Headless virtual display provisioning and client-native dynamic resolution scaling via TopologyMessage::ResizeRequest (R6)"
+pushed = true
+external_id = "FEAT-0008"
+
+[[features]]
+id = "macos_media_and_input"
+title = "Real macOS ScreenCaptureKit capture, VideoToolbox encoding, full CGEvent input, and TCC/LaunchAgent integration (R12)"
+pushed = true
+external_id = "FEAT-0009"
+
+[[features]]
+id = "windows_media_and_input"
+title = "Real Windows DXGI Desktop Duplication capture, hardware/AV1 encoding, full Win32 SendInput, and WTS per-session service worker (R12)"
+pushed = true
+external_id = "FEAT-0010"
+
+[[features]]
+id = "opus_duplex_audio"
+title = "Real Opus duplex audio capture, encoding, decoding, and playback across Linux, macOS, and Windows"
+pushed = true
+external_id = "FEAT-0012"
+
+[[external_tasks]]
+external_id = "STEPS-perigee_host"
+title = "Completed 26 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "FEAT-0002"
+title = "Add host rate limiting, session caps and a ClientHello read timeout"
+status = "complete"
+
+[[external_tasks]]
+external_id = "FEAT-0008"
+title = "Headless virtual display provisioning and client-native dynamic resolution scaling via TopologyMessage::ResizeRequest (R6)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "FEAT-0009"
+title = "Real macOS ScreenCaptureKit capture, VideoToolbox encoding, full CGEvent input, and TCC/LaunchAgent integration (R12)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "FEAT-0010"
+title = "Real Windows DXGI Desktop Duplication capture, hardware/AV1 encoding, full Win32 SendInput, and WTS per-session service worker (R12)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "FEAT-0012"
+title = "Real Opus duplex audio capture, encoding, decoding, and playback across Linux, macOS, and Windows"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0003"
+title = "Parse host args before reading environment options"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0012"
+title = "Follow the cosmic-greeter session even when logind types it tty"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0013"
+title = "Stop leaking capture workers and stalling the follow-seat capture loop"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0015"
+title = "Make the blocked-capture stop test able to fail on its timeout"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0016"
+title = "End a blocked --media live capture when its session stops"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0018"
+title = "Keep follow-seat sessions open through a failed seat poll"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0019"
+title = "Bound the outbound video backlog and time the real network send"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0021"
+title = "Kill and reap a capture worker that outlives the stdin-close wait"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0022"
+title = "Make test_worker_error_reaps_worker_blocked_on_write fail when the worker is leaked"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0023"
+title = "Escalate a seat-poll failure that never recovers instead of warning every second"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0024"
+title = "Wait for POLLOUT when the Wayland flush in dispatch_or_cancelled would block"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0025"
+title = "Guard child.wait() in wait_for_worker_exit when child.kill() fails"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0026"
+title = "Re-arm force_keyframe when dropping encoder-initiated keyframes or inter-frame video"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0027"
+title = "Prevent outgoing_rx closure from terminating the video outbound pump"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0028"
+title = "Stand-in capturer 64 KiB frame cap fails GstreamerAv1Encoder validation under HostCodec::Av1"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0029"
+title = "GstreamerAv1Encoder lacks runtime fallback to av1enc and leaves failed pipelines wedged"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0031"
+title = "GstreamerAv1Encoder jumps PTS backwards when update_framerate increases FPS"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0032"
+title = "Host capture loop runs blocking GStreamer AV1 encode on Tokio async worker thread"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0035"
+title = "Test GstreamerAv1Encoder runtime vaav1enc->av1enc fallback through VideoEncoder::encode"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0040"
+title = "Uinput multi-monitor EV_ABS mapping mixes logical x/y with physical width/height under HiDPI scaling"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0041"
+title = "Follow-seat media never populates UinputInjector::set_output_layout for multi-output input"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0042"
+title = "UinputInjector::set_screen_size corrupts multi-monitor output_layout geometry on decimated frames"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0043"
+title = "UinputInjector::set_output_layout double-locks output_layout and leaves a race window with screen_width/screen_height"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0045"
+title = "CaptureBroker::bind_broker_listener leaks systemd-activated FD 3 without FD_CLOEXEC to capture-worker"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0047"
+title = "Windows PerigeeHost service fails with Error 1053 because perigee-host.exe lacks Windows SCM support"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0053"
+title = "Windows SCM service reports SERVICE_STOP_PENDING after teardown instead of on stop control"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0054"
+title = "win_scm::report_scm_status allows SERVICE_STOP_PENDING after SERVICE_STOPPED on error exit"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0059"
+title = "ScmStatusTracker::transition allows backward StartPending/Running transitions after StopPending"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0067"
+title = "MediaMode::StandIn executes live CGEventPost on macOS and SendInput on Windows during loopback tests"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0068"
+title = "Standalone perigee-host fails to compile on Windows due to missing Win32_Graphics_Direct3D feature in Cargo.toml"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0071"
+title = "follow-seat capture-worker subsamples 1080p/4K frames to <=4 MiB and caps at 10 FPS even under --codec av1, and service defaults to raw"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0072"
+title = "Default perigee-host (StandIn + Raw) emits 1-2 KiB truncated RawBgra payloads that perigee-client drops 100% of the time"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0103"
+title = "Investigate low frame rate and slow first frame under follow-seat"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0172"
+title = "Implement zero-copy DMA-BUF capture-to-VAAPI encode and multi-planar NV12/YUV420P wgpu shader rendering"
+status = "pending"

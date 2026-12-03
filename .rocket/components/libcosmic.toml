@@ -1,0 +1,46 @@
+id = "libcosmic"
+name = "vendor/libcosmic (legacy stand-in)"
+kind = "ui_view"
+description = "Legacy 8,555-LOC CPU software rasterizer (taffy + tiny-skia + 5x7 ASCII font) slated for replacement by upstream System76 pop-os/libcosmic."
+relative_path = "vendor/libcosmic"
+tags = [
+    "vendor",
+    "stand-in",
+    "retire",
+    "r10",
+]
+tech_stack = [
+    "rust",
+    "taffy",
+    "tiny-skia",
+    "wgpu",
+    "winit",
+]
+files = [
+    "vendor/libcosmic/Cargo.toml",
+    "vendor/libcosmic/cosmic-config/Cargo.toml",
+    "vendor/libcosmic/cosmic-config/src/lib.rs",
+    "vendor/libcosmic/src/layout.rs",
+    "vendor/libcosmic/src/lib.rs",
+    "vendor/libcosmic/src/raster.rs",
+    "vendor/libcosmic/src/runner.rs",
+]
+flags = [
+    "vendored",
+    "deprecate",
+]
+features = []
+
+[position]
+col = 2
+row = 2
+
+[[external_tasks]]
+external_id = "STEPS-libcosmic"
+title = "Completed 2 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0057"
+title = "Split drawer (CLASS_SETTINGS_DRAWER / CLASS_HELP_DRAWER) overflows drawer and viewport below 448px"
+status = "pending"

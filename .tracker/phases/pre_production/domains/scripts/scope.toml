@@ -12,13 +12,13 @@ features = []
 [[items.bugs]]
 id = "BUG-0014"
 title = "Stop the neb timer when phased-step defers a step"
-status = "pending"
+status = "open"
 severity = "low"
 created_at = "2026-11-22T03:58:16Z"
 
 [[items.bugs]]
 id = "BUG-0020"
 title = "Refuse phase-review tracker writes while a phased step is in flight"
-status = "pending"
+status = "open"
 severity = "medium"
 created_at = "2026-11-22T14:54:49Z"

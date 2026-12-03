@@ -29,14 +29,14 @@ created_at = "2026-11-19T01:59:16Z"
 [[items.bugs]]
 id = "BUG-0012"
 title = "Follow the cosmic-greeter session even when logind types it tty"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-11-21T20:40:28Z"
 
 [[items.bugs]]
 id = "BUG-0013"
 title = "Stop leaking capture workers and stalling the follow-seat capture loop"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-11-21T20:44:23Z"
 
@@ -50,14 +50,14 @@ created_at = "2026-11-22T14:54:48Z"
 [[items.bugs]]
 id = "BUG-0016"
 title = "End a blocked --media live capture when its session stops"
-status = "pending"
+status = "closed"
 severity = "medium"
 created_at = "2026-11-22T14:54:48Z"
 
 [[items.bugs]]
 id = "BUG-0018"
 title = "Keep follow-seat sessions open through a failed seat poll"
-status = "pending"
+status = "closed"
 severity = "medium"
 created_at = "2026-11-22T14:54:49Z"
 
@@ -99,28 +99,28 @@ created_at = "2026-11-22T22:51:23Z"
 [[items.bugs]]
 id = "BUG-0025"
 title = "Guard child.wait() in wait_for_worker_exit when child.kill() fails"
-status = "pending"
+status = "closed"
 severity = "medium"
 created_at = "2026-11-23T02:36:51Z"
 
 [[items.bugs]]
 id = "BUG-0026"
 title = "Re-arm force_keyframe when dropping encoder-initiated keyframes or inter-frame video"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-11-23T02:36:54Z"
 
 [[items.bugs]]
 id = "BUG-0027"
 title = "Prevent outgoing_rx closure from terminating the video outbound pump"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-11-23T02:37:10Z"
 
 [[items.bugs]]
 id = "BUG-0028"
 title = "Stand-in capturer 64 KiB frame cap fails GstreamerAv1Encoder validation under HostCodec::Av1"
-status = "pending"
+status = "open"
 severity = "high"
 created_at = "2026-11-24T05:02:45Z"
 
@@ -215,12 +215,68 @@ status = "closed"
 severity = "low"
 created_at = "2026-12-01T22:33:31Z"
 
+[[items.bugs]]
+id = "BUG-0067"
+title = "MediaMode::StandIn executes live CGEventPost on macOS and SendInput on Windows during loopback tests"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:42:15Z"
+
+[[items.bugs]]
+id = "BUG-0068"
+title = "Standalone perigee-host fails to compile on Windows due to missing Win32_Graphics_Direct3D feature in Cargo.toml"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:42:16Z"
+
+[[items.bugs]]
+id = "BUG-0071"
+title = "follow-seat capture-worker subsamples 1080p/4K frames to <=4 MiB and caps at 10 FPS even under --codec av1, and service defaults to raw"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:42:18Z"
+
+[[items.bugs]]
+id = "BUG-0072"
+title = "Default perigee-host (StandIn + Raw) emits 1-2 KiB truncated RawBgra payloads that perigee-client drops 100% of the time"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:42:19Z"
+
 [[items.features]]
 id = "FEAT-0002"
 title = "Add host rate limiting, session caps and a ClientHello read timeout"
 status = "closed"
 severity = "medium"
 created_at = "2026-11-20T23:07:03Z"
+
+[[items.features]]
+id = "FEAT-0008"
+title = "Headless virtual display provisioning and client-native dynamic resolution scaling via TopologyMessage::ResizeRequest (R6)"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:43:55Z"
+
+[[items.features]]
+id = "FEAT-0009"
+title = "Real macOS ScreenCaptureKit capture, VideoToolbox encoding, full CGEvent input, and TCC/LaunchAgent integration (R12)"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:43:56Z"
+
+[[items.features]]
+id = "FEAT-0010"
+title = "Real Windows DXGI Desktop Duplication capture, hardware/AV1 encoding, full Win32 SendInput, and WTS per-session service worker (R12)"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:43:56Z"
+
+[[items.features]]
+id = "FEAT-0012"
+title = "Real Opus duplex audio capture, encoding, decoding, and playback across Linux, macOS, and Windows"
+status = "open"
+severity = "medium"
+created_at = "2026-12-03T02:43:58Z"
 
 [[items.tasks]]
 id = "TASK-0002"
@@ -358,7 +414,7 @@ created_at = "2026-11-21T14:26:51Z"
 [[items.tasks]]
 id = "TASK-0099"
 title = "Move blocking frame capture off the tokio runtime"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-11-21T18:08:13Z"
 
@@ -372,7 +428,7 @@ created_at = "2026-11-21T20:22:41Z"
 [[items.tasks]]
 id = "TASK-0103"
 title = "Investigate low frame rate and slow first frame under follow-seat"
-status = "pending"
+status = "open"
 severity = "medium"
 created_at = "2026-11-21T20:40:28Z"
 
@@ -414,14 +470,14 @@ created_at = "2026-11-21T20:59:58Z"
 [[items.tasks]]
 id = "TASK-0122"
 title = "Add tests for force_keyframe preservation on drop and dual-channel outbound pump"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-11-23T02:37:17Z"
 
 [[items.tasks]]
 id = "TASK-0130"
 title = "Allow crates/perigee-host/src/daemon.rs fix for StandIn+Av1 frame size in STEP 8G"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-11-24T05:02:45Z"
 
@@ -459,3 +515,10 @@ title = "Reject backward StartPending/Running transitions after StopPending in S
 status = "closed"
 severity = "medium"
 created_at = "2026-12-02T01:22:19Z"
+
+[[items.tasks]]
+id = "TASK-0172"
+title = "Implement zero-copy DMA-BUF capture-to-VAAPI encode and multi-planar NV12/YUV420P wgpu shader rendering"
+status = "open"
+severity = "medium"
+created_at = "2026-12-03T02:44:00Z"

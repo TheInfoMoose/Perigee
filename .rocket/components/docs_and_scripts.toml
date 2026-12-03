@@ -1,0 +1,63 @@
+id = "docs_and_scripts"
+name = "docs, workspace hygiene & workflow scripts"
+kind = "concept"
+description = "Architecture/audit documentation (docs/), root Cargo.toml dependency hygiene, and phased workflow gate scripts (scripts/)."
+relative_path = "docs"
+tags = [
+    "docs",
+    "audit",
+    "scripts",
+    "cargo",
+]
+tech_stack = [
+    "markdown",
+    "shell",
+    "toml",
+]
+files = [
+    "docs/audit/01-baseline.md",
+    "docs/audit/02-protocol-common.md",
+    "docs/audit/03-net.md",
+    "docs/audit/04-daemon-auth-lifecycle.md",
+    "docs/audit/05-channels-oob.md",
+    "docs/audit/06-file-transfer-st.md",
+    "docs/audit/07-media-backends.md",
+    "docs/audit/08-client.md",
+    "docs/audit/09-ui-coupling.md",
+    "docs/audit/10-repo-packaging.md",
+    "docs/audit/11-traceability.md",
+    "docs/audit/12-claude-validation.md",
+    "docs/audit/13-evaluation.md",
+    "docs/audit/14-phase4-completeness.md",
+    "docs/audit/15-headless-greeter-research.md",
+    "docs/audit/README.md",
+    "docs/headless-vkms-spike.md",
+    "scripts/neon-dispatch",
+    "scripts/phased-step.sh",
+    "scripts/validate-step.sh",
+    "README.md",
+    "Cargo.toml",
+    "deny.toml",
+    ".cargo/audit.toml",
+]
+flags = []
+features = []
+
+[position]
+col = 4
+row = 2
+
+[[external_tasks]]
+external_id = "STEPS-docs_and_scripts"
+title = "Completed 16 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "TASK-0173"
+title = "Prune 31 unused workspace dependencies in Cargo.toml and retire dead stand-in Linux capture/input modules"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0174"
+title = "Update stale README.md status table, Linux build prerequisites, capture-broker service docs, and crate docstrings"
+status = "pending"

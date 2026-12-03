@@ -85,12 +85,33 @@ status = "closed"
 severity = "low"
 created_at = "2026-12-02T11:54:10Z"
 
+[[items.bugs]]
+id = "BUG-0073"
+title = "Production perigee-ui never attaches persistence_config (losing all saved profiles on exit) and boots with hardcoded demo cards"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:42:20Z"
+
+[[items.bugs]]
+id = "BUG-0074"
+title = "perigee-ui audio checkboxes dispatch no-op tab select, dropdowns/Sort are dead, active cards lack Disconnect, and 10/11 drawers are empty"
+status = "open"
+severity = "medium"
+created_at = "2026-12-03T02:42:21Z"
+
 [[items.features]]
 id = "FEAT-0003"
 title = "Add node identity and trust management to perigee-ui"
 status = "closed"
 severity = "medium"
 created_at = "2026-11-20T23:07:03Z"
+
+[[items.features]]
+id = "FEAT-0004"
+title = "Rebuild perigee-ui on upstream System76 libcosmic with live remote desktop wgpu viewport, input forwarding, and SSH pairing UI (R10)"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:43:52Z"
 
 [[items.tasks]]
 id = "TASK-0003"

@@ -1,0 +1,36 @@
+id = "perigee_protocol"
+name = "perigee-protocol"
+kind = "data_stream"
+description = "Postcard binary wire envelope, 16 MiB length-prefixed frame bounds, and media/input/topology/control/channel schemas."
+relative_path = "crates/perigee-protocol"
+tags = [
+    "wire",
+    "postcard",
+    "schema",
+]
+tech_stack = [
+    "rust",
+    "postcard",
+    "serde",
+]
+files = [
+    "crates/perigee-protocol/Cargo.toml",
+    "crates/perigee-protocol/src/lib.rs",
+    "crates/perigee-protocol/tests/wire_tests.rs",
+]
+flags = []
+features = []
+
+[position]
+col = 1
+row = 0
+
+[[external_tasks]]
+external_id = "STEPS-perigee_protocol"
+title = "Completed 2 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "TASK-0175"
+title = "Add bounded timeouts to unit-test channel waits and audit unwired perigee-protocol WireMessage variants before v1 freeze"
+status = "pending"

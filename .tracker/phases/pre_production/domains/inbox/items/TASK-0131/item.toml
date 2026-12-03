@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0131"
 type = "task"
 title = "Commit [USER] 8PRE Cargo.toml and Cargo.lock changes so HEAD builds cleanly"
-status = "pending"
+status = "closed"
 severity = "high"
 scope_ref = "inbox"
 created_at = "2026-11-24T12:07:31Z"
-updated_at = "2026-11-24T12:13:23Z"
+updated_at = "2026-12-03T02:40:25Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-03"
+commit = "1485b0a"
+summary = "Committed [USER] 8PRE Cargo.toml and Cargo.lock GStreamer and winit dependencies in Phase 8."

@@ -89,6 +89,11 @@ id = "perigee_cli"
 type = "rust_crate"
 path = "domains/perigee_cli"
 
+[[scopes.manifest]]
+id = "simply_transfer_link"
+type = "rust_crate"
+path = "domains/simply_transfer_link"
+
 [summary]
 total_items = 0
 completed_items = 0

@@ -1,0 +1,26 @@
+[scope]
+id = "simply_transfer_link"
+target = "vendor/ST_Rust_Age/simply-transfer-link"
+tech_stack = ["rust"]
+description = "Promoted from component 'simply-transfer-link' (vendor/ST_Rust_Age/simply-transfer-link)"
+bound_component = "simply_transfer_link"
+tracked_files = [
+    "vendor/ST_Rust_Age/simply-transfer-link/Cargo.toml",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/client.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/data.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/lib.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/paths.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/protocol.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/server.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/trust.rs",
+]
+
+[items]
+bugs = []
+
+[[items.features]]
+id = "FEAT-0007"
+title = "Verified bidirectional file transfer over simply-transfer-link in CLI and GUI (R5, R11)"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:43:54Z"

@@ -1,0 +1,17 @@
+[item]
+id = "FEAT-0004"
+type = "feature"
+title = "Rebuild perigee-ui on upstream System76 libcosmic with live remote desktop wgpu viewport, input forwarding, and SSH pairing UI (R10)"
+status = "open"
+severity = "high"
+scope_ref = "perigee_ui"
+created_at = "2026-12-03T02:43:52Z"
+updated_at = "2026-12-03T02:43:52Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

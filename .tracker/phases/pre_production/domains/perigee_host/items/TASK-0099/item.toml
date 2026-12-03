@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0099"
 type = "task"
 title = "Move blocking frame capture off the tokio runtime"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-11-21T18:08:13Z"
-updated_at = "2026-11-21T18:16:38Z"
+updated_at = "2026-12-03T02:40:24Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-03"
+commit = "e592a1a"
+summary = "Moved blocking frame capture onto tokio::task::spawn_blocking in crates/perigee-host/src/daemon.rs (Phase 5b)."

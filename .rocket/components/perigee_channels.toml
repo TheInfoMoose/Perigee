@@ -1,0 +1,47 @@
+id = "perigee_channels"
+name = "perigee-channels"
+kind = "integration"
+description = "Cross-platform clipboard synchronization (text, RGBA/PNG images, files) and session virtual channel routing."
+relative_path = "crates/perigee-channels"
+tags = [
+    "clipboard",
+    "arboard",
+    "channels",
+    "r4",
+]
+tech_stack = [
+    "rust",
+    "arboard",
+    "tokio",
+]
+files = [
+    "crates/perigee-channels/Cargo.toml",
+    "crates/perigee-channels/src/clipboard.rs",
+    "crates/perigee-channels/src/lib.rs",
+]
+flags = []
+
+[position]
+col = 0
+row = 1
+
+[[features]]
+id = "bidirectional_clipboard_sync"
+title = "End-to-end bidirectional clipboard synchronization (text, images, files) across host and client sessions (R4)"
+pushed = true
+external_id = "FEAT-0006"
+
+[[external_tasks]]
+external_id = "FEAT-0006"
+title = "End-to-end bidirectional clipboard synchronization (text, images, files) across host and client sessions (R4)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0069"
+title = "Parallel unit and loopback tests mutate the live host OS clipboard via arboard without isolation"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0077"
+title = "HostAudioCapturer spams 50 fake Opus QUIC streams/sec and ClipboardChannelHandler has lock-across-await, uncancellable task, and echo-race bugs"
+status = "pending"

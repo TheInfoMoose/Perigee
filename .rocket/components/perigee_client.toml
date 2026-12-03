@@ -1,0 +1,82 @@
+id = "perigee_client"
+name = "perigee-client"
+kind = "logic"
+description = "Frontend-agnostic client session pipeline, GStreamer AV1 decoder, wgpu + winit viewer window, input capture, and audio playback."
+relative_path = "crates/perigee-client"
+tags = [
+    "client",
+    "decode",
+    "wgpu",
+    "winit",
+    "r2",
+    "r7",
+]
+tech_stack = [
+    "rust",
+    "wgpu",
+    "winit",
+    "gstreamer",
+    "tokio",
+]
+files = [
+    "crates/perigee-client/Cargo.toml",
+    "crates/perigee-client/src/audio.rs",
+    "crates/perigee-client/src/bridge.rs",
+    "crates/perigee-client/src/connect.rs",
+    "crates/perigee-client/src/decode.rs",
+    "crates/perigee-client/src/lib.rs",
+    "crates/perigee-client/src/render.rs",
+    "crates/perigee-client/src/session.rs",
+    "crates/perigee-client/src/window.rs",
+]
+flags = []
+features = []
+
+[position]
+col = 2
+row = 1
+
+[[external_tasks]]
+external_id = "STEPS-perigee_client"
+title = "Completed 9 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0001"
+title = "Await Disconnect delivery instead of sleeping 20 ms"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0002"
+title = "Log LossReport size, not the full missing_frames list"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0005"
+title = "Canonicalize known_hosts targets and allow one host key under many targets"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0008"
+title = "Stop logging clipboard payloads at INFO in the client"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0030"
+title = "GstreamerAv1Decoder permanently disables vaav1dec and stalls 4s on a single corrupt or orphaned frame"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0034"
+title = "Viewer window GpuState::render skips request_redraw after Lost/Outdated surface recovery"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0036"
+title = "Test GstreamerAv1Decoder::decode has_decoded_frame and DecodeError fallback gating"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0070"
+title = "perigee connect --window discards all mouse and keyboard input and exits on Escape (R2 broken)"
+status = "pending"

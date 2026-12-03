@@ -1,0 +1,122 @@
+name = "Perigee"
+description = "Direct point-to-point QUIC remote desktop over VPN with Ed25519 mTLS, unattended COSMIC/Wayland/macOS/Windows host & COSMIC-native GUI"
+theme = "crt_amber"
+active_adapters = ["nebulous"]
+
+[grid]
+cols = 8
+rows = 6
+
+[[connections]]
+from = "perigee_net"
+to = "perigee_protocol"
+kind = "depends_on"
+label = "postcard frames"
+
+[[connections]]
+from = "perigee_net"
+to = "simply_transfer_link"
+kind = "depends_on"
+label = "SSH pair & transfer"
+
+[[connections]]
+from = "perigee_channels"
+to = "perigee_protocol"
+kind = "depends_on"
+label = "ClipboardPayload"
+
+[[connections]]
+from = "perigee_channels"
+to = "simply_transfer_link"
+kind = "data_flow"
+label = "file sync (FEAT-0007)"
+
+[[connections]]
+from = "perigee_host"
+to = "perigee_net"
+kind = "depends_on"
+label = "mTLS QUIC listener"
+
+[[connections]]
+from = "perigee_host"
+to = "perigee_channels"
+kind = "depends_on"
+label = "host clipboard"
+
+[[connections]]
+from = "perigee_host"
+to = "perigee_common"
+kind = "depends_on"
+label = "RuntimeEnvironment"
+
+[[connections]]
+from = "perigee_client"
+to = "perigee_net"
+kind = "depends_on"
+label = "mTLS QUIC client"
+
+[[connections]]
+from = "perigee_client"
+to = "perigee_channels"
+kind = "depends_on"
+label = "client channels"
+
+[[connections]]
+from = "perigee_client"
+to = "perigee_protocol"
+kind = "data_flow"
+label = "video/audio/input"
+
+[[connections]]
+from = "perigee_cli"
+to = "perigee_client"
+kind = "invokes"
+label = "connect & viewer"
+
+[[connections]]
+from = "perigee_cli"
+to = "perigee_host"
+kind = "invokes"
+label = "embedded host"
+
+[[connections]]
+from = "perigee_cli"
+to = "perigee_common"
+kind = "depends_on"
+label = "profiles (FEAT-0005)"
+
+[[connections]]
+from = "perigee_ui"
+to = "perigee_client"
+kind = "renders"
+label = "remote viewport"
+
+[[connections]]
+from = "perigee_ui"
+to = "perigee_common"
+kind = "depends_on"
+label = "ConnectionProfile"
+
+[[connections]]
+from = "perigee_ui"
+to = "libcosmic"
+kind = "renders"
+label = "GUI toolkit (FEAT-0004)"
+
+[[connections]]
+from = "packaging"
+to = "perigee_host"
+kind = "invokes"
+label = "CI & service packages"
+
+[[connections]]
+from = "packaging"
+to = "perigee_cli"
+kind = "invokes"
+label = "CLI distribution"
+
+[[connections]]
+from = "packaging"
+to = "perigee_ui"
+kind = "invokes"
+label = "GUI suite package"

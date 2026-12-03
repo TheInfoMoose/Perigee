@@ -1,0 +1,19 @@
+schema_version = 2
+
+[item]
+id = "TASK-0175"
+type = "task"
+title = "Add bounded timeouts to unit-test channel waits and audit unwired perigee-protocol WireMessage variants before v1 freeze"
+status = "open"
+severity = "low"
+scope_ref = "perigee_protocol"
+created_at = "2026-12-03T02:44:02Z"
+updated_at = "2026-12-03T02:44:02Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

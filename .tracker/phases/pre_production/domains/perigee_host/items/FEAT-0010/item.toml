@@ -1,0 +1,17 @@
+[item]
+id = "FEAT-0010"
+type = "feature"
+title = "Real Windows DXGI Desktop Duplication capture, hardware/AV1 encoding, full Win32 SendInput, and WTS per-session service worker (R12)"
+status = "open"
+severity = "high"
+scope_ref = "perigee_host"
+created_at = "2026-12-03T02:43:56Z"
+updated_at = "2026-12-03T02:43:56Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

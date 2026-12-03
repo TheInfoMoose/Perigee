@@ -1,0 +1,68 @@
+id = "perigee_net"
+name = "perigee-net"
+kind = "data_stream"
+description = "Fail-closed VPN adapter socket binding (socket2/if-addrs), persistent Ed25519 mTLS QUIC endpoints (quinn/rustls), and SSH pairing."
+relative_path = "crates/perigee-net"
+tags = [
+    "quic",
+    "mtls",
+    "vpn",
+    "r1",
+    "r3",
+    "r8",
+]
+tech_stack = [
+    "rust",
+    "quinn",
+    "rustls",
+    "socket2",
+]
+files = [
+    "crates/perigee-net/Cargo.toml",
+    "crates/perigee-net/src/endpoint.rs",
+    "crates/perigee-net/src/fsutil.rs",
+    "crates/perigee-net/src/identity.rs",
+    "crates/perigee-net/src/lib.rs",
+    "crates/perigee-net/src/manager.rs",
+    "crates/perigee-net/src/metrics.rs",
+    "crates/perigee-net/src/pairing.rs",
+    "crates/perigee-net/src/socket.rs",
+    "crates/perigee-net/src/trust.rs",
+    "crates/perigee-net/tests/quic_tests.rs",
+]
+flags = []
+
+[position]
+col = 4
+row = 0
+
+[[features]]
+id = "ssh_node_pairing"
+title = "Pair nodes over SSH via simply-transfer-link"
+pushed = true
+external_id = "FEAT-0001"
+
+[[external_tasks]]
+external_id = "STEPS-perigee_net"
+title = "Completed 9 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "FEAT-0001"
+title = "Pair nodes over SSH via simply-transfer-link"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0006"
+title = "Write identity.key atomically and zeroize the DER read buffer"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0007"
+title = "Use a unique temp file and close it before rename in TrustedKeys::save"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0066"
+title = "Unbounded await on unreliable QUIC datagrams with 2s keep-alive hangs macos-latest CI tests for 6 hours"
+status = "pending"

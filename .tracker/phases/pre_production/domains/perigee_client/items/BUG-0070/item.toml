@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0070"
+type = "bug"
+title = "perigee connect --window discards all mouse and keyboard input and exits on Escape (R2 broken)"
+status = "open"
+severity = "critical"
+scope_ref = "perigee_client"
+created_at = "2026-12-03T02:42:17Z"
+updated_at = "2026-12-03T02:42:17Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

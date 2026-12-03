@@ -18,7 +18,7 @@ features = []
 [[items.bugs]]
 id = "BUG-0057"
 title = "Split drawer (CLASS_SETTINGS_DRAWER / CLASS_HELP_DRAWER) overflows drawer and viewport below 448px"
-status = "pending"
+status = "open"
 severity = "low"
 created_at = "2026-12-01T22:33:26Z"
 

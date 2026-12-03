@@ -1,0 +1,42 @@
+id = "perigee_common"
+name = "perigee-common"
+kind = "storage"
+description = "Shared ConnectionProfile domain model, atomic profile persistence store, and OS/desktop environment detection."
+relative_path = "crates/perigee-common"
+tags = [
+    "profiles",
+    "env",
+    "r2",
+    "r7",
+]
+tech_stack = [
+    "rust",
+    "serde",
+]
+files = [
+    "crates/perigee-common/Cargo.toml",
+    "crates/perigee-common/src/env.rs",
+    "crates/perigee-common/src/lib.rs",
+    "crates/perigee-common/src/models.rs",
+]
+flags = []
+
+[position]
+col = 0
+row = 0
+
+[[features]]
+id = "shared_profile_store"
+title = "Shared frontend-agnostic ConnectionProfile store across CLI and GUI plus automatic session reconnect (R2, R7)"
+pushed = true
+external_id = "FEAT-0005"
+
+[[external_tasks]]
+external_id = "STEPS-perigee_common"
+title = "Completed 2 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "FEAT-0005"
+title = "Shared frontend-agnostic ConnectionProfile store across CLI and GUI plus automatic session reconnect (R2, R7)"
+status = "pending"

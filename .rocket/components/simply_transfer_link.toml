@@ -1,0 +1,45 @@
+id = "simply_transfer_link"
+name = "simply-transfer-link"
+kind = "integration"
+description = "Vendored ST_Rust_Age SSH st-control/1 pairing, traversal-safe SharePolicy, and cert-pinned QUIC bulk file transfer."
+relative_path = "vendor/ST_Rust_Age/simply-transfer-link"
+tags = [
+    "ssh",
+    "quic",
+    "pairing",
+    "file-transfer",
+    "r5",
+    "r11",
+]
+tech_stack = [
+    "rust",
+    "russh",
+    "quinn",
+    "rustls",
+]
+files = [
+    "vendor/ST_Rust_Age/simply-transfer-link/Cargo.toml",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/client.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/data.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/lib.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/paths.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/protocol.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/server.rs",
+    "vendor/ST_Rust_Age/simply-transfer-link/src/trust.rs",
+]
+flags = ["vendored"]
+
+[position]
+col = 2
+row = 0
+
+[[features]]
+id = "bidirectional_file_transfer"
+title = "Verified bidirectional file transfer over simply-transfer-link in CLI and GUI (R5, R11)"
+pushed = true
+external_id = "FEAT-0007"
+
+[[external_tasks]]
+external_id = "FEAT-0007"
+title = "Verified bidirectional file transfer over simply-transfer-link in CLI and GUI (R5, R11)"
+status = "pending"

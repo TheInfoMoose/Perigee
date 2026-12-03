@@ -1,0 +1,19 @@
+schema_version = 2
+
+[item]
+id = "TASK-0171"
+type = "task"
+title = "Harden ci.yml and release.yml with job timeout-minutes, Node 24 actions, and accurate apt dependency lists"
+status = "open"
+severity = "medium"
+scope_ref = "packaging"
+created_at = "2026-12-03T02:43:59Z"
+updated_at = "2026-12-03T02:43:59Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

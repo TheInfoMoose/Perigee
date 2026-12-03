@@ -30,9 +30,6 @@ tracked_files = [
     "packaging/windows/perigee.wxs",
 ]
 
-[items]
-features = []
-
 [[items.bugs]]
 id = "BUG-0004"
 title = "Run host services as a non-root user with an explicit config dir"
@@ -57,7 +54,7 @@ created_at = "2026-11-21T18:08:13Z"
 [[items.bugs]]
 id = "BUG-0011"
 title = "Give the perigee group a uinput ACL entry instead of relying on MODE"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-11-21T20:22:41Z"
 
@@ -96,6 +93,41 @@ status = "closed"
 severity = "low"
 created_at = "2026-12-01T04:44:25Z"
 
+[[items.bugs]]
+id = "BUG-0064"
+title = "CI security-audit job fails every run on RUSTSEC-2026-0543 (chrono 0.4.45 unmaintained via russh)"
+status = "open"
+severity = "critical"
+created_at = "2026-12-03T02:42:13Z"
+
+[[items.bugs]]
+id = "BUG-0065"
+title = "Missing GStreamer headers, SDKs, and runtime plugins break Linux, Windows, and macOS builds in ci.yml and release.yml"
+status = "open"
+severity = "critical"
+created_at = "2026-12-03T02:42:14Z"
+
+[[items.bugs]]
+id = "BUG-0075"
+title = "Linux, macOS, and Windows release packages omit GStreamer runtime libraries/plugins and macOS TCC Info.plist keys"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:42:21Z"
+
+[[items.bugs]]
+id = "BUG-0076"
+title = "Windows MSI LocalService Session-0 isolation and macOS _perigee LaunchDaemon prevent desktop capture and input injection"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:42:22Z"
+
+[[items.features]]
+id = "FEAT-0011"
+title = "Two-app split packaging (full Perigee suite vs lightweight perigee-host destination package) and service setup CLI (R9)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-03T02:43:57Z"
+
 [[items.tasks]]
 id = "TASK-0027"
 title = "Host loop + signals. POST_GATE exit 0 incl. smoke test. Diff matches MUTATION_SPEC 1–6: biased select on shutdown vs accept; shutdown_all_sessions → endpoint close → 2 s wait_idle; SIGINT/SIGTERM; default 127.0.0.1:4433; RFERRAM_BIND_INTERFACE; both service files drop 0.0.0.0; both tests assert what the spec asks"
@@ -113,7 +145,7 @@ created_at = "2026-11-19T01:59:36Z"
 [[items.tasks]]
 id = "TASK-0067"
 title = "Run workspace tests in release.yml and ship the perigee CLI in installers"
-status = "pending"
+status = "open"
 severity = "medium"
 created_at = "2026-11-20T23:07:03Z"
 
@@ -141,7 +173,7 @@ created_at = "2026-11-21T14:35:56Z"
 [[items.tasks]]
 id = "TASK-0100"
 title = "Limit what CAP_SETUID lets perigee-host become"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-11-21T18:08:13Z"
 
@@ -207,3 +239,10 @@ title = 'Fix Windows MSI LockPermissions Domain="NT AUTHORITY" / User="LocalServ
 status = "closed"
 severity = "medium"
 created_at = "2026-12-01T12:00:33Z"
+
+[[items.tasks]]
+id = "TASK-0171"
+title = "Harden ci.yml and release.yml with job timeout-minutes, Node 24 actions, and accurate apt dependency lists"
+status = "open"
+severity = "medium"
+created_at = "2026-12-03T02:43:59Z"

@@ -34,3 +34,10 @@ title = "Delete requires_elevation, legacy-transport log text, HostCredentials, 
 status = "closed"
 severity = "medium"
 created_at = "2026-11-21T02:07:53Z"
+
+[[items.tasks]]
+id = "TASK-0175"
+title = "Add bounded timeouts to unit-test channel waits and audit unwired perigee-protocol WireMessage variants before v1 freeze"
+status = "open"
+severity = "low"
+created_at = "2026-12-03T02:44:02Z"

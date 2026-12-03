@@ -1,0 +1,17 @@
+[item]
+id = "FEAT-0005"
+type = "feature"
+title = "Shared frontend-agnostic ConnectionProfile store across CLI and GUI plus automatic session reconnect (R2, R7)"
+status = "open"
+severity = "high"
+scope_ref = "perigee_common"
+created_at = "2026-12-03T02:43:53Z"
+updated_at = "2026-12-03T02:43:53Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

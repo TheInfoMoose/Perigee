@@ -1,0 +1,17 @@
+[item]
+id = "FEAT-0007"
+type = "feature"
+title = "Verified bidirectional file transfer over simply-transfer-link in CLI and GUI (R5, R11)"
+status = "open"
+severity = "high"
+scope_ref = "simply_transfer_link"
+created_at = "2026-12-03T02:43:54Z"
+updated_at = "2026-12-03T02:43:54Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

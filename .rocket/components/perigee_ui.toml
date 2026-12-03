@@ -1,0 +1,120 @@
+id = "perigee_ui"
+name = "perigee-ui"
+kind = "ui_view"
+description = "COSMIC-native desktop application shell, connection launcher, live remote desktop viewport, trust management, and file transfer UI."
+relative_path = "crates/perigee-ui"
+tags = [
+    "gui",
+    "cosmic",
+    "wgpu",
+    "r10",
+]
+tech_stack = [
+    "rust",
+    "libcosmic",
+    "cosmic-config",
+    "wgpu",
+]
+files = [
+    "crates/perigee-ui/Cargo.toml",
+    "crates/perigee-ui/src/app.rs",
+    "crates/perigee-ui/src/drawers.rs",
+    "crates/perigee-ui/src/lib.rs",
+    "crates/perigee-ui/src/main.rs",
+    "crates/perigee-ui/src/modal.rs",
+    "crates/perigee-ui/src/session_controller.rs",
+    "crates/perigee-ui/src/shader.rs",
+    "crates/perigee-ui/src/trust.rs",
+]
+flags = ["binary"]
+
+[position]
+col = 1
+row = 2
+
+[[features]]
+id = "trust_management_ui"
+title = "Add node identity and trust management to perigee-ui"
+pushed = true
+external_id = "FEAT-0003"
+
+[[features]]
+id = "upstream_libcosmic_and_viewport"
+title = "Rebuild perigee-ui on upstream System76 libcosmic with live remote desktop wgpu viewport, input forwarding, and SSH pairing UI (R10)"
+pushed = true
+external_id = "FEAT-0004"
+
+[[external_tasks]]
+external_id = "STEPS-perigee_ui"
+title = "Completed 11 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "FEAT-0003"
+title = "Add node identity and trust management to perigee-ui"
+status = "complete"
+
+[[external_tasks]]
+external_id = "FEAT-0004"
+title = "Rebuild perigee-ui on upstream System76 libcosmic with live remote desktop wgpu viewport, input forwarding, and SSH pairing UI (R10)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0050"
+title = "Trust & Identity drawer overflows 268px content pane, placing Remove button off-screen"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0051"
+title = "Removing a known_hosts entry in Trust UI deletes all sibling labels sharing the same host key"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0052"
+title = "Reopening Settings drawer on Trust & Identity tab shows stale trust lists"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0055"
+title = "Fixed TRUST_TEXT_MAX_CHARS=32 overflows perigee-drawer-content on viewports narrower than 529px"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0056"
+title = "Unwrapped Settings/Help drawer headers and Trust Node Identity row overflow perigee-drawer-content on narrow viewports"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0058"
+title = "test_settings_trust_wrapped_text_fits_below_529px_viewport checks outer drawer width instead of inner padded width"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0060"
+title = "Settings and Help drawer headers split words mid-word (including 'Scalin'/'g' at 1440px)"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0061"
+title = "test_settings_drawer_navigation_and_visibility header assertion is tautological"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0062"
+title = "Narrow Trust drawer layout tests omit horizontal-row breakpoint check and Scrollable/Close assertions"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0063"
+title = "Trust status_message and error_message prose-wrapping call sites lack word-boundary test assertions"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0073"
+title = "Production perigee-ui never attaches persistence_config (losing all saved profiles on exit) and boots with hardcoded demo cards"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0074"
+title = "perigee-ui audio checkboxes dispatch no-op tab select, dropdowns/Sort are dead, active cards lack Disconnect, and 10/11 drawers are empty"
+status = "pending"

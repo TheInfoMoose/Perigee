@@ -171,3 +171,17 @@ title = "Purge personal home paths from agent and audit docs"
 status = "closed"
 severity = "medium"
 created_at = "2026-11-22T03:57:54Z"
+
+[[items.tasks]]
+id = "TASK-0173"
+title = "Prune 31 unused workspace dependencies in Cargo.toml and retire dead stand-in Linux capture/input modules"
+status = "open"
+severity = "low"
+created_at = "2026-12-03T02:44:01Z"
+
+[[items.tasks]]
+id = "TASK-0174"
+title = "Update stale README.md status table, Linux build prerequisites, capture-broker service docs, and crate docstrings"
+status = "open"
+severity = "low"
+created_at = "2026-12-03T02:44:02Z"

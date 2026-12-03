@@ -1,0 +1,151 @@
+id = "packaging"
+name = "packaging & CI workflows"
+kind = "custom"
+description = "GitHub Actions CI/release workflows (.github/workflows) and Linux/macOS/Windows installers, packages, and OS service units."
+relative_path = "packaging"
+tags = [
+    "ci",
+    "release",
+    "deb",
+    "rpm",
+    "appimage",
+    "dmg",
+    "msi",
+    "r9",
+]
+tech_stack = [
+    "github-actions",
+    "shell",
+    "powershell",
+    "wix",
+    "systemd",
+    "launchd",
+]
+files = [
+    "packaging/icons/hicolor/128x128/apps/com.theinfomoose.Perigee.png",
+    "packaging/icons/hicolor/16x16/apps/com.theinfomoose.Perigee.png",
+    "packaging/icons/hicolor/256x256/apps/com.theinfomoose.Perigee.png",
+    "packaging/icons/hicolor/32x32/apps/com.theinfomoose.Perigee.png",
+    "packaging/icons/hicolor/48x48/apps/com.theinfomoose.Perigee.png",
+    "packaging/icons/hicolor/512x512/apps/com.theinfomoose.Perigee.png",
+    "packaging/icons/hicolor/64x64/apps/com.theinfomoose.Perigee.png",
+    "packaging/icons/hicolor/scalable/apps/com.theinfomoose.Perigee-symbolic.svg",
+    "packaging/icons/perigee-1024.png",
+    "packaging/icons/perigee-symbolic.svg",
+    "packaging/icons/perigee.icns",
+    "packaging/icons/perigee.ico",
+    "packaging/icons/perigee.png",
+    "packaging/linux/60-perigee-uinput.rules",
+    "packaging/linux/AppRun",
+    "packaging/linux/com.theinfomoose.Perigee.desktop",
+    "packaging/linux/com.theinfomoose.Perigee.metainfo.xml",
+    "packaging/linux/package-linux.sh",
+    "packaging/linux/perigee-capture-broker.service",
+    "packaging/linux/perigee-capture-broker.socket",
+    "packaging/linux/perigee-host.service",
+    "packaging/linux/perigee-uinput.conf",
+    "packaging/linux/perigee.sysusers.conf",
+    "packaging/macos/Info.plist",
+    "packaging/macos/com.theinfomoose.perigee-host.plist",
+    "packaging/macos/package-macos.sh",
+    "packaging/windows/package-windows.ps1",
+    "packaging/windows/perigee.wxs",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+]
+flags = []
+
+[position]
+col = 3
+row = 2
+
+[[features]]
+id = "two_app_split_packaging"
+title = "Two-app split packaging (full Perigee suite vs lightweight perigee-host destination package) and service setup CLI (R9)"
+pushed = true
+external_id = "FEAT-0011"
+
+[[external_tasks]]
+external_id = "STEPS-packaging"
+title = "Completed 13 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "FEAT-0011"
+title = "Two-app split packaging (full Perigee suite vs lightweight perigee-host destination package) and service setup CLI (R9)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0004"
+title = "Run host services as a non-root user with an explicit config dir"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0009"
+title = "Clear RUSTSEC-2026-0486 so cargo deny and cargo audit pass"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0010"
+title = "Run macOS and Windows host services with an explicit config dir and non-root user"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0011"
+title = "Give the perigee group a uinput ACL entry instead of relying on MODE"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0017"
+title = "Declare the acl dependency in the rpm package"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0044"
+title = "perigee-capture-broker.socket DirectoryMode=0750 blocks perigee user with EACCES"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0046"
+title = "perigee-host.service RestrictAddressFamilies omits AF_NETLINK needed by get_if_addrs fallback"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0048"
+title = 'Windows perigee.wxs LockPermissions uses NT AUTHORITY\LocalService in User without Domain, causing Error 1609'
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0049"
+title = "macOS launchd plist comment omits sudo -u _perigee for trust add, risking EACCES on 0600 files"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0064"
+title = "CI security-audit job fails every run on RUSTSEC-2026-0543 (chrono 0.4.45 unmaintained via russh)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0065"
+title = "Missing GStreamer headers, SDKs, and runtime plugins break Linux, Windows, and macOS builds in ci.yml and release.yml"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0075"
+title = "Linux, macOS, and Windows release packages omit GStreamer runtime libraries/plugins and macOS TCC Info.plist keys"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0076"
+title = "Windows MSI LocalService Session-0 isolation and macOS _perigee LaunchDaemon prevent desktop capture and input injection"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0067"
+title = "Run workspace tests in release.yml and ship the perigee CLI in installers"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0171"
+title = "Harden ci.yml and release.yml with job timeout-minutes, Node 24 actions, and accurate apt dependency lists"
+status = "pending"

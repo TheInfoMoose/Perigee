@@ -1,0 +1,36 @@
+id = "perigee_cli"
+name = "perigee-cli"
+kind = "interface"
+description = "Command-line entrypoint (`perigee`) for connecting, viewer window launch, SSH pairing, trust pinning, profiles, file transfer & embedded host."
+relative_path = "crates/perigee-cli"
+tags = [
+    "cli",
+    "r2",
+    "loopback",
+]
+tech_stack = [
+    "rust",
+    "tokio",
+]
+files = [
+    "crates/perigee-cli/Cargo.toml",
+    "crates/perigee-cli/src/lib.rs",
+    "crates/perigee-cli/src/main.rs",
+    "crates/perigee-cli/tests/loopback.rs",
+]
+flags = ["binary"]
+features = []
+
+[position]
+col = 0
+row = 2
+
+[[external_tasks]]
+external_id = "STEPS-perigee_cli"
+title = "Completed 6 implementation steps"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0033"
+title = "perigee connect --window silently ignores --dump-frame and blocks Tokio worker without block_in_place"
+status = "complete"

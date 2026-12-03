@@ -2,11 +2,11 @@
 id = "BUG-0027"
 type = "bug"
 title = "Prevent outgoing_rx closure from terminating the video outbound pump"
-status = "pending"
+status = "closed"
 severity = "low"
 scope_ref = "perigee_host"
 created_at = "2026-11-23T02:37:10Z"
-updated_at = "2026-11-23T02:37:54Z"
+updated_at = "2026-12-03T02:40:31Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-03"
+commit = "75b9bac"
+summary = "Decoupled outgoing_rx closure from terminating the video outbound pump (STEP 8B)."

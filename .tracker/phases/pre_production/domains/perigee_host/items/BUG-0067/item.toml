@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0067"
+type = "bug"
+title = "MediaMode::StandIn executes live CGEventPost on macOS and SendInput on Windows during loopback tests"
+status = "open"
+severity = "high"
+scope_ref = "perigee_host"
+created_at = "2026-12-03T02:42:15Z"
+updated_at = "2026-12-03T02:42:15Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
