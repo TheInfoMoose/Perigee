@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0177"
 type = "task"
 title = "Add 64 MiB zero-postcard worker frame pipe framing, capture-worker --codec <raw|av1> full-res + elapsed-compensated FPS pacing, and default perigee-host.service to --codec av1 (BUG-0071, TASK-0103)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-03T13:30:26Z"
-updated_at = "2026-12-03T13:30:26Z"
+updated_at = "2026-12-03T14:31:53Z"
 source_ref = "STEP 12B"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 7
 iteration_count = 1
+last_timer_session = "TASK-0177@2026-12-03T14:24:16Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-03"
+commit = "8fcd4ce"
+summary = "STEP 12B: Full-resolution 64 MiB worker pipe framing, `capture-worker --codec`, and AV1 default in `perigee-host.service` (`BUG-0071`, `TASK-0103`) (phased check PASS)"
