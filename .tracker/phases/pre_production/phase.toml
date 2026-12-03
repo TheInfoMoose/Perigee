@@ -95,5 +95,5 @@ type = "rust_crate"
 path = "domains/simply_transfer_link"
 
 [summary]
-total_items = 264
+total_items = 269
 completed_items = 230

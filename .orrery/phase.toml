@@ -1,7 +1,27 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "11g"
+phase = "12"
 
 [[queue]]
-step = "11GA"
-item = "TASK-0170"
+step = "12A"
+item = "TASK-0176"
+
+[[queue]]
+step = "12B"
+item = "TASK-0177"
+
+[[queue]]
+step = "12C"
+item = "TASK-0178"
+
+[[queue]]
+step = "12D"
+item = "TASK-0179"
+
+[[queue]]
+step = "12E"
+item = "TASK-0180"
+
+[[queue]]
+user = "12F"
+title = "Live COSMIC verification: perigee connect --window interactive pointer/click/scroll/keyboard (Escape reaches remote app; Ctrl+Alt+Shift+Q exits cleanly) and perigee-host.service --media follow-seat --codec av1 full-resolution 30 FPS stream"
