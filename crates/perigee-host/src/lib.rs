@@ -53,12 +53,14 @@ pub use backends::{
 };
 
 pub mod daemon;
-pub use daemon::{CLIENT_HELLO_TIMEOUT, HostSessionEngine, PerigeeHostDaemon};
+pub use daemon::{
+    CLIENT_HELLO_TIMEOUT, HostSessionEngine, PerigeeHostDaemon, STANDIN_FRAME_HEIGHT,
+    STANDIN_FRAME_WIDTH, StandInCapturer,
+};
 
 pub mod encoder;
 pub use encoder::{
-    EncoderConfig, MacOsVideoToolboxEncoder, RAW_FRAME_MAX_BYTES, RawVideoEncoder,
-    SoftwareVideoEncoder, VideoEncoder, fit_raw_frame,
+    EncoderConfig, RAW_FRAME_MAX_BYTES, RawVideoEncoder, VideoEncoder, fit_raw_frame,
 };
 
 pub mod encoder_gst;
@@ -157,13 +159,52 @@ pub trait HostInputInjector: Send + Sync {
 /// Cross-Platform Native Input Injector Implementation
 pub struct NativeInputInjector {
     backend: CaptureBackendType,
+    live_injection_enabled: bool,
     linux_controller: Option<LinuxInputController>,
     macos_injector: Option<MacOsCgEventInjector>,
     windows_injector: Option<WindowsSendInputInjector>,
 }
 
 impl NativeInputInjector {
+    /// Creates a non-live stand-in [`NativeInputInjector`] that never executes live OS
+    /// `CGEventPost` or `SendInput` calls.
+    pub fn new_standin(backend: CaptureBackendType) -> Self {
+        let linux_controller = match backend {
+            CaptureBackendType::WaylandPipeWire | CaptureBackendType::X11Fallback => {
+                LinuxInputController::new(backend, 2560, 1440).ok()
+            }
+            _ => None,
+        };
+        let macos_injector = match backend {
+            CaptureBackendType::MacOsScreenCaptureKit => {
+                Some(MacOsCgEventInjector::new(2560, 1440))
+            }
+            _ => None,
+        };
+        let windows_injector = match backend {
+            CaptureBackendType::WindowsDxgi => Some(WindowsSendInputInjector::new(2560, 1440)),
+            _ => None,
+        };
+        Self {
+            backend,
+            live_injection_enabled: false,
+            linux_controller,
+            macos_injector,
+            windows_injector,
+        }
+    }
+
+    /// Creates a default (non-live stand-in) [`NativeInputInjector`].
+    ///
+    /// Use [`NativeInputInjector::new_live`] to explicitly opt in to live macOS/Windows OS
+    /// input posting.
     pub fn new(backend: CaptureBackendType) -> Self {
+        Self::new_standin(backend)
+    }
+
+    /// Creates a [`NativeInputInjector`] with live macOS/Windows OS input posting enabled
+    /// on matching host platforms.
+    pub fn new_live(backend: CaptureBackendType) -> Self {
         let linux_controller = match backend {
             CaptureBackendType::WaylandPipeWire | CaptureBackendType::X11Fallback => {
                 LinuxInputController::new(backend, 2560, 1440).ok()
@@ -180,12 +221,23 @@ impl NativeInputInjector {
             CaptureBackendType::WindowsDxgi => Some(WindowsSendInputInjector::new_live(2560, 1440)),
             _ => None,
         };
+        let live_injection_enabled = match backend {
+            CaptureBackendType::MacOsScreenCaptureKit => cfg!(target_os = "macos"),
+            CaptureBackendType::WindowsDxgi => cfg!(target_os = "windows"),
+            CaptureBackendType::WaylandPipeWire | CaptureBackendType::X11Fallback => false,
+        };
         Self {
             backend,
+            live_injection_enabled,
             linux_controller,
             macos_injector,
             windows_injector,
         }
+    }
+
+    /// Returns `true` if live OS input posting is enabled on this injector.
+    pub fn is_live_injection_enabled(&self) -> bool {
+        self.live_injection_enabled
     }
 }
 
@@ -224,42 +276,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_forced_keyframe_on_packet_loss() {
-        let mut encoder = SoftwareVideoEncoder::new(EncoderConfig {
-            keyframe_interval: 5,
-            ..Default::default()
-        });
-        let dummy_frame = CapturedFrame {
-            frame_index: 1,
-            timestamp_us: 100,
-            display_id: 1,
-            width: 1920,
-            height: 1080,
-            stride: 1920 * 4,
-            pixel_format: PixelFormat::Bgra8,
-            data: vec![0u8; 2048],
-            is_dmabuf_or_metal_handle: true,
-        };
-
-        // Frame 1 is an initial keyframe
-        let msg1 = encoder.encode(&dummy_frame, false).unwrap();
-        assert!(msg1.is_keyframe);
-
-        // Frame 2 is a normal inter-frame
-        let msg2 = encoder.encode(&dummy_frame, false).unwrap();
-        assert!(!msg2.is_keyframe);
-
-        // Frame 3 with force_keyframe = true (packet loss recovery)
-        let msg3 = encoder.encode(&dummy_frame, true).unwrap();
-        assert!(msg3.is_keyframe);
-
-        // Frame 4 returns to normal inter-frame
-        let msg4 = encoder.encode(&dummy_frame, false).unwrap();
-        assert!(!msg4.is_keyframe);
-
-        // Frame 5 hits keyframe_interval multiple (5)
-        let msg5 = encoder.encode(&dummy_frame, false).unwrap();
-        assert!(msg5.is_keyframe);
-
         // Verify ControlMessage::LossReport triggers force_keyframe_flag on HostSessionEngine
         let session = HostSessionEngine::new(
             "test-session".to_string(),
@@ -275,6 +291,33 @@ mod tests {
             .await
             .unwrap();
         assert!(session.force_keyframe_flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_standin_native_injector_disables_live_os_posting() {
+        let backends = [
+            CaptureBackendType::WaylandPipeWire,
+            CaptureBackendType::X11Fallback,
+            CaptureBackendType::MacOsScreenCaptureKit,
+            CaptureBackendType::WindowsDxgi,
+        ];
+        let event = InputEvent::MouseMove {
+            monitor_id: 1,
+            x: 100.0,
+            y: 200.0,
+            is_absolute: true,
+        };
+        for backend in backends {
+            let injector = NativeInputInjector::new_standin(backend);
+            assert!(
+                !injector.is_live_injection_enabled(),
+                "stand-in injector must disable live OS posting for {backend:?}"
+            );
+            assert!(
+                injector.inject_input(&event).is_ok(),
+                "stand-in inject_input should succeed for {backend:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -354,8 +397,10 @@ mod tests {
             if let Some(msg) = wire_rx.recv().await {
                 match msg {
                     WireMessage::Video(v) => {
-                        assert_eq!(v.width, 2560);
-                        assert_eq!(v.height, 1440);
+                        assert_eq!(v.width, STANDIN_FRAME_WIDTH);
+                        assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
+                        assert_eq!(v.codec, VideoCodec::RawBgra);
+                        assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
                         saw_video = true;
                     }
                     WireMessage::Audio(a) => {

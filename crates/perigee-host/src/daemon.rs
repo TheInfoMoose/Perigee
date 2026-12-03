@@ -18,7 +18,8 @@ use perigee_channels::VirtualChannelManager;
 use perigee_common::RuntimeEnvironment;
 use perigee_net::{QuicConnectionManager, node_key_to_hex};
 use perigee_protocol::{
-    ControlMessage, HandshakeMessage, VideoCodec, WireMessage, decode_length_prefixed,
+    ControlMessage, HandshakeMessage, MonitorInfo, PixelFormat, VideoCodec, WireMessage,
+    decode_length_prefixed,
 };
 
 use crate::audio::HostAudioCapturer;
@@ -26,9 +27,96 @@ use crate::backends::{
     CaptureMode, FrameCapturer, LinuxCaptureController, MacOsScreenCaptureKitCapturer,
     WindowsDxgiCapturer,
 };
-use crate::encoder::{EncoderConfig, MacOsVideoToolboxEncoder, SoftwareVideoEncoder, VideoEncoder};
+use crate::encoder::{EncoderConfig, VideoEncoder};
 use crate::encoder_gst::GstreamerAv1Encoder;
-use crate::{CaptureBackendType, HostCodec, HostInputInjector, MediaMode, NativeInputInjector};
+use crate::{
+    CaptureBackendType, CapturedFrame, HostCodec, HostInputInjector, MediaMode, NativeInputInjector,
+};
+
+/// Default maximum width for stand-in synthetic frames.
+pub const STANDIN_FRAME_WIDTH: u32 = 320;
+
+/// Default maximum height for stand-in synthetic frames.
+pub const STANDIN_FRAME_HEIGHT: u32 = 180;
+
+/// Non-probing synthetic frame capturer for [`MediaMode::StandIn`].
+///
+/// Never probes Wayland, X11, CoreGraphics, or DXGI displays; emits deterministic
+/// full-frame `Bgra8` payloads of `width * height * 4` bytes.
+pub struct StandInCapturer {
+    backend: CaptureBackendType,
+    display_id: u32,
+    width: u32,
+    height: u32,
+    frame_index: u64,
+}
+
+impl StandInCapturer {
+    /// Creates a new [`StandInCapturer`] clamped to at least `1x1`.
+    pub fn new(backend: CaptureBackendType, display_id: u32, width: u32, height: u32) -> Self {
+        Self {
+            backend,
+            display_id,
+            width: width.max(1),
+            height: height.max(1),
+            frame_index: 0,
+        }
+    }
+}
+
+impl FrameCapturer for StandInCapturer {
+    fn backend_type(&self) -> CaptureBackendType {
+        self.backend
+    }
+
+    fn is_live_display(&self) -> bool {
+        false
+    }
+
+    fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>> {
+        Ok(vec![MonitorInfo {
+            monitor_id: self.display_id,
+            name: format!("Stand-In Display {}", self.display_id),
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+            scale_factor: 1.0,
+            refresh_rate_hz: 60,
+            is_primary: true,
+        }])
+    }
+
+    fn capture_next_frame(&mut self) -> Result<CapturedFrame> {
+        self.frame_index += 1;
+        let stride = self.width * 4;
+        let byte_len = (stride as usize) * (self.height as usize);
+        let mut data = vec![0u8; byte_len];
+        let frame_byte = (self.frame_index & 0xFF) as u8;
+        for row in 0..self.height as usize {
+            let row_offset = row * (stride as usize);
+            for col in 0..self.width as usize {
+                let px = row_offset + col * 4;
+                data[px] = ((col as u8).wrapping_add(frame_byte)).max(1);
+                data[px + 1] = ((row as u8).wrapping_add(frame_byte)).max(1);
+                data[px + 2] = 0x40u8.wrapping_add(frame_byte).max(1);
+                data[px + 3] = 0xFF;
+            }
+        }
+        let timestamp_us = self.frame_index.saturating_mul(16_667);
+        Ok(CapturedFrame {
+            frame_index: self.frame_index,
+            timestamp_us,
+            display_id: self.display_id,
+            width: self.width,
+            height: self.height,
+            stride,
+            pixel_format: PixelFormat::Bgra8,
+            data,
+            is_dmabuf_or_metal_handle: false,
+        })
+    }
+}
 
 /// Frames per second of live (raw-frame) media sessions.
 pub const LIVE_RAW_FPS: u32 = 10;
@@ -209,37 +297,16 @@ impl HostSessionEngine {
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)));
         let (capturer, encoder, input_injector, screen_sink, capture_stop) = match media {
             MediaMode::StandIn => {
-                let (width, height, capturer_backend) = match codec {
-                    HostCodec::Av1 => {
-                        encoder_config.width = encoder_config.width.clamp(1, 128);
-                        encoder_config.height = encoder_config.height.clamp(1, 128);
-                        let capturer_backend = match backend {
-                            CaptureBackendType::X11Fallback => CaptureBackendType::WaylandPipeWire,
-                            other => other,
-                        };
-                        (
-                            encoder_config.width,
-                            encoder_config.height,
-                            capturer_backend,
-                        )
-                    }
-                    HostCodec::Raw => (
-                        encoder_config.width.max(1),
-                        encoder_config.height.max(1),
-                        backend,
-                    ),
-                };
-                let capturer = Self::build_frame_capturer(capturer_backend, 1, width, height)
-                    .context("failed to start the frame capturer for this session")?;
+                let width = encoder_config.width.clamp(1, STANDIN_FRAME_WIDTH);
+                let height = encoder_config.height.clamp(1, STANDIN_FRAME_HEIGHT);
+                encoder_config.width = width;
+                encoder_config.height = height;
+                let capturer: Box<dyn FrameCapturer> =
+                    Box::new(StandInCapturer::new(backend, 1, width, height));
                 let encoder: Box<dyn VideoEncoder> = match codec {
                     HostCodec::Raw => {
                         encoder_config.codec = VideoCodec::RawBgra;
-                        match backend {
-                            CaptureBackendType::MacOsScreenCaptureKit => {
-                                Box::new(MacOsVideoToolboxEncoder::new(encoder_config))
-                            }
-                            _ => Box::new(SoftwareVideoEncoder::new(encoder_config)),
-                        }
+                        Box::new(crate::encoder::RawVideoEncoder::new(encoder_config))
                     }
                     HostCodec::Av1 => {
                         encoder_config.codec = VideoCodec::AV1;
@@ -248,7 +315,7 @@ impl HostSessionEngine {
                     }
                 };
                 let injector: Arc<dyn HostInputInjector> =
-                    Arc::new(NativeInputInjector::new(backend));
+                    Arc::new(NativeInputInjector::new_standin(backend));
                 (capturer, encoder, injector, None, None)
             }
             MediaMode::Live => {
@@ -1483,8 +1550,10 @@ mod tests {
                 .expect("Failed to read outbound media stream");
             match msg {
                 WireMessage::Video(v) => {
-                    assert_eq!(v.width, 2560);
-                    assert_eq!(v.height, 1440);
+                    assert_eq!(v.width, STANDIN_FRAME_WIDTH);
+                    assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
+                    assert_eq!(v.codec, VideoCodec::RawBgra);
+                    assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
                     saw_video = true;
                 }
                 WireMessage::Audio(a) => {
@@ -2347,5 +2416,93 @@ mod tests {
             selected_daemon.broker_socket(),
             Some(Path::new("/run/perigee/capture-broker.sock"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_standin_raw_and_av1_emit_valid_full_frames_across_all_backends() {
+        let backends = [
+            CaptureBackendType::WaylandPipeWire,
+            CaptureBackendType::X11Fallback,
+            CaptureBackendType::MacOsScreenCaptureKit,
+            CaptureBackendType::WindowsDxgi,
+        ];
+        let expected_raw_len = (STANDIN_FRAME_WIDTH * STANDIN_FRAME_HEIGHT * 4) as usize;
+
+        for backend in backends {
+            // Raw codec path
+            let raw_engine = HostSessionEngine::with_media_and_codec(
+                format!("standin-raw-{backend:?}"),
+                backend,
+                EncoderConfig::default(),
+                MediaMode::StandIn,
+                HostCodec::Raw,
+            )
+            .expect("StandIn Raw session should initialize");
+
+            let raw_frame = {
+                let mut cap = raw_engine.capturer.lock().await;
+                assert!(
+                    !cap.is_live_display(),
+                    "StandIn capturer must not probe live displays for {backend:?}"
+                );
+                assert_eq!(cap.backend_type(), backend);
+                cap.capture_next_frame()
+                    .expect("StandIn Raw capture_next_frame should succeed")
+            };
+            assert_eq!(raw_frame.width, STANDIN_FRAME_WIDTH);
+            assert_eq!(raw_frame.height, STANDIN_FRAME_HEIGHT);
+            assert_eq!(raw_frame.stride, STANDIN_FRAME_WIDTH * 4);
+            assert_eq!(raw_frame.pixel_format, PixelFormat::Bgra8);
+            assert_eq!(raw_frame.data.len(), expected_raw_len);
+            assert!(!raw_frame.is_dmabuf_or_metal_handle);
+
+            let raw_msg = {
+                let mut enc = raw_engine.encoder.lock().await;
+                enc.encode(&raw_frame, true)
+                    .expect("RawVideoEncoder should encode StandIn frame")
+            };
+            assert_eq!(raw_msg.codec, VideoCodec::RawBgra);
+            assert_eq!(raw_msg.width, STANDIN_FRAME_WIDTH);
+            assert_eq!(raw_msg.height, STANDIN_FRAME_HEIGHT);
+            assert_eq!(raw_msg.stride, STANDIN_FRAME_WIDTH * 4);
+            assert_eq!(raw_msg.payload.len(), expected_raw_len);
+
+            // AV1 codec path
+            let av1_engine = HostSessionEngine::with_media_and_codec(
+                format!("standin-av1-{backend:?}"),
+                backend,
+                EncoderConfig::default(),
+                MediaMode::StandIn,
+                HostCodec::Av1,
+            )
+            .expect("StandIn AV1 session should initialize");
+
+            let av1_frame = {
+                let mut cap = av1_engine.capturer.lock().await;
+                assert!(
+                    !cap.is_live_display(),
+                    "StandIn capturer must not probe live displays for {backend:?}"
+                );
+                assert_eq!(cap.backend_type(), backend);
+                cap.capture_next_frame()
+                    .expect("StandIn AV1 capture_next_frame should succeed")
+            };
+            assert_eq!(av1_frame.width, STANDIN_FRAME_WIDTH);
+            assert_eq!(av1_frame.height, STANDIN_FRAME_HEIGHT);
+            assert_eq!(av1_frame.stride, STANDIN_FRAME_WIDTH * 4);
+            assert_eq!(av1_frame.pixel_format, PixelFormat::Bgra8);
+            assert_eq!(av1_frame.data.len(), expected_raw_len);
+
+            let av1_msg = {
+                let mut enc = av1_engine.encoder.lock().await;
+                enc.encode(&av1_frame, true)
+                    .expect("GstreamerAv1Encoder should encode StandIn frame")
+            };
+            assert_eq!(av1_msg.codec, VideoCodec::AV1);
+            assert!(av1_msg.is_keyframe);
+            assert!(!av1_msg.payload.is_empty());
+            assert_eq!(av1_msg.width, STANDIN_FRAME_WIDTH);
+            assert_eq!(av1_msg.height, STANDIN_FRAME_HEIGHT);
+        }
     }
 }
