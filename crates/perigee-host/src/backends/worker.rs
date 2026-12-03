@@ -467,6 +467,7 @@ pub struct WorkerCapturer {
     command: WorkerCommand,
     output: usize,
     capture_mode: CaptureMode,
+    codec: crate::HostCodec,
     broker_socket: Option<PathBuf>,
     seat: String,
     loginctl: Box<dyn LoginctlRunner + Send + Sync>,
@@ -497,6 +498,7 @@ impl WorkerCapturer {
             command,
             output,
             capture_mode: CaptureMode::Auto,
+            codec: crate::HostCodec::Raw,
             broker_socket: None,
             seat: "seat0".to_string(),
             loginctl,
@@ -537,6 +539,17 @@ impl WorkerCapturer {
     /// Returns the configured Wayland capture mode passed to `capture-worker --capture-mode`.
     pub fn capture_mode(&self) -> CaptureMode {
         self.capture_mode
+    }
+
+    /// Configures the host video codec passed to `capture-worker --codec`.
+    pub fn with_codec(mut self, codec: crate::HostCodec) -> Self {
+        self.codec = codec;
+        self
+    }
+
+    /// Returns the configured host video codec passed to `capture-worker --codec`.
+    pub fn codec(&self) -> crate::HostCodec {
+        self.codec
     }
 
     /// Configures a `capture-broker` Unix socket path to delegate worker spawning and reaping.
@@ -601,6 +614,7 @@ impl WorkerCapturer {
                     socket_path,
                     self.output,
                     self.capture_mode,
+                    self.codec,
                 )?
                 else {
                     self.current = None;
@@ -638,7 +652,7 @@ impl WorkerCapturer {
             );
             let mut child = self
                 .command
-                .build_with_mode(&session, self.output, self.capture_mode)
+                .build_with_options(&session, self.output, self.capture_mode, self.codec)
                 .spawn()
                 .context("failed to start the capture worker")?;
             let stdin = child.stdin.take().context("capture worker has no stdin")?;

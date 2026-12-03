@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use tracing::{info, warn};
 
+use crate::HostCodec;
 use crate::backends::wayland_dmabuf::{CaptureMode, parse_capture_mode};
 use crate::backends::worker::{WorkerCommand, wait_for_worker_exit};
 use crate::seat::{ActiveSession, LoginctlRunner, SystemLoginctl, query_active_session};
@@ -42,20 +43,27 @@ const MAX_REPLY_BYTES: usize = 512;
 pub struct BrokerSpawnRequest {
     pub output: usize,
     pub capture_mode: CaptureMode,
+    pub codec: HostCodec,
 }
 
-/// Formats a [`BrokerSpawnRequest`] as `"SPAWN <output> <auto|dmabuf|shm>\n"`.
+/// Formats a [`BrokerSpawnRequest`] as `"SPAWN <output> <auto|dmabuf|shm> <raw|av1>\n"`.
 pub fn format_spawn_request(req: &BrokerSpawnRequest) -> String {
     let mode = match req.capture_mode {
         CaptureMode::Auto => "auto",
         CaptureMode::Dmabuf => "dmabuf",
         CaptureMode::Shm => "shm",
     };
-    format!("SPAWN {} {mode}\n", req.output)
+    let codec = match req.codec {
+        HostCodec::Raw => "raw",
+        HostCodec::Av1 => "av1",
+    };
+    format!("SPAWN {} {mode} {codec}\n", req.output)
 }
 
-/// Parses a `"SPAWN <output> <mode>"` line request (trimmed), rejecting unknown verbs, wrong
-/// token counts, invalid `usize` output indices, or invalid [`CaptureMode`] values.
+/// Parses a `"SPAWN <output> <mode> [<raw|av1>]"` line request (trimmed), accepting both the
+/// 3-token form and the legacy 2-token form (which defaults `codec` to [`HostCodec::Raw`]),
+/// and rejecting unknown verbs, wrong token counts, invalid `usize` output indices, invalid
+/// [`CaptureMode`] values, or invalid codec tokens.
 pub fn parse_spawn_request(line: &str) -> Result<BrokerSpawnRequest> {
     let trimmed = line.trim();
     let mut parts = trimmed.split_whitespace();
@@ -69,6 +77,12 @@ pub fn parse_spawn_request(line: &str) -> Result<BrokerSpawnRequest> {
     let mode_str = parts
         .next()
         .context("broker SPAWN request missing capture mode")?;
+    let codec = match parts.next() {
+        None => HostCodec::Raw,
+        Some("raw") => HostCodec::Raw,
+        Some("av1") => HostCodec::Av1,
+        Some(other) => bail!("invalid broker codec '{other}' (expected 'raw' or 'av1')"),
+    };
     if parts.next().is_some() {
         bail!("broker SPAWN request has unexpected trailing tokens");
     }
@@ -79,6 +93,7 @@ pub fn parse_spawn_request(line: &str) -> Result<BrokerSpawnRequest> {
     Ok(BrokerSpawnRequest {
         output,
         capture_mode,
+        codec,
     })
 }
 
@@ -308,13 +323,14 @@ pub struct BrokerSpawnedWorker {
 }
 
 /// Connects to `capture-broker` at `socket_path` and requests a capture worker for the active
-/// `seat0` session with the given `output` index and `capture_mode`.
+/// `seat0` session with the given `output` index, `capture_mode`, and `codec`.
 ///
 /// Returns `Ok(None)` when no Wayland/greeter session is active on `seat0`.
 pub fn request_broker_worker(
     socket_path: &Path,
     output: usize,
     capture_mode: CaptureMode,
+    codec: HostCodec,
 ) -> Result<Option<BrokerSpawnedWorker>> {
     let mut stream = UnixStream::connect(socket_path).with_context(|| {
         format!(
@@ -325,6 +341,7 @@ pub fn request_broker_worker(
     let request = format_spawn_request(&BrokerSpawnRequest {
         output,
         capture_mode,
+        codec,
     });
     stream
         .write_all(request.as_bytes())
@@ -533,7 +550,7 @@ impl CaptureBroker {
 
         let mut child = match self
             .command
-            .build_with_mode(&session, req.output, req.capture_mode)
+            .build_with_options(&session, req.output, req.capture_mode, req.codec)
             .spawn()
         {
             Ok(child) => child,
@@ -752,19 +769,43 @@ mod tests {
 
     #[test]
     fn test_broker_protocol_parse_and_format_roundtrip() {
-        for (output, mode, expected_line) in [
-            (0, CaptureMode::Auto, "SPAWN 0 auto\n"),
-            (1, CaptureMode::Dmabuf, "SPAWN 1 dmabuf\n"),
-            (2, CaptureMode::Shm, "SPAWN 2 shm\n"),
+        for (output, mode, codec, expected_line) in [
+            (0, CaptureMode::Auto, HostCodec::Raw, "SPAWN 0 auto raw\n"),
+            (0, CaptureMode::Auto, HostCodec::Av1, "SPAWN 0 auto av1\n"),
+            (
+                1,
+                CaptureMode::Dmabuf,
+                HostCodec::Raw,
+                "SPAWN 1 dmabuf raw\n",
+            ),
+            (
+                1,
+                CaptureMode::Dmabuf,
+                HostCodec::Av1,
+                "SPAWN 1 dmabuf av1\n",
+            ),
+            (2, CaptureMode::Shm, HostCodec::Raw, "SPAWN 2 shm raw\n"),
+            (2, CaptureMode::Shm, HostCodec::Av1, "SPAWN 2 shm av1\n"),
         ] {
             let req = BrokerSpawnRequest {
                 output,
                 capture_mode: mode,
+                codec,
             };
             let formatted = format_spawn_request(&req);
             assert_eq!(formatted, expected_line);
             assert_eq!(parse_spawn_request(&formatted).unwrap(), req);
         }
+
+        // Legacy 2-token SPAWN requests remain backward-compatible and default to HostCodec::Raw.
+        assert_eq!(
+            parse_spawn_request("SPAWN 0 auto\n").unwrap(),
+            BrokerSpawnRequest {
+                output: 0,
+                capture_mode: CaptureMode::Auto,
+                codec: HostCodec::Raw,
+            }
+        );
 
         for invalid in [
             "",
@@ -772,6 +813,7 @@ mod tests {
             "EXEC 0 auto\n",
             "SPAWN 0\n",
             "SPAWN 0 auto extra\n",
+            "SPAWN 0 auto av1 extra\n",
             "SPAWN -1 auto\n",
             "SPAWN abc auto\n",
             "SPAWN 0 unknown\n",
@@ -830,7 +872,8 @@ mod tests {
             server_broker.handle_connection(stream);
         });
 
-        let err = request_broker_worker(&socket_path, 0, CaptureMode::Auto).unwrap_err();
+        let err =
+            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw).unwrap_err();
         server.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);
 
@@ -873,7 +916,7 @@ mod tests {
             server_broker.handle_connection(stream);
         });
 
-        let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto)
+        let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw)
             .unwrap()
             .expect("expected active session worker");
         assert_eq!(worker.session_id, "c7");
@@ -918,7 +961,8 @@ mod tests {
             server_broker.handle_connection(stream);
         });
 
-        let result = request_broker_worker(&socket_path, 0, CaptureMode::Shm).unwrap();
+        let result =
+            request_broker_worker(&socket_path, 0, CaptureMode::Shm, HostCodec::Raw).unwrap();
         server.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);
 
@@ -1025,7 +1069,7 @@ mod tests {
 
         let mut active_workers = Vec::with_capacity(MAX_BROKER_CONCURRENT_WORKERS);
         for _ in 0..MAX_BROKER_CONCURRENT_WORKERS {
-            let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto)
+            let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw)
                 .unwrap()
                 .expect("expected active session worker");
             let mut reader = BufReader::new(&worker.stdout);
@@ -1036,7 +1080,8 @@ mod tests {
             active_workers.push(worker);
         }
 
-        let err = request_broker_worker(&socket_path, 0, CaptureMode::Auto).unwrap_err();
+        let err =
+            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw).unwrap_err();
         let err_msg = format!("{err:#}");
         assert!(
             err_msg.contains("too many active workers"),
@@ -1055,9 +1100,10 @@ mod tests {
             final_broker.handle_connection(stream);
         });
 
-        let recovered_worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto)
-            .unwrap()
-            .expect("expected worker after active slots were released");
+        let recovered_worker =
+            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw)
+                .unwrap()
+                .expect("expected worker after active slots were released");
         let mut reader = BufReader::new(&recovered_worker.stdout);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
@@ -1067,5 +1113,81 @@ mod tests {
 
         final_server.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[test]
+    fn test_worker_capturer_with_codec_propagates_to_broker() {
+        use crate::FrameCapturer;
+        use crate::backends::worker::WorkerCapturer;
+
+        // SAFETY: geteuid and getegid only read the calling process's credentials; they cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        assert!(
+            uid != 0 && gid != 0,
+            "test_worker_capturer_with_codec_propagates_to_broker requires non-root uid/gid"
+        );
+
+        let socket_path = temp_socket_path("codec-av1");
+        let argv_path = socket_path.with_extension("argv");
+        let _ = std::fs::remove_file(&argv_path);
+
+        let listener = CaptureBroker::bind_broker_listener(&socket_path).unwrap();
+        let broker = Arc::new(CaptureBroker::with_loginctl(
+            fake_worker_command(&format!(
+                "printf '%s\\n' \"$@\" > '{}'",
+                argv_path.display()
+            )),
+            "seat0",
+            Arc::new(CannedLoginctl {
+                session_id: Some("c9".to_string()),
+                uid,
+                gid,
+                runtime_dir: std::env::temp_dir(),
+            }),
+        ));
+
+        let server_broker = Arc::clone(&broker);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            server_broker.handle_connection(stream);
+        });
+
+        let mut capturer = WorkerCapturer::with_loginctl(
+            fake_worker_command("exit 1"),
+            1,
+            Box::new(CannedLoginctl {
+                session_id: Some("c9".to_string()),
+                uid,
+                gid,
+                runtime_dir: std::env::temp_dir(),
+            }),
+        )
+        .with_capture_mode(CaptureMode::Dmabuf)
+        .with_codec(HostCodec::Av1)
+        .with_broker_socket(socket_path.clone());
+        assert_eq!(capturer.codec(), HostCodec::Av1);
+
+        let _ = capturer.capture_next_frame().unwrap();
+        drop(capturer);
+        server.join().unwrap();
+
+        let recorded = std::fs::read_to_string(&argv_path)
+            .expect("broker should have spawned the fake worker and recorded its argv");
+        let _ = std::fs::remove_file(&argv_path);
+        let _ = std::fs::remove_file(&socket_path);
+
+        let args: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            args,
+            vec![
+                "capture-worker",
+                "--output",
+                "1",
+                "--capture-mode",
+                "dmabuf",
+                "--codec",
+                "av1",
+            ]
+        );
     }
 }

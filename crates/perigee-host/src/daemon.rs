@@ -375,6 +375,7 @@ impl HostSessionEngine {
         let command = crate::backends::WorkerCommand::current()?;
         let mut worker = crate::backends::WorkerCapturer::new(command, output_index)
             .with_capture_mode(capture_mode)
+            .with_codec(codec)
             .with_layout_sink(Arc::new(move |monitors, active_monitor_id| {
                 layout_target.set_output_layout(monitors, active_monitor_id);
             }));
