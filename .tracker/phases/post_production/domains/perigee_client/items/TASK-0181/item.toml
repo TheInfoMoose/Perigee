@@ -1,0 +1,19 @@
+schema_version = 2
+
+[item]
+id = "TASK-0181"
+type = "task"
+title = "Add headless state-machine test for ViewerApp::window_event input dispatch"
+status = "pending"
+severity = "low"
+scope_ref = "perigee_client"
+created_at = "2026-12-04T11:52:16Z"
+updated_at = "2026-12-04T11:52:19Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

@@ -2,11 +2,11 @@
 id = "BUG-0072"
 type = "bug"
 title = "Default perigee-host (StandIn + Raw) emits 1-2 KiB truncated RawBgra payloads that perigee-client drops 100% of the time"
-status = "open"
+status = "closed"
 severity = "high"
 scope_ref = "perigee_host"
 created_at = "2026-12-03T02:42:19Z"
-updated_at = "2026-12-03T02:42:19Z"
+updated_at = "2026-12-04T11:52:16Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-04"
+commit = "b381ba4"
+summary = "STEPS 12D-12E: StandInCapturer + RawVideoEncoder emits valid 320x180 full-frame RawBgra payloads and loopback test verifies frame.validate() end-to-end."

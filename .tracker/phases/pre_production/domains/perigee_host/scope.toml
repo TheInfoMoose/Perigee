@@ -120,7 +120,7 @@ created_at = "2026-11-23T02:37:10Z"
 [[items.bugs]]
 id = "BUG-0028"
 title = "Stand-in capturer 64 KiB frame cap fails GstreamerAv1Encoder validation under HostCodec::Av1"
-status = "open"
+status = "closed"
 severity = "high"
 created_at = "2026-11-24T05:02:45Z"
 
@@ -218,7 +218,7 @@ created_at = "2026-12-01T22:33:31Z"
 [[items.bugs]]
 id = "BUG-0067"
 title = "MediaMode::StandIn executes live CGEventPost on macOS and SendInput on Windows during loopback tests"
-status = "open"
+status = "closed"
 severity = "high"
 created_at = "2026-12-03T02:42:15Z"
 
@@ -239,7 +239,7 @@ created_at = "2026-12-03T02:42:18Z"
 [[items.bugs]]
 id = "BUG-0072"
 title = "Default perigee-host (StandIn + Raw) emits 1-2 KiB truncated RawBgra payloads that perigee-client drops 100% of the time"
-status = "open"
+status = "closed"
 severity = "high"
 created_at = "2026-12-03T02:42:19Z"
 
