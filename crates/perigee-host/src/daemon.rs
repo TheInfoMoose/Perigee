@@ -149,6 +149,7 @@ struct SessionBuildOptions {
     output_index: usize,
     capture_mode: CaptureMode,
     broker_socket: Option<PathBuf>,
+    channel_manager: Option<Arc<VirtualChannelManager>>,
 }
 
 /// Active Session Controller on Host Daemon
@@ -272,6 +273,7 @@ impl HostSessionEngine {
                 output_index,
                 capture_mode,
                 broker_socket: None,
+                channel_manager: None,
             },
         )
     }
@@ -288,6 +290,7 @@ impl HostSessionEngine {
             output_index,
             capture_mode,
             broker_socket,
+            channel_manager,
         } = options;
         let fps = match (media, codec) {
             (MediaMode::StandIn, _) => encoder_config.target_fps,
@@ -330,6 +333,10 @@ impl HostSessionEngine {
             )?,
         };
         let (stop_tx, _) = watch::channel(false);
+        let channel_manager = channel_manager.unwrap_or_else(|| match media {
+            MediaMode::StandIn => Arc::new(VirtualChannelManager::new_in_memory()),
+            MediaMode::Live | MediaMode::FollowSeat => Arc::new(VirtualChannelManager::new()),
+        });
 
         Ok(Self {
             session_id,
@@ -338,7 +345,7 @@ impl HostSessionEngine {
             encoder: Arc::new(Mutex::new(encoder)),
             input_injector,
             audio_capturer: HostAudioCapturer::new(backend),
-            channel_manager: Arc::new(VirtualChannelManager::new()),
+            channel_manager,
             force_keyframe_flag: Arc::new(AtomicBool::new(true)),
             last_acked_frame_id: Arc::new(AtomicU64::new(0)),
             is_active: Arc::new(AtomicBool::new(true)),
@@ -501,7 +508,7 @@ impl HostSessionEngine {
     /// is implemented (`FEAT-0012`).
     pub async fn run_capture_loop_with_video(
         &self,
-        _outgoing_tx: mpsc::Sender<WireMessage>,
+        outgoing_tx: mpsc::Sender<WireMessage>,
         video_tx: mpsc::Sender<WireMessage>,
     ) -> Result<()> {
         info!(
@@ -509,6 +516,11 @@ impl HostSessionEngine {
             backend = ?self.backend_type,
             "Starting host frame capture loop"
         );
+
+        let _monitor = self
+            .channel_manager
+            .clipboard_handler
+            .start_clipboard_monitor(outgoing_tx, self.subscribe_stop());
 
         let session_id = self.session_id.clone();
         let is_active = self.is_active.clone();
@@ -769,6 +781,8 @@ where
 /// connection.
 pub const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+type ChannelManagerFactory = Arc<dyn Fn() -> Arc<VirtualChannelManager> + Send + Sync>;
+
 /// Elevated Host Daemon Service Background Manager (`systemd`, Windows Service, macOS `launchd`)
 pub struct PerigeeHostDaemon {
     pub host_name: String,
@@ -789,6 +803,8 @@ pub struct PerigeeHostDaemon {
     /// Optional `capture-broker` Unix socket path for `follow-seat` sessions; `None` unless
     /// configured via [`Self::with_broker_socket`].
     broker_socket: Option<PathBuf>,
+    /// Optional factory for constructing per-session [`VirtualChannelManager`] instances.
+    channel_manager_factory: std::sync::Mutex<Option<ChannelManagerFactory>>,
 }
 
 impl PerigeeHostDaemon {
@@ -813,7 +829,22 @@ impl PerigeeHostDaemon {
             output_index: 0,
             capture_mode: CaptureMode::Auto,
             broker_socket: None,
+            channel_manager_factory: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Configures a factory used to construct the [`VirtualChannelManager`] for each newly
+    /// provisioned session (for example, to inject an isolated in-memory clipboard backend
+    /// with a custom poll interval in loopback tests).
+    pub fn set_channel_manager_factory(
+        &self,
+        factory: impl Fn() -> Arc<VirtualChannelManager> + Send + Sync + 'static,
+    ) {
+        let mut slot = self
+            .channel_manager_factory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::new(factory));
     }
 
     /// Configures the video codec used for newly provisioned sessions.
@@ -909,6 +940,12 @@ impl PerigeeHostDaemon {
         session_id: String,
         encoder_config: EncoderConfig,
     ) -> Result<Arc<HostSessionEngine>> {
+        let channel_manager = self
+            .channel_manager_factory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|factory| factory());
         let session = Arc::new(HostSessionEngine::with_session_options(
             session_id,
             self.backend,
@@ -919,6 +956,7 @@ impl PerigeeHostDaemon {
                 output_index: self.output_index,
                 capture_mode: self.capture_mode,
                 broker_socket: self.broker_socket.clone(),
+                channel_manager,
             },
         )?);
         let mut sessions = self.active_sessions.lock().await;
@@ -1091,6 +1129,18 @@ impl PerigeeHostDaemon {
                             WireMessage::Input(_)
                             | WireMessage::Control(ControlMessage::FrameAck { .. }) => {
                                 conn_outbound.send_datagram(&msg)
+                            }
+                            WireMessage::Channel(_) => {
+                                let framed = perigee_protocol::encode_length_prefixed(&msg)?;
+                                let (mut send, _recv) =
+                                    conn_outbound.open_bidirectional_stream().await?;
+                                send.write_all(&framed).await?;
+                                send.finish()?;
+                                conn_outbound
+                                    .metrics
+                                    .bytes_sent
+                                    .fetch_add(framed.len() as u64, Ordering::Relaxed);
+                                Ok(())
                             }
                             WireMessage::Video(video) => {
                                 let send_started = Instant::now();
@@ -1342,7 +1392,7 @@ mod tests {
     use super::*;
     use crate::CapturedFrame;
     use anyhow::anyhow;
-    use perigee_channels::ClipboardContent;
+    use perigee_channels::{ClipboardChannelHandler, ClipboardContent, MemoryClipboardHandle};
     use perigee_net::{
         LoopbackPeers, QuicClientTransport, QuicServerListener, QuicTransportConfig,
     };
@@ -2555,5 +2605,154 @@ mod tests {
         assert!(!session.audio_capturer.is_capturing());
 
         session.stop();
+    }
+
+    #[tokio::test]
+    async fn test_host_serve_connection_bidirectional_clipboard_over_bi_stream() {
+        let peers = LoopbackPeers::generate().unwrap();
+        let daemon = Arc::new(PerigeeHostDaemon::new(
+            "clipboard-loopback-host".to_string(),
+            CaptureBackendType::WaylandPipeWire,
+        ));
+        let host_clip = MemoryClipboardHandle::new();
+        let host_clip_factory = host_clip.clone();
+        daemon.set_channel_manager_factory(move || {
+            let handler =
+                ClipboardChannelHandler::with_backend(Box::new(host_clip_factory.backend()))
+                    .with_poll_interval(Duration::from_millis(20));
+            Arc::new(VirtualChannelManager::with_clipboard_handler(handler))
+        });
+
+        let listener = QuicServerListener::bind_mtls(
+            "127.0.0.1:0".parse().unwrap(),
+            QuicTransportConfig::default(),
+            peers.server_auth(),
+        )
+        .expect("Failed to bind QUIC listener");
+        let server_addr = listener.local_addr().unwrap();
+
+        let daemon_server = daemon.clone();
+        let server_task = tokio::spawn(async move {
+            let server_conn = listener
+                .accept()
+                .await
+                .expect("Server failed to accept QUIC connection");
+            let session = daemon_server
+                .serve_connection(server_conn)
+                .await
+                .expect("serve_connection should succeed for a valid ClientHello");
+            (listener, session)
+        });
+
+        let client = QuicClientTransport::new(QuicTransportConfig::default());
+        let client_conn = client
+            .connect_mtls(server_addr, peers.client_auth())
+            .await
+            .expect("Client failed to connect to QUIC listener");
+
+        let hello = HandshakeMessage::ClientHello {
+            protocol_version: 1,
+            client_id: "clipboard-loopback-client".to_string(),
+            client_name: "Clipboard Loopback Viewer".to_string(),
+            supported_codecs: vec![VideoCodec::AV1],
+        };
+        client_conn
+            .send_uni_message(&WireMessage::Handshake(hello))
+            .await
+            .expect("Client failed to send ClientHello");
+
+        let auth_resp =
+            tokio::time::timeout(Duration::from_secs(5), client_conn.recv_uni_message())
+                .await
+                .expect("Timed out waiting for AuthResponse")
+                .expect("Failed to receive AuthResponse");
+        assert!(
+            matches!(
+                auth_resp,
+                WireMessage::Handshake(HandshakeMessage::AuthResponse { success: true, .. })
+            ),
+            "Expected successful AuthResponse, got {auth_resp:?}"
+        );
+
+        let (_listener, session) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("Server task timed out")
+            .expect("Server task panicked");
+        assert_eq!(daemon.active_session_count().await, 1);
+
+        // (a) Host local clipboard update flows to client over QUIC bi-stream within 2 s.
+        host_clip.set_text("host-clipboard-1");
+        let (_bi_send, mut bi_recv) =
+            tokio::time::timeout(Duration::from_secs(2), client_conn.connection.accept_bi())
+                .await
+                .expect("Timed out waiting for host outbound clipboard bi-stream")
+                .expect("Failed to accept host outbound clipboard bi-stream");
+        let raw_bi = tokio::time::timeout(
+            Duration::from_secs(2),
+            bi_recv.read_to_end(perigee_protocol::MAX_WIRE_FRAME_BYTES + 4),
+        )
+        .await
+        .expect("Timed out reading host outbound clipboard bi-stream")
+        .expect("Failed to read host outbound clipboard bi-stream");
+        let decoded = decode_length_prefixed(&raw_bi)
+            .expect("Failed to decode host outbound clipboard bi-stream");
+        match decoded {
+            WireMessage::Channel(VirtualChannelMessage::Clipboard(ClipboardPayload::Text(
+                text,
+            ))) => {
+                assert_eq!(text, "host-clipboard-1");
+            }
+            other => panic!("Expected ClipboardPayload::Text(\"host-clipboard-1\"), got {other:?}"),
+        }
+
+        // (b) Client sends clipboard text over QUIC bi-stream -> host updates without echo-back.
+        let (mut client_bi_send, _client_bi_recv) = client_conn
+            .open_bidirectional_stream()
+            .await
+            .expect("Failed to open client outbound clipboard bi-stream");
+        let client_clip_msg = WireMessage::Channel(VirtualChannelMessage::Clipboard(
+            ClipboardPayload::Text("client-clipboard-1".to_string()),
+        ));
+        let framed_client_clip = encode_length_prefixed(&client_clip_msg)
+            .expect("Failed to encode client clipboard message");
+        client_bi_send.write_all(&framed_client_clip).await.unwrap();
+        client_bi_send.finish().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while host_clip.get_text().as_deref() != Some("client-clipboard-1") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Timed out waiting for host clipboard backend to receive client text");
+        assert_eq!(host_clip.get_text().as_deref(), Some("client-clipboard-1"));
+        assert_eq!(host_clip.write_count(), 1);
+
+        let echo_back = tokio::time::timeout(
+            Duration::from_millis(100),
+            client_conn.connection.accept_bi(),
+        )
+        .await;
+        assert!(
+            echo_back.is_err(),
+            "Host must not echo client clipboard update back over a bi-stream"
+        );
+
+        // (c) Clean disconnect tears down the session and clears active_session_count.
+        client_conn
+            .send_uni_message(&WireMessage::Control(ControlMessage::Disconnect {
+                reason: "Clipboard loopback test complete".to_string(),
+            }))
+            .await
+            .expect("Failed to send Disconnect message");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.is_running() || daemon.active_session_count().await != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Timed out waiting for session teardown after Disconnect");
+        assert_eq!(daemon.active_session_count().await, 0);
     }
 }

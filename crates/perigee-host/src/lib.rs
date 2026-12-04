@@ -391,6 +391,7 @@ mod tests {
 
         let mut saw_video = false;
         let mut saw_audio = false;
+        let mut saw_channel = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(80);
         while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, wire_rx.recv()).await {
             match msg {
@@ -403,6 +404,9 @@ mod tests {
                 }
                 WireMessage::Audio(_) => {
                     saw_audio = true;
+                }
+                WireMessage::Channel(_) => {
+                    saw_channel = true;
                 }
                 _ => {}
             }
@@ -423,6 +427,9 @@ mod tests {
                 WireMessage::Audio(_) => {
                     saw_audio = true;
                 }
+                WireMessage::Channel(_) => {
+                    saw_channel = true;
+                }
                 _ => {}
             }
         }
@@ -430,6 +437,10 @@ mod tests {
         assert!(
             !saw_audio,
             "Capture loop must not emit unsolicited stand-in AudioFrameMessage"
+        );
+        assert!(
+            !saw_channel,
+            "Capture loop must not emit unsolicited clipboard messages on an empty in-memory clipboard"
         );
 
         // Terminate session_1 and verify it stops and is removed from active_sessions
