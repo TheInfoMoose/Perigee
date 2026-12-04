@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0185"
 type = "task"
 title = "Use in-memory clipboard under MediaMode::StandIn, add PerigeeHostDaemon::set_channel_manager_factory, start cancellable clipboard monitor in HostSessionEngine::run_capture_loop_with_video, and route outbound WireMessage::Channel over QUIC bi-streams (BUG-0069, FEAT-0006)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-04T12:28:17Z"
-updated_at = "2026-12-04T12:28:17Z"
+updated_at = "2026-12-04T12:47:00Z"
 source_ref = "STEP 13D"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0185@2026-12-04T12:42:53Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-04"
+commit = "0925ede"
+summary = "STEP 13D: Wire host bidirectional clipboard monitoring, bi-stream outbound delivery, and `StandIn` clipboard isolation in `perigee-host` (`BUG-0069`, `FEAT-0006`) (phased check PASS)"
