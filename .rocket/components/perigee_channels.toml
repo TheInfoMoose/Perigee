@@ -32,6 +32,11 @@ pushed = true
 external_id = "FEAT-0006"
 
 [[external_tasks]]
+external_id = "STEPS-perigee_channels"
+title = "Completed 1 implementation step"
+status = "complete"
+
+[[external_tasks]]
 external_id = "FEAT-0006"
 title = "End-to-end bidirectional clipboard synchronization (text, images, files) across host and client sessions (R4)"
 status = "pending"
@@ -39,9 +44,34 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0069"
 title = "Parallel unit and loopback tests mutate the live host OS clipboard via arboard without isolation"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0077"
 title = "HostAudioCapturer spams 50 fake Opus QUIC streams/sec and ClipboardChannelHandler has lock-across-await, uncancellable task, and echo-race bugs"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0078"
+title = "Oversized local clipboard text (>16 MiB) kills host session or client outbound pump"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0079"
+title = "Enable wayland-data-control feature on arboard in Cargo.toml for pure Wayland clipboard sync"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0080"
+title = "Offload synchronous arboard clipboard I/O from Tokio workers and decouple inbound routing from ClientSessionPipeline::demux_loop"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0081"
+title = "Seed initial local clipboard on monitor start to prevent t=0 clipboard swap and gate inbound routing on SessionState::Active"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0082"
+title = "Cache rejected oversized local clipboard image hash in poll_local_clipboard to stop 200 ms repeated reads"
 status = "pending"

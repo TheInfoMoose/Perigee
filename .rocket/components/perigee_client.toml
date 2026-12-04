@@ -38,7 +38,7 @@ row = 1
 
 [[external_tasks]]
 external_id = "STEPS-perigee_client"
-title = "Completed 9 implementation steps"
+title = "Completed 11 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -79,4 +79,9 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0070"
 title = "perigee connect --window discards all mouse and keyboard input and exits on Escape (R2 broken)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0181"
+title = "Add headless state-machine test for ViewerApp::window_event input dispatch"
 status = "pending"

@@ -84,7 +84,7 @@ external_id = "FEAT-0012"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_host"
-title = "Completed 26 implementation steps"
+title = "Completed 32 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -185,7 +185,7 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0028"
 title = "Stand-in capturer 64 KiB frame cap fails GstreamerAv1Encoder validation under HostCodec::Av1"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0029"
@@ -255,12 +255,12 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0067"
 title = "MediaMode::StandIn executes live CGEventPost on macOS and SendInput on Windows during loopback tests"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0068"
 title = "Standalone perigee-host fails to compile on Windows due to missing Win32_Graphics_Direct3D feature in Cargo.toml"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0071"
@@ -270,7 +270,7 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0072"
 title = "Default perigee-host (StandIn + Raw) emits 1-2 KiB truncated RawBgra payloads that perigee-client drops 100% of the time"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "TASK-0103"
@@ -280,4 +280,9 @@ status = "pending"
 [[external_tasks]]
 external_id = "TASK-0172"
 title = "Implement zero-copy DMA-BUF capture-to-VAAPI encode and multi-planar NV12/YUV420P wgpu shader rendering"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0188"
+title = "Proxy host clipboard read/write through per-seat capture-worker/capture-broker under MediaMode::FollowSeat (FEAT-0006)"
 status = "pending"

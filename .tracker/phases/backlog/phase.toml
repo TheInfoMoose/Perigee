@@ -1,0 +1,24 @@
+[phase]
+id = "backlog"
+title = "Backlog"
+status = "planned"
+start_date = "2026-12-04"
+
+[[scopes.manifest]]
+id = "inbox"
+type = "inbox"
+path = "domains/inbox"
+
+[[scopes.manifest]]
+id = "perigee_host"
+type = "rust_crate"
+path = "domains/perigee_host"
+
+[[scopes.manifest]]
+id = "perigee_channels"
+type = "rust_crate"
+path = "domains/perigee_channels"
+
+[summary]
+total_items = 2
+completed_items = 0

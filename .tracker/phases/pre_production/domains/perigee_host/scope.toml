@@ -225,7 +225,7 @@ created_at = "2026-12-03T02:42:15Z"
 [[items.bugs]]
 id = "BUG-0068"
 title = "Standalone perigee-host fails to compile on Windows due to missing Win32_Graphics_Direct3D feature in Cargo.toml"
-status = "open"
+status = "closed"
 severity = "high"
 created_at = "2026-12-03T02:42:16Z"
 

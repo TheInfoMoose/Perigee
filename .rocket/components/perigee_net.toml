@@ -44,7 +44,7 @@ external_id = "FEAT-0001"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_net"
-title = "Completed 9 implementation steps"
+title = "Completed 10 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -65,4 +65,4 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0066"
 title = "Unbounded await on unreliable QUIC datagrams with 2s keep-alive hangs macos-latest CI tests for 6 hours"
-status = "pending"
+status = "complete"
