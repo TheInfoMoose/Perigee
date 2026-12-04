@@ -1,27 +1,31 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "12"
+phase = "13"
 
 [[queue]]
-step = "12A"
-item = "TASK-0176"
+step = "13A"
+item = "TASK-0182"
 
 [[queue]]
-step = "12B"
-item = "TASK-0177"
+step = "13B"
+item = "TASK-0183"
 
 [[queue]]
-step = "12C"
-item = "TASK-0178"
+step = "13C"
+item = "TASK-0184"
 
 [[queue]]
-step = "12D"
-item = "TASK-0179"
+step = "13D"
+item = "TASK-0185"
 
 [[queue]]
-step = "12E"
-item = "TASK-0180"
+step = "13E"
+item = "TASK-0186"
 
 [[queue]]
-user = "12F"
-title = "Live COSMIC verification: perigee connect --window interactive pointer/click/scroll/keyboard (Escape reaches remote app; Ctrl+Alt+Shift+Q exits cleanly) and perigee-host.service --media follow-seat --codec av1 full-resolution 30 FPS stream"
+step = "13F"
+item = "TASK-0187"
+
+[[queue]]
+user = "13G"
+title = "Live COSMIC verification (folds [USER] 12F + Phase 13): perigee connect --window input/exit chord (BUG-0070), follow-seat --codec av1 native-res 30 FPS (BUG-0071, TASK-0103), and bidirectional clipboard sync (FEAT-0006)"

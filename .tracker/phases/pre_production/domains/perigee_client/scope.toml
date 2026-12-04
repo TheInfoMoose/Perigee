@@ -142,3 +142,10 @@ title = "Forward pointer, mouse button, scroll wheel, and keyboard input from pe
 status = "closed"
 severity = "medium"
 created_at = "2026-12-03T13:30:26Z"
+
+[[items.tasks]]
+id = "TASK-0186"
+title = "Wire ClientSessionPipeline clipboard routing + cancellable monitor + enable_clipboard gating, route client outbound WireMessage::Channel over QUIC bi-streams, add connect_with_channel_manager, and isolate/bound perigee-client tests (BUG-0066, BUG-0069, FEAT-0006)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-04T12:28:17Z"

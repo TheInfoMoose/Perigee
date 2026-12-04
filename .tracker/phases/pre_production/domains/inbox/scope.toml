@@ -398,3 +398,10 @@ title = "Set FD_CLOEXEC on systemd-activated broker listener FD 3 and add unit t
 status = "closed"
 severity = "medium"
 created_at = "2026-11-25T05:25:52Z"
+
+[[items.tasks]]
+id = "TASK-0187"
+title = "Accept inbound QUIC bi-streams in QuicSessionBridge, deduplicate perigee-ui UiSessionController clipboard/bi-stream handling + in-memory test isolation & bounded timeouts, and add end-to-end host↔client bidirectional clipboard loopback test (BUG-0066, BUG-0069, FEAT-0006)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-04T12:28:17Z"

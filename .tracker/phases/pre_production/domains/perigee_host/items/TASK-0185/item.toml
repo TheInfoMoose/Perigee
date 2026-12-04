@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0185"
+type = "task"
+title = "Use in-memory clipboard under MediaMode::StandIn, add PerigeeHostDaemon::set_channel_manager_factory, start cancellable clipboard monitor in HostSessionEngine::run_capture_loop_with_video, and route outbound WireMessage::Channel over QUIC bi-streams (BUG-0069, FEAT-0006)"
+status = "open"
+severity = "medium"
+scope_ref = "perigee_host"
+created_at = "2026-12-04T12:28:17Z"
+updated_at = "2026-12-04T12:28:17Z"
+source_ref = "STEP 13D"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

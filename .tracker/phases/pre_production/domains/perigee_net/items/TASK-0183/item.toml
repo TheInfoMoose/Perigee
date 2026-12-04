@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0183"
+type = "task"
+title = "Bound async waits and add datagram readiness/retry handling in perigee-net and perigee-client QUIC loopback tests so dropped loopback UDP frames cannot hang CI (BUG-0066)"
+status = "open"
+severity = "medium"
+scope_ref = "perigee_net"
+created_at = "2026-12-04T12:28:17Z"
+updated_at = "2026-12-04T12:28:17Z"
+source_ref = "STEP 13B"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

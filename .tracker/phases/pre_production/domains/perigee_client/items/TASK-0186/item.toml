@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0186"
+type = "task"
+title = "Wire ClientSessionPipeline clipboard routing + cancellable monitor + enable_clipboard gating, route client outbound WireMessage::Channel over QUIC bi-streams, add connect_with_channel_manager, and isolate/bound perigee-client tests (BUG-0066, BUG-0069, FEAT-0006)"
+status = "open"
+severity = "medium"
+scope_ref = "perigee_client"
+created_at = "2026-12-04T12:28:17Z"
+updated_at = "2026-12-04T12:28:17Z"
+source_ref = "STEP 13E"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

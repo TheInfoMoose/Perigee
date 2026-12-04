@@ -104,3 +104,10 @@ title = "Pairing module: node key as SSH key, PairingWindow, pair_with_host (FEA
 status = "closed"
 severity = "medium"
 created_at = "2026-11-21T02:07:53Z"
+
+[[items.tasks]]
+id = "TASK-0183"
+title = "Bound async waits and add datagram readiness/retry handling in perigee-net and perigee-client QUIC loopback tests so dropped loopback UDP frames cannot hang CI (BUG-0066)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-04T12:28:17Z"
