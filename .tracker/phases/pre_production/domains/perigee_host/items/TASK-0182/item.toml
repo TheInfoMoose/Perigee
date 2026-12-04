@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0182"
 type = "task"
 title = 'Declare "Win32_Graphics_Direct3D" in [workspace.dependencies].windows.features so standalone perigee-host compiles on Windows (BUG-0068)'
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-04T12:28:17Z"
-updated_at = "2026-12-04T12:28:17Z"
+updated_at = "2026-12-04T12:32:23Z"
 source_ref = "STEP 13A"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 2
 iteration_count = 1
+last_timer_session = "TASK-0182@2026-12-04T12:29:48Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-04"
+commit = "8caa3c7"
+summary = "STEP 13A: Declare `Win32_Graphics_Direct3D` in root `Cargo.toml` for standalone Windows `perigee-host` builds (`BUG-0068`) (phased check PASS)"
