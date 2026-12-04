@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0187"
 type = "task"
 title = "Accept inbound QUIC bi-streams in QuicSessionBridge, deduplicate perigee-ui UiSessionController clipboard/bi-stream handling + in-memory test isolation & bounded timeouts, and add end-to-end host↔client bidirectional clipboard loopback test (BUG-0066, BUG-0069, FEAT-0006)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-04T12:28:17Z"
-updated_at = "2026-12-04T12:28:17Z"
+updated_at = "2026-12-04T12:58:27Z"
 source_ref = "STEP 13F"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0187@2026-12-04T12:53:26Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-04"
+commit = "1f4b5c8"
+summary = "STEP 13F: Accept inbound QUIC bi-streams in `QuicSessionBridge`, unify `perigee-ui` clipboard/bi-stream handling + test isolation/timeouts, and add end-to-end host↔client bidirectional clipboard loopback test (`BUG-0066`, `BUG-0069`, `FEAT-0006`) (phased check PASS)"
