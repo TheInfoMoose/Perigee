@@ -294,6 +294,18 @@ mod tests {
         MouseButtonCode, PixelFormat, VideoCodec, VideoFrameMessage,
     };
 
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    const DATAGRAM_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+    async fn with_timeout<F, T>(label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::time::timeout(TEST_TIMEOUT, fut)
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} waiting for {label}"))
+    }
+
     #[test]
     fn test_datagram_vs_stream_message_classification() {
         let input_msg = WireMessage::Input(InputEvent::MouseMove {
@@ -347,12 +359,14 @@ mod tests {
         .expect("Failed to bind QUIC server listener");
         let server_addr = listener.local_addr().unwrap();
 
+        let (input_ack_tx, mut input_ack_rx) = tokio::sync::oneshot::channel();
         let server_handle = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
 
             // 1. Receive ClientHello on unidirectional stream
-            let hello = server_conn
-                .recv_uni_message()
+            let hello = with_timeout("server recv ClientHello", server_conn.recv_uni_message())
                 .await
                 .expect("Server failed to receive ClientHello");
             assert!(matches!(
@@ -361,18 +375,23 @@ mod tests {
             ));
 
             // 2. Send AuthResponse { success: true } over unidirectional stream
-            server_conn
-                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::AuthResponse {
-                    success: true,
-                    session_token: Some(String::from("bridge-tok-01")),
-                    error_message: None,
-                }))
-                .await
-                .expect("Server failed to send AuthResponse");
+            with_timeout(
+                "server send AuthResponse",
+                server_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(String::from("bridge-tok-01")),
+                        error_message: None,
+                    },
+                )),
+            )
+            .await
+            .expect("Server failed to send AuthResponse");
 
             // 3. Send VideoFrame #1 over unidirectional stream and expect FrameAck over datagram
-            server_conn
-                .send_uni_message(&WireMessage::Video(VideoFrameMessage {
+            with_timeout(
+                "server send VideoFrame #1",
+                server_conn.send_uni_message(&WireMessage::Video(VideoFrameMessage {
                     frame_id: 1,
                     monitor_id: 1,
                     timestamp_us: 16_666,
@@ -383,12 +402,12 @@ mod tests {
                     stride: 1280 * 4,
                     format: PixelFormat::Bgra8,
                     payload: vec![0xAA; 256],
-                }))
-                .await
-                .expect("Server failed to send VideoFrame #1");
+                })),
+            )
+            .await
+            .expect("Server failed to send VideoFrame #1");
 
-            let ack_dgram = server_conn
-                .recv_datagram()
+            let ack_dgram = with_timeout("server recv FrameAck #1", server_conn.recv_datagram())
                 .await
                 .expect("Server failed to receive FrameAck datagram");
             assert!(matches!(
@@ -397,8 +416,9 @@ mod tests {
             ));
 
             // 4. Send VideoFrame #3 (skipping #2) to trigger LossReport on unidirectional stream
-            server_conn
-                .send_uni_message(&WireMessage::Video(VideoFrameMessage {
+            with_timeout(
+                "server send VideoFrame #3",
+                server_conn.send_uni_message(&WireMessage::Video(VideoFrameMessage {
                     frame_id: 3,
                     monitor_id: 1,
                     timestamp_us: 49_998,
@@ -409,12 +429,12 @@ mod tests {
                     stride: 1280 * 4,
                     format: PixelFormat::Bgra8,
                     payload: vec![0xBB; 256],
-                }))
-                .await
-                .expect("Server failed to send VideoFrame #3");
+                })),
+            )
+            .await
+            .expect("Server failed to send VideoFrame #3");
 
-            let loss_uni = server_conn
-                .recv_uni_message()
+            let loss_uni = with_timeout("server recv LossReport", server_conn.recv_uni_message())
                 .await
                 .expect("Server failed to receive LossReport over uni stream");
             assert_eq!(
@@ -425,8 +445,7 @@ mod tests {
             );
 
             // Drain FrameAck #3 datagram
-            let ack_3 = server_conn
-                .recv_datagram()
+            let ack_3 = with_timeout("server recv FrameAck #3", server_conn.recv_datagram())
                 .await
                 .expect("Server failed to receive FrameAck #3 datagram");
             assert!(matches!(
@@ -435,8 +454,9 @@ mod tests {
             ));
 
             // 5. Send speaker AudioFrameMessage over unidirectional stream
-            server_conn
-                .send_uni_message(&WireMessage::Audio(AudioFrameMessage {
+            with_timeout(
+                "server send AudioFrameMessage",
+                server_conn.send_uni_message(&WireMessage::Audio(AudioFrameMessage {
                     stream_id: 9,
                     timestamp_us: 20_000,
                     direction: AudioDirection::HostToClientSpeaker,
@@ -444,25 +464,28 @@ mod tests {
                     channels: 2,
                     sample_rate: 48_000,
                     payload: vec![0x7F; 192],
-                }))
-                .await
-                .expect("Server failed to send AudioFrameMessage");
+                })),
+            )
+            .await
+            .expect("Server failed to send AudioFrameMessage");
 
             // 6. Receive client mouse input over QUIC datagram
-            let input_dgram = server_conn
-                .recv_datagram()
+            let input_dgram = with_timeout("server recv InputEvent", server_conn.recv_datagram())
                 .await
                 .expect("Server failed to receive InputEvent datagram");
+            let _ = input_ack_tx.send(());
 
             (listener, server_conn, input_dgram)
         });
 
         let client_transport = QuicClientTransport::new(QuicTransportConfig::default());
         let client_conn = Arc::new(
-            client_transport
-                .connect_mtls(server_addr, peers.client_auth())
-                .await
-                .expect("Client failed to connect to QUIC listener"),
+            with_timeout(
+                "client connect_mtls",
+                client_transport.connect_mtls(server_addr, peers.client_auth()),
+            )
+            .await
+            .expect("Client failed to connect to QUIC listener"),
         );
 
         let (bridge, mut state_rx, mut video_rx, _input_tx) =
@@ -472,24 +495,51 @@ mod tests {
         assert!(bridge.peer_cert_sha256().is_some());
 
         // Wait for session state to transition to Active upon AuthResponse
-        while *state_rx.borrow_and_update() != SessionState::Active {
-            state_rx.changed().await.unwrap();
-        }
+        with_timeout("session state Active", async {
+            while *state_rx.borrow_and_update() != SessionState::Active {
+                state_rx.changed().await.unwrap();
+            }
+        })
+        .await;
         assert_eq!(*state_rx.borrow(), SessionState::Active);
 
         // Receive both decoded video frames (#1 and #3)
-        let f1 = video_rx.recv().await.unwrap();
+        let f1 = with_timeout("video frame #1", video_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(f1.frame_index, 1);
-        let f3 = video_rx.recv().await.unwrap();
+        let f3 = with_timeout("video frame #3", video_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(f3.frame_index, 3);
 
-        // Send a mouse button input event from the client pipeline (routed via QUIC datagram)
-        bridge
-            .pipeline
-            .send_mouse_button(MouseButtonCode::Left, ElementState::Pressed, 640.0, 360.0)
-            .await;
+        // Send a mouse button input event from the client pipeline (routed via QUIC datagram),
+        // retrying periodically until the server confirms receipt so a dropped loopback UDP
+        // packet cannot stall the test.
+        with_timeout("deliver mouse button datagram", async {
+            let mut interval = tokio::time::interval(DATAGRAM_RETRY_INTERVAL);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut input_ack_rx => break,
+                    _ = interval.tick() => {
+                        bridge
+                            .pipeline
+                            .send_mouse_button(
+                                MouseButtonCode::Left,
+                                ElementState::Pressed,
+                                640.0,
+                                360.0,
+                            )
+                            .await;
+                    }
+                }
+            }
+        })
+        .await;
 
-        let (_listener, _server_conn, received_input) = server_handle.await.unwrap();
+        let (_listener, _server_conn, received_input) =
+            with_timeout("server handle", server_handle).await.unwrap();
         assert_eq!(
             received_input,
             WireMessage::Input(InputEvent::MouseButton {
@@ -531,9 +581,10 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
 
         let server_task = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
-            let hello = server_conn
-                .recv_uni_message()
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let hello = with_timeout("server recv ClientHello", server_conn.recv_uni_message())
                 .await
                 .expect("Failed to receive ClientHello");
             assert!(matches!(
@@ -541,38 +592,43 @@ mod tests {
                 WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
             ));
 
-            server_conn
-                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::AuthResponse {
-                    success: true,
-                    session_token: Some(String::from("tok-disconnect-01")),
-                    error_message: None,
-                }))
-                .await
-                .expect("Failed to send AuthResponse");
+            with_timeout(
+                "server send AuthResponse",
+                server_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(String::from("tok-disconnect-01")),
+                        error_message: None,
+                    },
+                )),
+            )
+            .await
+            .expect("Failed to send AuthResponse");
 
             let disconnect_msg =
-                tokio::time::timeout(Duration::from_secs(5), server_conn.recv_uni_message())
+                with_timeout("server recv Disconnect", server_conn.recv_uni_message())
                     .await
-                    .expect("Timed out waiting for Disconnect message")
                     .expect("Failed to receive Disconnect message");
 
-            tokio::time::timeout(Duration::from_secs(5), server_conn.connection.closed())
-                .await
-                .expect("Timed out waiting for server connection close");
+            with_timeout("server connection close", server_conn.connection.closed()).await;
 
             (listener, server_conn, disconnect_msg)
         });
 
-        let session = connect(ConnectOptions::new(
-            server_addr.to_string(),
-            peers.client_auth(),
-        ))
+        let session = with_timeout(
+            "client connect",
+            connect(ConnectOptions::new(
+                server_addr.to_string(),
+                peers.client_auth(),
+            )),
+        )
         .await
         .expect("connect should succeed");
 
-        session.disconnect("test").await;
+        with_timeout("client disconnect", session.disconnect("test")).await;
 
-        let (_listener, _server_conn, disconnect_msg) = server_task.await.unwrap();
+        let (_listener, _server_conn, disconnect_msg) =
+            with_timeout("server task", server_task).await.unwrap();
         assert_eq!(
             disconnect_msg,
             WireMessage::Control(ControlMessage::Disconnect {
@@ -605,35 +661,43 @@ mod tests {
 
         let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
         let server_task = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
-            let _hello = server_conn
-                .recv_uni_message()
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let _hello = with_timeout("server recv ClientHello", server_conn.recv_uni_message())
                 .await
                 .expect("Failed to receive ClientHello");
 
-            server_conn
-                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::AuthResponse {
-                    success: true,
-                    session_token: Some(String::from("tok-host-close-01")),
-                    error_message: None,
-                }))
-                .await
-                .expect("Failed to send AuthResponse");
+            with_timeout(
+                "server send AuthResponse",
+                server_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(String::from("tok-host-close-01")),
+                        error_message: None,
+                    },
+                )),
+            )
+            .await
+            .expect("Failed to send AuthResponse");
 
-            let _ = connected_rx.await;
+            let _ = with_timeout("connected signal", connected_rx).await;
             server_conn.connection.close(0u32.into(), b"bye");
             (listener, server_conn)
         });
 
-        let mut session = connect(ConnectOptions::new(
-            server_addr.to_string(),
-            peers.client_auth(),
-        ))
+        let mut session = with_timeout(
+            "client connect",
+            connect(ConnectOptions::new(
+                server_addr.to_string(),
+                peers.client_auth(),
+            )),
+        )
         .await
         .expect("connect should succeed");
         let _ = connected_tx.send(());
 
-        let terminated_reason = tokio::time::timeout(Duration::from_secs(5), async {
+        let terminated_reason = with_timeout("client state Terminated", async {
             loop {
                 if let SessionState::Terminated { reason } =
                     session.state_rx.borrow_and_update().clone()
@@ -643,8 +707,7 @@ mod tests {
                 session.state_rx.changed().await.unwrap();
             }
         })
-        .await
-        .expect("Timed out waiting for client state to become Terminated");
+        .await;
 
         assert!(
             terminated_reason.starts_with("connection closed"),
@@ -661,7 +724,7 @@ mod tests {
         .expect("All bridge and pipeline tasks should finish after host close");
         assert!(session.bridge.tasks_finished());
 
-        let _ = server_task.await.unwrap();
+        let _ = with_timeout("server task", server_task).await.unwrap();
     }
 
     #[tokio::test]
@@ -676,42 +739,53 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
 
         let server_task = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
-            let _hello = server_conn
-                .recv_uni_message()
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let _hello = with_timeout("server recv ClientHello", server_conn.recv_uni_message())
                 .await
                 .expect("Failed to receive ClientHello");
 
-            server_conn
-                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::AuthResponse {
-                    success: true,
-                    session_token: Some(String::from("tok-twice-01")),
-                    error_message: None,
-                }))
-                .await
-                .expect("Failed to send AuthResponse");
+            with_timeout(
+                "server send AuthResponse",
+                server_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(String::from("tok-twice-01")),
+                        error_message: None,
+                    },
+                )),
+            )
+            .await
+            .expect("Failed to send AuthResponse");
 
-            let _ = server_conn.connection.closed().await;
+            let _ = with_timeout("server connection close", server_conn.connection.closed()).await;
             (listener, server_conn)
         });
 
-        let session = connect(ConnectOptions::new(
-            server_addr.to_string(),
-            peers.client_auth(),
-        ))
+        let session = with_timeout(
+            "client connect",
+            connect(ConnectOptions::new(
+                server_addr.to_string(),
+                peers.client_auth(),
+            )),
+        )
         .await
         .expect("connect should succeed");
 
-        session.disconnect("first").await;
-        session.disconnect("second").await;
-        tokio::join!(
-            session.disconnect("concurrent-1"),
-            session.disconnect("concurrent-2")
-        );
+        with_timeout("first disconnect", session.disconnect("first")).await;
+        with_timeout("second disconnect", session.disconnect("second")).await;
+        with_timeout("concurrent disconnects", async {
+            tokio::join!(
+                session.disconnect("concurrent-1"),
+                session.disconnect("concurrent-2")
+            );
+        })
+        .await;
 
         assert!(session.bridge.tasks_finished());
         assert!(!session.bridge.is_active());
 
-        let _ = server_task.await.unwrap();
+        let _ = with_timeout("server task", server_task).await.unwrap();
     }
 }

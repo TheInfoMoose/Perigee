@@ -184,6 +184,121 @@ mod tests {
         VideoCodec, VideoFrameMessage,
     };
 
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    const DATAGRAM_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+    async fn with_timeout<F, T>(label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::time::timeout(TEST_TIMEOUT, fut)
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} waiting for {label}"))
+    }
+
+    async fn recv_datagram_bounded(
+        conn: &QuicConnectionManager,
+        deadline: Duration,
+    ) -> anyhow::Result<WireMessage> {
+        tokio::time::timeout(deadline, conn.recv_datagram())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out after {deadline:?} waiting for datagram"))?
+    }
+
+    async fn send_datagram_until_confirmed(
+        conn: &QuicConnectionManager,
+        msg: &WireMessage,
+        mut confirmed_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> anyhow::Result<()> {
+        let mut interval = tokio::time::interval(DATAGRAM_RETRY_INTERVAL);
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut confirmed_rx => return Ok(()),
+                    _ = interval.tick() => {
+                        conn.send_datagram(msg)?;
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out after {TEST_TIMEOUT:?} waiting for datagram delivery confirmation"
+            )
+        })?
+    }
+
+    #[tokio::test]
+    async fn test_bounded_datagram_retry_helper_succeeds_after_drop() {
+        let peers = LoopbackPeers::generate().unwrap();
+        let listener = QuicServerListener::bind_mtls(
+            "127.0.0.1:0".parse().unwrap(),
+            QuicTransportConfig::default(),
+            peers.server_auth(),
+        )
+        .expect("Failed to bind QUIC listener");
+        let addr = listener.local_addr().unwrap();
+
+        let (start_retry_tx, start_retry_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+
+        let server_handle = tokio::spawn(async move {
+            let conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+
+            // Simulate a dropped datagram: no packet arrives within 50 ms, so the bounded
+            // helper must return Err promptly rather than hanging.
+            let started = std::time::Instant::now();
+            let timed_out = recv_datagram_bounded(&conn, Duration::from_millis(50)).await;
+            assert!(
+                timed_out.is_err(),
+                "bounded datagram wait must return Err when no datagram arrives"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "bounded datagram wait took too long: {:?}",
+                started.elapsed()
+            );
+
+            let _ = start_retry_tx.send(());
+
+            let msg = recv_datagram_bounded(&conn, TEST_TIMEOUT)
+                .await
+                .expect("Server failed to receive retried datagram");
+            let _ = ack_tx.send(());
+            (listener, conn, msg)
+        });
+
+        let client = QuicClientTransport::new(QuicTransportConfig::default());
+        let client_conn = with_timeout(
+            "client connect_mtls",
+            client.connect_mtls(addr, peers.client_auth()),
+        )
+        .await
+        .expect("Client failed to connect");
+
+        with_timeout("server ready for retry", start_retry_rx)
+            .await
+            .expect("server ready signal dropped");
+
+        let probe = WireMessage::Control(ControlMessage::FrameAck {
+            frame_id: 99,
+            monitor_id: 0,
+            render_delay_us: 120,
+        });
+        send_datagram_until_confirmed(&client_conn, &probe, ack_rx)
+            .await
+            .expect("Client failed to deliver retried datagram");
+
+        let (_listener, _server_conn, received) =
+            with_timeout("server handle", server_handle).await.unwrap();
+        assert_eq!(received, probe);
+        assert!(client_conn.metrics.datagrams_sent.load(Ordering::Relaxed) >= 1);
+    }
+
     #[tokio::test]
     async fn test_quic_loopback_handshake_and_datagram() {
         let peers = LoopbackPeers::generate().unwrap();
@@ -196,22 +311,27 @@ mod tests {
         .expect("Failed to bind QUIC listener");
         let addr = listener.local_addr().unwrap();
 
+        let (dgram_ack_tx, dgram_ack_rx) = tokio::sync::oneshot::channel();
         let server_handle = tokio::spawn(async move {
-            let conn = listener.accept().await.expect("Server failed to accept");
-            let msg = conn
-                .recv_datagram()
+            let conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let msg = recv_datagram_bounded(&conn, TEST_TIMEOUT)
                 .await
                 .expect("Server failed to read datagram");
-            assert_eq!(conn.metrics.datagrams_received.load(Ordering::Relaxed), 1);
+            let _ = dgram_ack_tx.send(());
+            assert!(conn.metrics.datagrams_received.load(Ordering::Relaxed) >= 1);
             assert!(conn.metrics.bytes_received.load(Ordering::Relaxed) > 0);
             (conn.peer_cert_sha256(), msg)
         });
 
         let client = QuicClientTransport::new(QuicTransportConfig::default());
-        let client_conn = client
-            .connect_mtls(addr, peers.client_auth())
-            .await
-            .expect("Client failed to connect");
+        let client_conn = with_timeout(
+            "client connect_mtls",
+            client.connect_mtls(addr, peers.client_auth()),
+        )
+        .await
+        .expect("Client failed to connect");
 
         let input_msg = WireMessage::Input(InputEvent::MouseButton {
             button: MouseButtonCode::Left,
@@ -219,16 +339,14 @@ mod tests {
             x: 512.0,
             y: 384.0,
         });
-        client_conn
-            .send_datagram(&input_msg)
-            .expect("Client failed to send datagram");
-        assert_eq!(
-            client_conn.metrics.datagrams_sent.load(Ordering::Relaxed),
-            1
-        );
+        send_datagram_until_confirmed(&client_conn, &input_msg, dgram_ack_rx)
+            .await
+            .expect("Client failed to deliver datagram");
+        assert!(client_conn.metrics.datagrams_sent.load(Ordering::Relaxed) >= 1);
         assert!(client_conn.metrics.bytes_sent.load(Ordering::Relaxed) > 0);
 
-        let (server_cert_hash, received) = server_handle.await.unwrap();
+        let (server_cert_hash, received) =
+            with_timeout("server handle", server_handle).await.unwrap();
         assert_eq!(received, input_msg);
         assert_eq!(client_conn.peer_cert_sha256(), server_cert_hash);
     }
@@ -260,19 +378,23 @@ mod tests {
         let video_for_server = expected_video.clone();
 
         let server_handle = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
 
             // Receive ClientHello on unidirectional stream from client
-            let client_hello = server_conn
-                .recv_uni_message()
-                .await
-                .expect("Server failed to receive unidirectional message");
+            let client_hello =
+                with_timeout("server recv_uni_message", server_conn.recv_uni_message())
+                    .await
+                    .expect("Server failed to receive unidirectional message");
 
             // Send length-prefixed VideoFrameMessage on unidirectional stream to client
-            server_conn
-                .send_uni_message(&video_for_server)
-                .await
-                .expect("Server failed to send unidirectional video frame");
+            with_timeout(
+                "server send_uni_message",
+                server_conn.send_uni_message(&video_for_server),
+            )
+            .await
+            .expect("Server failed to send unidirectional video frame");
 
             assert!(server_conn.metrics.bytes_received.load(Ordering::Relaxed) > 4);
             assert!(server_conn.metrics.bytes_sent.load(Ordering::Relaxed) > 4096);
@@ -280,10 +402,12 @@ mod tests {
         });
 
         let client = QuicClientTransport::new(QuicTransportConfig::default());
-        let client_conn = client
-            .connect_mtls(addr, peers.client_auth())
-            .await
-            .expect("Client failed to connect");
+        let client_conn = with_timeout(
+            "client connect_mtls",
+            client.connect_mtls(addr, peers.client_auth()),
+        )
+        .await
+        .expect("Client failed to connect");
 
         let hello_msg = WireMessage::Handshake(HandshakeMessage::ClientHello {
             protocol_version: 1,
@@ -292,17 +416,20 @@ mod tests {
             supported_codecs: vec![VideoCodec::AV1],
         });
 
-        client_conn
-            .send_uni_message(&hello_msg)
-            .await
-            .expect("Client failed to send unidirectional handshake");
+        with_timeout(
+            "client send_uni_message",
+            client_conn.send_uni_message(&hello_msg),
+        )
+        .await
+        .expect("Client failed to send unidirectional handshake");
 
-        let received_video = client_conn
-            .recv_uni_message()
-            .await
-            .expect("Client failed to receive unidirectional video frame");
+        let received_video =
+            with_timeout("client recv_uni_message", client_conn.recv_uni_message())
+                .await
+                .expect("Client failed to receive unidirectional video frame");
 
-        let (_listener, _server_conn, received_hello) = server_handle.await.unwrap();
+        let (_listener, _server_conn, received_hello) =
+            with_timeout("server handle", server_handle).await.unwrap();
         assert_eq!(received_hello, hello_msg);
         assert_eq!(received_video, expected_video);
         assert!(client_conn.metrics.bytes_sent.load(Ordering::Relaxed) > 4);
@@ -320,34 +447,42 @@ mod tests {
         .expect("Failed to bind QUIC listener");
         let addr = listener.local_addr().unwrap();
 
+        let (dgram_ack_tx, dgram_ack_rx) = tokio::sync::oneshot::channel();
         let server_handle = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
 
-            let uni_msg = server_conn
-                .recv_uni_message()
+            let uni_msg = with_timeout("server recv_uni_message", server_conn.recv_uni_message())
                 .await
                 .expect("Server failed to recv uni stream");
-            let dgram_msg = server_conn
-                .recv_datagram()
+            let dgram_msg = recv_datagram_bounded(&server_conn, TEST_TIMEOUT)
                 .await
                 .expect("Server failed to recv datagram");
+            let _ = dgram_ack_tx.send(());
 
             (uni_msg, dgram_msg)
         });
 
         let client = QuicClientTransport::new(QuicTransportConfig::default());
-        let client_conn = client
-            .connect_mtls(addr, peers.client_auth())
-            .await
-            .expect("Client failed to connect");
+        let client_conn = with_timeout(
+            "client connect_mtls",
+            client.connect_mtls(addr, peers.client_auth()),
+        )
+        .await
+        .expect("Client failed to connect");
 
         let (rtt_tx, mut rtt_rx) = mpsc::channel(4);
-        client_conn
-            .start_metrics_monitor(rtt_tx)
-            .await
-            .expect("Failed to start metrics monitor");
+        with_timeout(
+            "start_metrics_monitor",
+            client_conn.start_metrics_monitor(rtt_tx),
+        )
+        .await
+        .expect("Failed to start metrics monitor");
 
-        let first_rtt = rtt_rx.recv().await.expect("Expected initial RTT sample");
+        let first_rtt = with_timeout("initial RTT sample", rtt_rx.recv())
+            .await
+            .expect("Expected initial RTT sample");
         assert!(first_rtt < 5_000);
 
         let video_msg = WireMessage::Video(VideoFrameMessage {
@@ -368,15 +503,17 @@ mod tests {
             render_delay_us: 450,
         });
 
-        client_conn
-            .send_uni_message(&video_msg)
+        with_timeout(
+            "client send_uni_message",
+            client_conn.send_uni_message(&video_msg),
+        )
+        .await
+        .expect("Failed to send uni stream");
+        send_datagram_until_confirmed(&client_conn, &ack_msg, dgram_ack_rx)
             .await
-            .expect("Failed to send uni stream");
-        client_conn
-            .send_datagram(&ack_msg)
-            .expect("Failed to send datagram");
+            .expect("Failed to deliver datagram");
 
-        let (srv_uni, srv_dgram) = server_handle.await.unwrap();
+        let (srv_uni, srv_dgram) = with_timeout("server handle", server_handle).await.unwrap();
         assert_eq!(srv_uni, video_msg);
         assert_eq!(srv_dgram, ack_msg);
     }
@@ -392,26 +529,29 @@ mod tests {
         .expect("Failed to bind QUIC listener");
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let conn = listener.accept().await.expect("Server failed to accept");
-            let msg = conn.recv_uni_message().await.expect("message lost");
+            let conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let msg = with_timeout("server recv_uni_message", conn.recv_uni_message())
+                .await
+                .expect("message lost");
             (listener, msg)
         });
         let client = QuicClientTransport::new(QuicTransportConfig::default());
-        let conn = client
-            .connect_mtls(addr, peers.client_auth())
-            .await
-            .expect("Client failed to connect");
+        let conn = with_timeout(
+            "client connect_mtls",
+            client.connect_mtls(addr, peers.client_auth()),
+        )
+        .await
+        .expect("Client failed to connect");
         let msg = WireMessage::Control(ControlMessage::Disconnect {
             reason: String::from("bye"),
         });
-        conn.send_uni_message_acked(&msg)
+        with_timeout("send_uni_message_acked", conn.send_uni_message_acked(&msg))
             .await
             .expect("acked send failed");
         conn.connection.close(0u32.into(), b"done");
-        let (_listener, received) = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("server timed out")
-            .unwrap();
+        let (_listener, received) = with_timeout("server handle", server).await.unwrap();
         assert_eq!(received, msg);
     }
 }
