@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::bridge::QuicSessionBridge;
 use crate::render::DecodedFrameSurface;
-use crate::session::{SessionConfig, SessionState};
+use crate::session::{SessionConfig, SessionState, VirtualChannelManager};
 
 /// Default QUIC port used when a target host address omits `:port`.
 pub const DEFAULT_PERIGEE_PORT: u16 = 4433;
@@ -188,6 +188,19 @@ impl ClientSession {
 /// Resolves `options.target`, connects over QUIC, runs the initial session handshake,
 /// and returns a [`ClientSession`] once the host accepts the session (`SessionState::Active`).
 pub async fn connect(options: ConnectOptions) -> Result<ClientSession> {
+    let channel_manager = Arc::new(if options.session.enable_clipboard {
+        VirtualChannelManager::new()
+    } else {
+        VirtualChannelManager::new_in_memory()
+    });
+    connect_with_channel_manager(options, channel_manager).await
+}
+
+/// Like [`connect`], but injects an explicit [`VirtualChannelManager`] into the session bridge.
+pub async fn connect_with_channel_manager(
+    options: ConnectOptions,
+    channel_manager: Arc<VirtualChannelManager>,
+) -> Result<ClientSession> {
     let target_label = options.target.clone();
     let target_addr = resolve_host_addr(&options.target)
         .with_context(|| format!("Failed to resolve target '{target_label}'"))?;
@@ -205,8 +218,11 @@ pub async fn connect(options: ConnectOptions) -> Result<ClientSession> {
             format!("Failed to establish QUIC connection to '{target_label}' ({target_addr})")
         })?;
 
-    let (bridge, mut state_rx, video_rx, input_tx) =
-        QuicSessionBridge::spawn(options.session, Arc::new(conn));
+    let (bridge, mut state_rx, video_rx, input_tx) = QuicSessionBridge::spawn_with_channel_manager(
+        options.session,
+        Arc::new(conn),
+        channel_manager,
+    );
     let bridge = Arc::new(bridge);
 
     let timeout = options.handshake_timeout;
@@ -257,6 +273,17 @@ mod tests {
     use super::*;
     use perigee_net::{LoopbackPeers, QuicServerListener};
     use perigee_protocol::{HandshakeMessage, WireMessage};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn with_timeout<F, T>(label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::time::timeout(TEST_TIMEOUT, fut)
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} waiting for {label}"))
+    }
 
     #[test]
     fn test_resolve_host_addr() {
@@ -333,9 +360,10 @@ mod tests {
         let expected_cert_hash = listener.server_cert_sha256;
 
         let server_task = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
-            let hello = server_conn
-                .recv_uni_message()
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let hello = with_timeout("server recv ClientHello", server_conn.recv_uni_message())
                 .await
                 .expect("Failed to read ClientHello");
             assert!(matches!(
@@ -343,22 +371,29 @@ mod tests {
                 WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
             ));
 
-            server_conn
-                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::AuthResponse {
-                    success: true,
-                    session_token: Some(String::from("tok-connect-01")),
-                    error_message: None,
-                }))
-                .await
-                .expect("Failed to send AuthResponse");
+            with_timeout(
+                "server send AuthResponse",
+                server_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(String::from("tok-connect-01")),
+                        error_message: None,
+                    },
+                )),
+            )
+            .await
+            .expect("Failed to send AuthResponse");
 
             (listener, server_conn)
         });
 
-        let mut session = connect(ConnectOptions::new(
-            server_addr.to_string(),
-            peers.client_auth(),
-        ))
+        let mut session = with_timeout(
+            "client connect",
+            connect_with_channel_manager(
+                ConnectOptions::new(server_addr.to_string(), peers.client_auth()),
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
+        )
         .await
         .expect("connect should succeed");
 
@@ -368,7 +403,7 @@ mod tests {
         assert!(session.take_video_rx().is_none());
 
         session.bridge.stop();
-        let _ = server_task.await.unwrap();
+        let _ = with_timeout("server task", server_task).await.unwrap();
     }
 
     #[tokio::test]
@@ -383,28 +418,36 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
 
         let server_task = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
-            let _hello = server_conn
-                .recv_uni_message()
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let _hello = with_timeout("server recv ClientHello", server_conn.recv_uni_message())
                 .await
                 .expect("Failed to read ClientHello");
 
-            server_conn
-                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::AuthResponse {
-                    success: false,
-                    session_token: None,
-                    error_message: Some(String::from("denied")),
-                }))
-                .await
-                .expect("Failed to send rejection AuthResponse");
+            with_timeout(
+                "server send rejection AuthResponse",
+                server_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: false,
+                        session_token: None,
+                        error_message: Some(String::from("denied")),
+                    },
+                )),
+            )
+            .await
+            .expect("Failed to send rejection AuthResponse");
 
             (listener, server_conn)
         });
 
-        let result = connect(ConnectOptions::new(
-            server_addr.to_string(),
-            peers.client_auth(),
-        ))
+        let result = with_timeout(
+            "client connect rejection",
+            connect_with_channel_manager(
+                ConnectOptions::new(server_addr.to_string(), peers.client_auth()),
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
+        )
         .await;
         let Err(err) = result else {
             panic!("expected connect to fail when host rejects");
@@ -415,7 +458,7 @@ mod tests {
             "expected error to contain 'denied', got: {err_text}"
         );
 
-        let _ = server_task.await.unwrap();
+        let _ = with_timeout("server task", server_task).await.unwrap();
     }
 
     #[tokio::test]
@@ -430,17 +473,22 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
 
         let server_task = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
-            let _ = server_conn.connection.closed().await;
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let _ = with_timeout("server connection close", server_conn.connection.closed()).await;
             (listener, server_conn)
         });
 
         let mut opts = ConnectOptions::new(server_addr.to_string(), peers.client_auth());
         opts.handshake_timeout = Duration::from_millis(300);
 
-        let result = tokio::time::timeout(Duration::from_secs(2), connect(opts))
-            .await
-            .expect("connect should time out within 2s");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_with_channel_manager(opts, Arc::new(VirtualChannelManager::new_in_memory())),
+        )
+        .await
+        .expect("connect should time out within 2s");
 
         let Err(err) = result else {
             panic!("expected connect to time out");
@@ -451,7 +499,7 @@ mod tests {
             "expected error to contain 'no handshake response', got: {err_text}"
         );
 
-        let _ = server_task.await.unwrap();
+        let _ = with_timeout("server task", server_task).await.unwrap();
     }
 
     #[tokio::test]
@@ -466,30 +514,40 @@ mod tests {
         let server_addr = listener.local_addr().unwrap();
 
         let server_task = tokio::spawn(async move {
-            let server_conn = listener.accept().await.expect("Server failed to accept");
-            let _hello = server_conn
-                .recv_uni_message()
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let _hello = with_timeout("server recv ClientHello", server_conn.recv_uni_message())
                 .await
                 .expect("Failed to read ClientHello");
-            server_conn
-                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::AuthResponse {
-                    success: true,
-                    session_token: Some(String::from("tok-mtls-01")),
-                    error_message: None,
-                }))
-                .await
-                .expect("Failed to send AuthResponse");
+            with_timeout(
+                "server send AuthResponse",
+                server_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(String::from("tok-mtls-01")),
+                        error_message: None,
+                    },
+                )),
+            )
+            .await
+            .expect("Failed to send AuthResponse");
             (listener, server_conn)
         });
 
         let options = ConnectOptions::new(server_addr.to_string(), peers.client_auth());
-        let session = connect(options).await.expect("mTLS connect should succeed");
+        let session = with_timeout(
+            "client mTLS connect",
+            connect_with_channel_manager(options, Arc::new(VirtualChannelManager::new_in_memory())),
+        )
+        .await
+        .expect("mTLS connect should succeed");
 
         assert_eq!(session.state(), SessionState::Active);
         assert_eq!(session.peer_node_key(), Some(peers.host.public_key()));
 
-        session.disconnect("test done").await;
-        let _ = server_task.await.unwrap();
+        with_timeout("client disconnect", session.disconnect("test done")).await;
+        let _ = with_timeout("server task", server_task).await.unwrap();
     }
 
     #[tokio::test]
@@ -514,13 +572,18 @@ mod tests {
                 host_key: [0u8; 32],
             },
         );
-        let Err(err) = connect(options).await else {
+        let Err(err) = with_timeout(
+            "client mTLS connect wrong host key",
+            connect_with_channel_manager(options, Arc::new(VirtualChannelManager::new_in_memory())),
+        )
+        .await
+        else {
             panic!("connect must refuse a host whose key is not pinned");
         };
         assert!(
             format!("{err:#}").contains("mutual-TLS"),
             "unexpected error: {err:#}"
         );
-        let _ = server_task.await.unwrap();
+        let _ = with_timeout("server task", server_task).await.unwrap();
     }
 }

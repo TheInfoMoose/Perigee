@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::render::DecodedFrameSurface;
-use crate::session::{ClientSessionPipeline, SessionConfig, SessionState};
+use crate::session::{ClientSessionPipeline, SessionConfig, SessionState, VirtualChannelManager};
 
 /// Default channel depth for inbound/outbound wire messages bridged between
 /// [`ClientSessionPipeline`] and [`QuicConnectionManager`].
@@ -50,8 +50,9 @@ impl QuicSessionBridge {
     }
 
     /// Dispatches a single outbound [`WireMessage`] over `connection`, routing datagram-eligible
-    /// messages via [`QuicConnectionManager::send_datagram`] and stream-framed messages via
-    /// [`QuicConnectionManager::send_uni_message`].
+    /// messages via [`QuicConnectionManager::send_datagram`], `WireMessage::Channel` payloads over
+    /// bidirectional QUIC streams (`open_bidirectional_stream`), and all other stream-framed
+    /// messages via [`QuicConnectionManager::send_uni_message`].
     pub async fn dispatch_outbound(
         connection: &QuicConnectionManager,
         msg: &WireMessage,
@@ -60,6 +61,25 @@ impl QuicSessionBridge {
             connection
                 .send_datagram(msg)
                 .context("Failed to transmit outbound QUIC datagram message")
+        } else if matches!(msg, WireMessage::Channel(_)) {
+            let framed = perigee_protocol::encode_length_prefixed(msg)
+                .context("Failed to encode outbound virtual channel wire message")?;
+            let (mut send_stream, _recv_stream) = connection
+                .open_bidirectional_stream()
+                .await
+                .context("Failed to open QUIC bidirectional stream for virtual channel message")?;
+            send_stream
+                .write_all(&framed)
+                .await
+                .context("Failed to write outbound virtual channel message to bi-stream")?;
+            send_stream
+                .finish()
+                .context("Failed to finish outbound virtual channel bi-stream")?;
+            connection
+                .metrics
+                .bytes_sent
+                .fetch_add(framed.len() as u64, Ordering::Relaxed);
+            Ok(())
         } else {
             connection
                 .send_uni_message(msg)
@@ -79,11 +99,36 @@ impl QuicSessionBridge {
         mpsc::Receiver<DecodedFrameSurface>,
         mpsc::Sender<InputEvent>,
     ) {
+        let channel_manager = Arc::new(if config.enable_clipboard {
+            VirtualChannelManager::new()
+        } else {
+            VirtualChannelManager::new_in_memory()
+        });
+        Self::spawn_with_channel_manager(config, connection, channel_manager)
+    }
+
+    /// Spawns a [`ClientSessionPipeline`] with the supplied [`VirtualChannelManager`] and binds
+    /// its inbound/outbound wire channels to the provided [`QuicConnectionManager`].
+    pub fn spawn_with_channel_manager(
+        config: SessionConfig,
+        connection: Arc<QuicConnectionManager>,
+        channel_manager: Arc<VirtualChannelManager>,
+    ) -> (
+        Self,
+        watch::Receiver<SessionState>,
+        mpsc::Receiver<DecodedFrameSurface>,
+        mpsc::Sender<InputEvent>,
+    ) {
         let (inbound_tx, inbound_rx) = mpsc::channel(BRIDGE_WIRE_CHANNEL_CAPACITY);
         let (outbound_tx, mut outbound_rx) = mpsc::channel(BRIDGE_WIRE_CHANNEL_CAPACITY);
 
         let (pipeline, state_rx, video_rx, input_tx) =
-            ClientSessionPipeline::spawn(config, inbound_rx, outbound_tx);
+            ClientSessionPipeline::spawn_with_channel_manager(
+                config,
+                inbound_rx,
+                outbound_tx,
+                channel_manager,
+            );
 
         let is_running = Arc::new(AtomicBool::new(true));
 
@@ -285,13 +330,14 @@ impl QuicSessionBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connect::{ConnectOptions, connect};
+    use crate::connect::{ConnectOptions, connect_with_channel_manager};
     use perigee_net::{
         LoopbackPeers, QuicClientTransport, QuicServerListener, QuicTransportConfig,
     };
     use perigee_protocol::{
-        AudioCodec, AudioDirection, AudioFrameMessage, ElementState, HandshakeMessage,
-        MouseButtonCode, PixelFormat, VideoCodec, VideoFrameMessage,
+        AudioCodec, AudioDirection, AudioFrameMessage, ClipboardPayload, ElementState,
+        HandshakeMessage, MouseButtonCode, PixelFormat, VideoCodec, VideoFrameMessage,
+        VirtualChannelMessage,
     };
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -489,7 +535,11 @@ mod tests {
         );
 
         let (bridge, mut state_rx, mut video_rx, _input_tx) =
-            QuicSessionBridge::spawn(SessionConfig::default(), client_conn);
+            QuicSessionBridge::spawn_with_channel_manager(
+                SessionConfig::default(),
+                client_conn,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
 
         assert!(bridge.is_active());
         assert!(bridge.peer_cert_sha256().is_some());
@@ -617,10 +667,10 @@ mod tests {
 
         let session = with_timeout(
             "client connect",
-            connect(ConnectOptions::new(
-                server_addr.to_string(),
-                peers.client_auth(),
-            )),
+            connect_with_channel_manager(
+                ConnectOptions::new(server_addr.to_string(), peers.client_auth()),
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
         )
         .await
         .expect("connect should succeed");
@@ -688,10 +738,10 @@ mod tests {
 
         let mut session = with_timeout(
             "client connect",
-            connect(ConnectOptions::new(
-                server_addr.to_string(),
-                peers.client_auth(),
-            )),
+            connect_with_channel_manager(
+                ConnectOptions::new(server_addr.to_string(), peers.client_auth()),
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
         )
         .await
         .expect("connect should succeed");
@@ -765,10 +815,10 @@ mod tests {
 
         let session = with_timeout(
             "client connect",
-            connect(ConnectOptions::new(
-                server_addr.to_string(),
-                peers.client_auth(),
-            )),
+            connect_with_channel_manager(
+                ConnectOptions::new(server_addr.to_string(), peers.client_auth()),
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
         )
         .await
         .expect("connect should succeed");
@@ -787,5 +837,67 @@ mod tests {
         assert!(!session.bridge.is_active());
 
         let _ = with_timeout("server task", server_task).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_outbound_routes_channel_messages_over_bi_stream() {
+        let peers = LoopbackPeers::generate().unwrap();
+        let listener = QuicServerListener::bind_mtls(
+            "127.0.0.1:0".parse().unwrap(),
+            QuicTransportConfig::default(),
+            peers.server_auth(),
+        )
+        .expect("Failed to bind QUIC server listener");
+        let server_addr = listener.local_addr().unwrap();
+
+        let expected = WireMessage::Channel(VirtualChannelMessage::Clipboard(
+            ClipboardPayload::Text(String::from("bi-outbound")),
+        ));
+
+        let server_handle = tokio::spawn(async move {
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let (_send, mut recv) =
+                tokio::time::timeout(Duration::from_secs(2), server_conn.connection.accept_bi())
+                    .await
+                    .expect("timed out waiting for server accept_bi")
+                    .expect("server accept_bi failed");
+            let data = tokio::time::timeout(
+                Duration::from_secs(2),
+                recv.read_to_end(perigee_protocol::MAX_WIRE_FRAME_BYTES + 4),
+            )
+            .await
+            .expect("timed out reading bi-stream payload")
+            .expect("failed to read bi-stream payload");
+            let decoded = perigee_protocol::decode_length_prefixed(&data)
+                .expect("failed to decode length-prefixed channel message");
+            (listener, server_conn, decoded)
+        });
+
+        let client_transport = QuicClientTransport::new(QuicTransportConfig::default());
+        let client_conn = with_timeout(
+            "client connect_mtls",
+            client_transport.connect_mtls(server_addr, peers.client_auth()),
+        )
+        .await
+        .expect("Client failed to connect to QUIC listener");
+
+        let bytes_before = client_conn.metrics.bytes_sent.load(Ordering::Relaxed);
+        with_timeout(
+            "dispatch_outbound channel message",
+            QuicSessionBridge::dispatch_outbound(&client_conn, &expected),
+        )
+        .await
+        .expect("dispatch_outbound should send WireMessage::Channel over bi-stream");
+        let bytes_after = client_conn.metrics.bytes_sent.load(Ordering::Relaxed);
+        assert!(
+            bytes_after > bytes_before,
+            "expected bytes_sent to increase (before={bytes_before}, after={bytes_after})"
+        );
+
+        let (_listener, _server_conn, received) =
+            with_timeout("server handle", server_handle).await.unwrap();
+        assert_eq!(received, expected);
     }
 }

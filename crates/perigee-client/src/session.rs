@@ -6,14 +6,19 @@
 //! telemetry, and outbound peripheral input event forwarding.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use anyhow::{Context, Result, bail};
+pub use perigee_channels::{
+    ClipboardBackend, ClipboardChannelHandler, ClipboardContent, ClipboardImage,
+    MemoryClipboardBackend, MemoryClipboardHandle, VirtualChannelManager,
+};
 use perigee_protocol::{
-    AudioCodec, ClipboardPayload, ControlMessage, ElementState, HandshakeMessage, InputEvent,
-    KeyModifiers, MouseButtonCode, VideoCodec, VirtualChannelMessage, WireMessage,
+    AudioCodec, ControlMessage, ElementState, HandshakeMessage, InputEvent, KeyModifiers,
+    MouseButtonCode, VideoCodec, WireMessage,
 };
 
 use crate::audio::ClientAudioBuffer;
@@ -79,6 +84,18 @@ pub enum SessionState {
     },
 }
 
+struct DemuxContext {
+    video_tx: mpsc::Sender<DecodedFrameSurface>,
+    wire_tx_feedback: mpsc::Sender<WireMessage>,
+    metrics: Arc<Mutex<SessionMetrics>>,
+    audio_buffer: Arc<Mutex<ClientAudioBuffer>>,
+    enable_audio: bool,
+    enable_clipboard: bool,
+    channel_manager: Arc<VirtualChannelManager>,
+    channel_messages_routed: Arc<AtomicU64>,
+    state_tx: watch::Sender<SessionState>,
+}
+
 /// Main Session Controller for managing a single active remote desktop connection.
 ///
 /// Session lifecycle progresses through `Connecting` → `Authenticating` → `Active` → `Terminated`.
@@ -89,6 +106,8 @@ pub struct ClientSessionPipeline {
     pub state: watch::Sender<SessionState>,
     pub metrics: Arc<Mutex<SessionMetrics>>,
     pub audio_buffer: Arc<Mutex<ClientAudioBuffer>>,
+    pub channel_manager: Arc<VirtualChannelManager>,
+    pub channel_messages_routed: Arc<AtomicU64>,
     pub wire_tx: mpsc::Sender<WireMessage>,
     pub video_frame_tx: mpsc::Sender<DecodedFrameSurface>,
     pub input_event_tx: mpsc::Sender<InputEvent>,
@@ -107,30 +126,47 @@ impl ClientSessionPipeline {
         mpsc::Receiver<DecodedFrameSurface>,
         mpsc::Sender<InputEvent>,
     ) {
+        let channel_manager = Arc::new(if config.enable_clipboard {
+            VirtualChannelManager::new()
+        } else {
+            VirtualChannelManager::new_in_memory()
+        });
+        Self::spawn_with_channel_manager(config, wire_rx, wire_tx, channel_manager)
+    }
+
+    /// Spawns a new client session pipeline using the supplied [`VirtualChannelManager`].
+    pub fn spawn_with_channel_manager(
+        config: SessionConfig,
+        wire_rx: mpsc::Receiver<WireMessage>,
+        wire_tx: mpsc::Sender<WireMessage>,
+        channel_manager: Arc<VirtualChannelManager>,
+    ) -> (
+        Self,
+        watch::Receiver<SessionState>,
+        mpsc::Receiver<DecodedFrameSurface>,
+        mpsc::Sender<InputEvent>,
+    ) {
         let (state_tx, state_rx) = watch::channel(SessionState::Connecting);
         let (video_tx, video_rx) = mpsc::channel(128);
         let (input_tx, mut input_rx) = mpsc::channel(256);
         let metrics = Arc::new(Mutex::new(SessionMetrics::default()));
         let audio_buffer = Arc::new(Mutex::new(ClientAudioBuffer::default()));
+        let channel_messages_routed = Arc::new(AtomicU64::new(0));
 
         // Task 1: Demux incoming wire messages from transport
-        let wire_tx_feedback = wire_tx.clone();
-        let metrics_demux = metrics.clone();
-        let audio_demux = audio_buffer.clone();
-        let enable_audio = config.enable_audio;
-        let state_demux = state_tx.clone();
-        let video_tx_demux = video_tx.clone();
+        let demux_ctx = DemuxContext {
+            video_tx: video_tx.clone(),
+            wire_tx_feedback: wire_tx.clone(),
+            metrics: metrics.clone(),
+            audio_buffer: audio_buffer.clone(),
+            enable_audio: config.enable_audio,
+            enable_clipboard: config.enable_clipboard,
+            channel_manager: channel_manager.clone(),
+            channel_messages_routed: channel_messages_routed.clone(),
+            state_tx: state_tx.clone(),
+        };
         let demux_handle = tokio::spawn(async move {
-            Self::demux_loop(
-                wire_rx,
-                video_tx_demux,
-                wire_tx_feedback,
-                metrics_demux,
-                audio_demux,
-                enable_audio,
-                state_demux,
-            )
-            .await;
+            Self::demux_loop(wire_rx, demux_ctx).await;
         });
 
         // Task 2: Outbound input capture event queue
@@ -196,18 +232,67 @@ impl ClientSessionPipeline {
             }
         });
 
+        let mut tasks = vec![demux_handle, input_handle, hello_handle];
+
+        // Task 4 (optional): Local clipboard monitor lifecycle gated on Active -> Terminated
+        if config.enable_clipboard {
+            let mut state_clip_rx = state_rx.clone();
+            let channel_manager_clip = channel_manager.clone();
+            let wire_tx_clip = wire_tx.clone();
+            let clip_handle = tokio::spawn(async move {
+                loop {
+                    match &*state_clip_rx.borrow_and_update() {
+                        SessionState::Active => break,
+                        SessionState::Terminated { .. } => return,
+                        _ => {}
+                    }
+                    if state_clip_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+
+                let (clip_stop_tx, clip_stop_rx) = watch::channel(false);
+                let monitor_handle = channel_manager_clip
+                    .clipboard_handler
+                    .start_clipboard_monitor(wire_tx_clip, clip_stop_rx);
+
+                loop {
+                    if matches!(
+                        *state_clip_rx.borrow_and_update(),
+                        SessionState::Terminated { .. }
+                    ) {
+                        break;
+                    }
+                    if state_clip_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+
+                let _ = clip_stop_tx.send(true);
+                let _ = monitor_handle.await;
+            });
+            tasks.push(clip_handle);
+        }
+
         let pipeline = Self {
             config,
             state: state_tx,
             metrics,
             audio_buffer,
+            channel_manager,
+            channel_messages_routed,
             wire_tx,
             video_frame_tx: video_tx,
             input_event_tx: input_tx.clone(),
-            tasks: std::sync::Mutex::new(vec![demux_handle, input_handle, hello_handle]),
+            tasks: std::sync::Mutex::new(tasks),
         };
 
         (pipeline, state_rx, video_rx, input_tx)
+    }
+
+    /// Returns the number of incoming virtual channel messages successfully routed.
+    pub fn channel_messages_routed(&self) -> u64 {
+        self.channel_messages_routed.load(Ordering::SeqCst)
     }
 
     pub(crate) fn take_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
@@ -226,15 +311,18 @@ impl ClientSessionPipeline {
     }
 
     /// Asynchronous demuxing loop for incoming wire packets.
-    async fn demux_loop(
-        mut wire_rx: mpsc::Receiver<WireMessage>,
-        video_tx: mpsc::Sender<DecodedFrameSurface>,
-        wire_tx_feedback: mpsc::Sender<WireMessage>,
-        metrics: Arc<Mutex<SessionMetrics>>,
-        audio_buffer: Arc<Mutex<ClientAudioBuffer>>,
-        enable_audio: bool,
-        state_tx: watch::Sender<SessionState>,
-    ) {
+    async fn demux_loop(mut wire_rx: mpsc::Receiver<WireMessage>, ctx: DemuxContext) {
+        let DemuxContext {
+            video_tx,
+            wire_tx_feedback,
+            metrics,
+            audio_buffer,
+            enable_audio,
+            enable_clipboard,
+            channel_manager,
+            channel_messages_routed,
+            state_tx,
+        } = ctx;
         let mut frame_count = 0u64;
         let mut expected_frame_id: Option<u64> = None;
         let mut last_fps_check = Instant::now();
@@ -413,15 +501,24 @@ impl ClientSessionPipeline {
                         }
                         _ => {}
                     },
-                    WireMessage::Channel(VirtualChannelMessage::Clipboard(payload)) => {
-                        let (kind, bytes) = match &payload {
-                            ClipboardPayload::Text(text) => ("text", text.len()),
-                            ClipboardPayload::Image { data, .. } => ("image", data.len()),
-                            ClipboardPayload::Files(paths) => {
-                                ("files", paths.iter().map(String::len).sum())
+                    WireMessage::Channel(vc_msg) => {
+                        if enable_clipboard {
+                            match channel_manager.route_channel_message(vc_msg).await {
+                                Ok(()) => {
+                                    channel_messages_routed.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        error = %e,
+                                        "Failed to route incoming virtual channel message"
+                                    );
+                                }
                             }
-                        };
-                        debug!(kind, bytes, "Virtual channel clipboard payload received");
+                        } else {
+                            debug!(
+                                "Ignoring virtual channel message because clipboard sync is disabled"
+                            );
+                        }
                     }
                     WireMessage::Input(_) => {}
                 }
@@ -519,21 +616,38 @@ pub fn get_platform_client_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perigee_protocol::{PixelFormat, VideoFrameMessage};
+    use perigee_protocol::{
+        ClipboardPayload, PixelFormat, VideoFrameMessage, VirtualChannelMessage,
+    };
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn with_timeout<F, T>(label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::time::timeout(TEST_TIMEOUT, fut)
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {TEST_TIMEOUT:?} waiting for {label}"))
+    }
 
     #[tokio::test]
     async fn test_client_pipeline_handshake_and_loss_detection() {
         let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
         let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
 
-        let (pipeline, _state_rx, mut video_rx, _input_tx) = ClientSessionPipeline::spawn(
-            SessionConfig::default(),
-            host_to_client_rx,
-            client_to_host_tx,
-        );
+        let (pipeline, _state_rx, mut video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                SessionConfig::default(),
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
 
         // 1. Expect initial ClientHello from pipeline
-        let hello = client_to_host_rx.recv().await.unwrap();
+        let hello = with_timeout("ClientHello", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             hello,
             WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
@@ -556,10 +670,14 @@ mod tests {
             .await
             .unwrap();
 
-        let decoded_1 = video_rx.recv().await.unwrap();
+        let decoded_1 = with_timeout("decoded frame 1", video_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(decoded_1.frame_index, 1);
 
-        let ack_1 = client_to_host_rx.recv().await.unwrap();
+        let ack_1 = with_timeout("FrameAck 1", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             ack_1,
             WireMessage::Control(ControlMessage::FrameAck { frame_id: 1, .. })
@@ -581,7 +699,9 @@ mod tests {
             .await
             .unwrap();
 
-        let loss_msg = client_to_host_rx.recv().await.unwrap();
+        let loss_msg = with_timeout("LossReport", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(
             loss_msg,
             WireMessage::Control(ControlMessage::LossReport {
@@ -589,10 +709,14 @@ mod tests {
             })
         );
 
-        let decoded_3 = video_rx.recv().await.unwrap();
+        let decoded_3 = with_timeout("decoded frame 3", video_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(decoded_3.frame_index, 3);
 
-        let ack_3 = client_to_host_rx.recv().await.unwrap();
+        let ack_3 = with_timeout("FrameAck 3", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             ack_3,
             WireMessage::Control(ControlMessage::FrameAck { frame_id: 3, .. })
@@ -608,17 +732,24 @@ mod tests {
         let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
         let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
 
-        let (pipeline, mut state_rx, _video_rx, _input_tx) = ClientSessionPipeline::spawn(
-            SessionConfig::default(),
-            host_to_client_rx,
-            client_to_host_tx,
-        );
+        let (pipeline, mut state_rx, _video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                SessionConfig::default(),
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
 
         // Drain initial ClientHello
-        let _hello = client_to_host_rx.recv().await.unwrap();
-        while *state_rx.borrow_and_update() != SessionState::Authenticating {
-            state_rx.changed().await.unwrap();
-        }
+        let _hello = with_timeout("ClientHello", client_to_host_rx.recv())
+            .await
+            .unwrap();
+        with_timeout("SessionState::Authenticating", async {
+            while *state_rx.borrow_and_update() != SessionState::Authenticating {
+                state_rx.changed().await.unwrap();
+            }
+        })
+        .await;
         assert_eq!(*state_rx.borrow(), SessionState::Authenticating);
 
         // Verify AuthResponse transitions session state to Active
@@ -631,9 +762,12 @@ mod tests {
             .await
             .unwrap();
 
-        while *state_rx.borrow_and_update() != SessionState::Active {
-            state_rx.changed().await.unwrap();
-        }
+        with_timeout("SessionState::Active", async {
+            while *state_rx.borrow_and_update() != SessionState::Active {
+                state_rx.changed().await.unwrap();
+            }
+        })
+        .await;
         assert_eq!(*state_rx.borrow(), SessionState::Active);
 
         // Verify BandwidthEstimate updates SessionMetrics::rtt_ms
@@ -648,7 +782,9 @@ mod tests {
 
         // Dispatch input events and verify wire forwarding
         pipeline.send_mouse_move(1, 0.5, 0.25, true).await;
-        let move_msg = client_to_host_rx.recv().await.unwrap();
+        let move_msg = with_timeout("MouseMove", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(
             move_msg,
             WireMessage::Input(InputEvent::MouseMove {
@@ -662,7 +798,9 @@ mod tests {
         pipeline
             .send_mouse_button(MouseButtonCode::Left, ElementState::Pressed, 0.5, 0.25)
             .await;
-        let button_msg = client_to_host_rx.recv().await.unwrap();
+        let button_msg = with_timeout("MouseButton", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(
             button_msg,
             WireMessage::Input(InputEvent::MouseButton {
@@ -682,7 +820,9 @@ mod tests {
         pipeline
             .send_key_event(65, 30, ElementState::Pressed, mods)
             .await;
-        let key_msg = client_to_host_rx.recv().await.unwrap();
+        let key_msg = with_timeout("KeyEvent", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(
             key_msg,
             WireMessage::Input(InputEvent::KeyEvent {
@@ -717,13 +857,17 @@ mod tests {
         let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
         let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
 
-        let (_pipeline, _state_rx, mut video_rx, _input_tx) = ClientSessionPipeline::spawn(
-            SessionConfig::default(),
-            host_to_client_rx,
-            client_to_host_tx,
-        );
+        let (_pipeline, _state_rx, mut video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                SessionConfig::default(),
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
 
-        let hello = client_to_host_rx.recv().await.unwrap();
+        let hello = with_timeout("ClientHello", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             hello,
             WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
@@ -733,8 +877,12 @@ mod tests {
             .send(make_test_video_frame(1))
             .await
             .unwrap();
-        let _ = video_rx.recv().await.unwrap();
-        let ack_1 = client_to_host_rx.recv().await.unwrap();
+        let _ = with_timeout("decoded frame 1", video_rx.recv())
+            .await
+            .unwrap();
+        let ack_1 = with_timeout("FrameAck 1", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             ack_1,
             WireMessage::Control(ControlMessage::FrameAck { frame_id: 1, .. })
@@ -744,9 +892,13 @@ mod tests {
             .send(make_test_video_frame(1_000_000))
             .await
             .unwrap();
-        let _ = video_rx.recv().await.unwrap();
+        let _ = with_timeout("decoded frame 1_000_000", video_rx.recv())
+            .await
+            .unwrap();
 
-        let loss_msg = client_to_host_rx.recv().await.unwrap();
+        let loss_msg = with_timeout("LossReport", client_to_host_rx.recv())
+            .await
+            .unwrap();
         match loss_msg {
             WireMessage::Control(ControlMessage::LossReport { missing_frames }) => {
                 assert_eq!(missing_frames.len(), MAX_LOSS_REPORT_FRAMES);
@@ -755,7 +907,9 @@ mod tests {
             other => panic!("expected LossReport, got {other:?}"),
         }
 
-        let ack_big = client_to_host_rx.recv().await.unwrap();
+        let ack_big = with_timeout("FrameAck 1_000_000", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             ack_big,
             WireMessage::Control(ControlMessage::FrameAck {
@@ -770,13 +924,17 @@ mod tests {
         let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
         let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
 
-        let (_pipeline, _state_rx, mut video_rx, _input_tx) = ClientSessionPipeline::spawn(
-            SessionConfig::default(),
-            host_to_client_rx,
-            client_to_host_tx,
-        );
+        let (_pipeline, _state_rx, mut video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                SessionConfig::default(),
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
 
-        let hello = client_to_host_rx.recv().await.unwrap();
+        let hello = with_timeout("ClientHello", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             hello,
             WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
@@ -787,7 +945,9 @@ mod tests {
                 .send(make_test_video_frame(frame_id))
                 .await
                 .unwrap();
-            let decoded = video_rx.recv().await.unwrap();
+            let decoded = with_timeout("decoded frame", video_rx.recv())
+                .await
+                .unwrap();
             assert_eq!(decoded.frame_index, frame_id);
         }
 
@@ -809,13 +969,17 @@ mod tests {
         let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
         let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
 
-        let (_pipeline, _state_rx, mut video_rx, _input_tx) = ClientSessionPipeline::spawn(
-            SessionConfig::default(),
-            host_to_client_rx,
-            client_to_host_tx,
-        );
+        let (_pipeline, _state_rx, mut video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                SessionConfig::default(),
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
 
-        let hello = client_to_host_rx.recv().await.unwrap();
+        let hello = with_timeout("ClientHello", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             hello,
             WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
@@ -826,12 +990,16 @@ mod tests {
                 .send(make_test_video_frame(frame_id))
                 .await
                 .unwrap();
-            let decoded = video_rx.recv().await.unwrap();
+            let decoded = with_timeout("decoded frame", video_rx.recv())
+                .await
+                .unwrap();
             assert_eq!(decoded.frame_index, frame_id);
         }
 
         for expected_ack_id in [u64::MAX, 5] {
-            let msg = client_to_host_rx.recv().await.unwrap();
+            let msg = with_timeout("FrameAck", client_to_host_rx.recv())
+                .await
+                .unwrap();
             assert_eq!(
                 msg,
                 WireMessage::Control(ControlMessage::FrameAck {
@@ -855,13 +1023,17 @@ mod tests {
         let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
         let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
 
-        let (_pipeline, state_rx, mut video_rx, _input_tx) = ClientSessionPipeline::spawn(
-            SessionConfig::default(),
-            host_to_client_rx,
-            client_to_host_tx,
-        );
+        let (_pipeline, state_rx, mut video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                SessionConfig::default(),
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
 
-        let hello = client_to_host_rx.recv().await.unwrap();
+        let hello = with_timeout("ClientHello", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             hello,
             WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
@@ -884,10 +1056,12 @@ mod tests {
             .await
             .unwrap();
 
-        let loss_msg = tokio::time::timeout(Duration::from_secs(10), client_to_host_rx.recv())
-            .await
-            .expect("timed out waiting for LossReport after corrupt AV1 frame")
-            .expect("client_to_host_rx closed unexpectedly");
+        let loss_msg = with_timeout(
+            "LossReport after corrupt AV1 frame",
+            client_to_host_rx.recv(),
+        )
+        .await
+        .expect("client_to_host_rx closed unexpectedly");
         assert_eq!(
             loss_msg,
             WireMessage::Control(ControlMessage::LossReport {
@@ -916,9 +1090,8 @@ mod tests {
             .await
             .unwrap();
 
-        let decoded = tokio::time::timeout(Duration::from_secs(5), video_rx.recv())
+        let decoded = with_timeout("valid RawBgra frame", video_rx.recv())
             .await
-            .expect("timed out waiting for valid RawBgra frame")
             .expect("video_rx closed unexpectedly");
         assert_eq!(decoded.frame_index, 2);
         assert_eq!(decoded.width, 4);
@@ -926,10 +1099,227 @@ mod tests {
         assert_eq!(decoded.format, PixelFormat::Bgra8);
         assert_eq!(decoded.data, vec![0xCC; 64]);
 
-        let ack = client_to_host_rx.recv().await.unwrap();
+        let ack = with_timeout("FrameAck 2", client_to_host_rx.recv())
+            .await
+            .unwrap();
         assert!(matches!(
             ack,
             WireMessage::Control(ControlMessage::FrameAck { frame_id: 2, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn test_client_pipeline_clipboard_routing_monitor_and_disable_flag() {
+        // 1. Enabled path: clipboard monitor waits for Active, emits local updates,
+        //    routes inbound payloads without echo-back, and drains cleanly on Terminated.
+        {
+            let handle = MemoryClipboardHandle::new();
+            let handler = ClipboardChannelHandler::with_backend(Box::new(handle.backend()))
+                .with_poll_interval(Duration::from_millis(20));
+            let manager = Arc::new(VirtualChannelManager::with_clipboard_handler(handler));
+
+            let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
+            let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
+
+            let config = SessionConfig {
+                enable_clipboard: true,
+                ..Default::default()
+            };
+            let (pipeline, mut state_rx, _video_rx, _input_tx) =
+                ClientSessionPipeline::spawn_with_channel_manager(
+                    config,
+                    host_to_client_rx,
+                    client_to_host_tx,
+                    manager,
+                );
+
+            let hello = with_timeout("ClientHello", client_to_host_rx.recv())
+                .await
+                .unwrap();
+            assert!(matches!(
+                hello,
+                WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
+            ));
+
+            // Mutate clipboard before AuthResponse: monitor must not emit before Active.
+            handle.set_text("before-active");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), client_to_host_rx.recv())
+                    .await
+                    .is_err(),
+                "clipboard monitor must not emit before SessionState::Active"
+            );
+
+            // Transition to Active.
+            host_to_client_tx
+                .send(WireMessage::Handshake(HandshakeMessage::AuthResponse {
+                    success: true,
+                    session_token: Some(String::from("tok-clip-01")),
+                    error_message: None,
+                }))
+                .await
+                .unwrap();
+            with_timeout("SessionState::Active", async {
+                while *state_rx.borrow_and_update() != SessionState::Active {
+                    state_rx.changed().await.unwrap();
+                }
+            })
+            .await;
+
+            // Existing local clipboard content is emitted once Active.
+            let initial_clip = with_timeout("initial local clipboard", client_to_host_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(
+                initial_clip,
+                WireMessage::Channel(VirtualChannelMessage::Clipboard(ClipboardPayload::Text(
+                    String::from("before-active")
+                )))
+            );
+
+            // Subsequent local text update emits WireMessage::Channel(Clipboard(Text(...))).
+            handle.set_text("from-client");
+            let local_clip = with_timeout("updated local clipboard", client_to_host_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(
+                local_clip,
+                WireMessage::Channel(VirtualChannelMessage::Clipboard(ClipboardPayload::Text(
+                    String::from("from-client")
+                )))
+            );
+
+            // Inbound clipboard payload routes to backend, increments counter, and does not echo.
+            host_to_client_tx
+                .send(WireMessage::Channel(VirtualChannelMessage::Clipboard(
+                    ClipboardPayload::Text(String::from("from-host")),
+                )))
+                .await
+                .unwrap();
+
+            with_timeout("inbound clipboard routed", async {
+                while pipeline.channel_messages_routed() < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(handle.get_text(), Some(String::from("from-host")));
+            assert_eq!(pipeline.channel_messages_routed(), 1);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), client_to_host_rx.recv())
+                    .await
+                    .is_err(),
+                "inbound clipboard update must not echo back to host"
+            );
+
+            // Terminating the session drains all pipeline tasks (including clipboard monitor).
+            let _ = pipeline.state.send(SessionState::Terminated {
+                reason: String::from("test complete"),
+            });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !pipeline.tasks_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all pipeline tasks should finish within 1s after Terminated");
+            assert!(pipeline.tasks_finished());
+        }
+
+        // 2. Disabled path: inbound clipboard ignored and local updates emit nothing.
+        {
+            let handle = MemoryClipboardHandle::new();
+            let handler = ClipboardChannelHandler::with_backend(Box::new(handle.backend()))
+                .with_poll_interval(Duration::from_millis(20));
+            let manager = Arc::new(VirtualChannelManager::with_clipboard_handler(handler));
+
+            let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
+            let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
+
+            let config = SessionConfig {
+                enable_clipboard: false,
+                ..Default::default()
+            };
+            let (pipeline, mut state_rx, _video_rx, _input_tx) =
+                ClientSessionPipeline::spawn_with_channel_manager(
+                    config,
+                    host_to_client_rx,
+                    client_to_host_tx,
+                    manager,
+                );
+
+            let hello = with_timeout("ClientHello (disabled)", client_to_host_rx.recv())
+                .await
+                .unwrap();
+            assert!(matches!(
+                hello,
+                WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
+            ));
+
+            host_to_client_tx
+                .send(WireMessage::Handshake(HandshakeMessage::AuthResponse {
+                    success: true,
+                    session_token: Some(String::from("tok-clip-disabled")),
+                    error_message: None,
+                }))
+                .await
+                .unwrap();
+            with_timeout("SessionState::Active (disabled)", async {
+                while *state_rx.borrow_and_update() != SessionState::Active {
+                    state_rx.changed().await.unwrap();
+                }
+            })
+            .await;
+
+            // Inbound clipboard must be ignored when enable_clipboard == false.
+            host_to_client_tx
+                .send(WireMessage::Channel(VirtualChannelMessage::Clipboard(
+                    ClipboardPayload::Text(String::from("ignored-from-host")),
+                )))
+                .await
+                .unwrap();
+            // Send a BandwidthEstimate after the clipboard message and wait for it to be processed
+            // so we know demux_loop has already seen the clipboard message.
+            host_to_client_tx
+                .send(WireMessage::Control(ControlMessage::BandwidthEstimate {
+                    bytes_per_sec: 1_000_000,
+                    rtt_ms: 9.5,
+                    jitter_ms: 0.2,
+                }))
+                .await
+                .unwrap();
+            with_timeout("BandwidthEstimate processed", async {
+                loop {
+                    if (pipeline.metrics.lock().await.rtt_ms - 9.5).abs() < f32::EPSILON {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+
+            assert_eq!(handle.get_text(), None);
+            assert_eq!(pipeline.channel_messages_routed(), 0);
+
+            // Local clipboard changes must emit zero wire messages when disabled.
+            handle.set_text("local-while-disabled");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), client_to_host_rx.recv())
+                    .await
+                    .is_err(),
+                "local clipboard updates must emit zero wire messages when enable_clipboard is false"
+            );
+
+            let _ = pipeline.state.send(SessionState::Terminated {
+                reason: String::from("test complete"),
+            });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !pipeline.tasks_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("pipeline tasks should finish within 1s after Terminated");
+        }
     }
 }
