@@ -1,39 +1,96 @@
-//! Cross-platform native clipboard synchronization (`arboard`) with dual-layer loopback echo suppression.
+//! Cross-platform native clipboard synchronization (`arboard`) with injectable
+//! [`ClipboardBackend`] abstraction and deterministic lock-serialized loopback echo suppression.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
 use arboard::{Clipboard, ImageData};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, info};
 
 use perigee_protocol::{ClipboardPayload, VirtualChannelMessage, WireMessage};
 
-/// Represents a local clipboard snapshot to prevent echo-back loops.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ClipboardContent {
-    Text(String),
-    ImageHash(u64),
-    Files(Vec<String>),
-    Empty,
+/// Default polling interval for local clipboard change detection.
+pub const DEFAULT_CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Maximum allowed RGBA8 byte length for a synchronized clipboard image (12 MiB,
+/// safely below `perigee_protocol::MAX_WIRE_FRAME_BYTES`).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+
+/// Raw RGBA8 clipboard image payload with dimension and size validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
 }
 
-/// Cross-Platform Bi-Directional Clipboard Synchronization Manager (`arboard`)
-pub struct ClipboardChannelHandler {
-    clipboard: Arc<Mutex<Option<Clipboard>>>,
-    last_sent_content: Arc<Mutex<ClipboardContent>>,
-    is_suppressed: Arc<AtomicBool>,
+impl ClipboardImage {
+    /// Validates non-zero dimensions, exact RGBA8 byte length, and maximum size cap.
+    pub fn validate(&self) -> Result<()> {
+        if self.width == 0 || self.height == 0 {
+            bail!(
+                "Clipboard image dimensions must be non-zero (got {}x{})",
+                self.width,
+                self.height
+            );
+        }
+
+        let expected_len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Clipboard image dimensions {}x{} overflow RGBA8 byte length",
+                    self.width,
+                    self.height
+                )
+            })?;
+
+        if self.data.len() != expected_len {
+            bail!(
+                "Clipboard image byte length mismatch: expected {expected_len} bytes for {}x{} RGBA8, got {}",
+                self.width,
+                self.height,
+                self.data.len()
+            );
+        }
+
+        if self.data.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+            bail!(
+                "Clipboard image size {} bytes exceeds maximum of {MAX_CLIPBOARD_IMAGE_BYTES} bytes",
+                self.data.len()
+            );
+        }
+
+        Ok(())
+    }
 }
 
-impl Default for ClipboardChannelHandler {
+/// Platform-agnostic clipboard backend abstraction for OS pasteboard access and test isolation.
+pub trait ClipboardBackend: Send + 'static {
+    fn get_text(&mut self) -> Result<Option<String>>;
+    fn set_text(&mut self, text: String) -> Result<()>;
+    fn get_image(&mut self) -> Result<Option<ClipboardImage>>;
+    fn set_image(&mut self, image: ClipboardImage) -> Result<()>;
+}
+
+/// Native OS clipboard backend backed by `arboard::Clipboard`.
+///
+/// Tolerates headless environments where `arboard::Clipboard::new()` fails by storing `None`.
+pub struct SystemClipboardBackend {
+    clipboard: Option<Clipboard>,
+}
+
+impl Default for SystemClipboardBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ClipboardChannelHandler {
+impl SystemClipboardBackend {
     pub fn new() -> Self {
         let clipboard = match Clipboard::new() {
             Ok(cb) => Some(cb),
@@ -45,108 +102,312 @@ impl ClipboardChannelHandler {
             }
         };
 
-        Self {
-            clipboard: Arc::new(Mutex::new(clipboard)),
-            last_sent_content: Arc::new(Mutex::new(ClipboardContent::Empty)),
-            is_suppressed: Arc::new(AtomicBool::new(false)),
+        Self { clipboard }
+    }
+}
+
+impl ClipboardBackend for SystemClipboardBackend {
+    fn get_text(&mut self) -> Result<Option<String>> {
+        let Some(cb) = self.clipboard.as_mut() else {
+            return Ok(None);
+        };
+
+        match cb.get_text() {
+            Ok(text) if text.is_empty() => Ok(None),
+            Ok(text) => Ok(Some(text)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(err) => {
+                Err(anyhow::Error::from(err).context("Failed to read text from system clipboard"))
+            }
         }
     }
 
-    /// Spawns background polling loop to detect local clipboard updates and emit outgoing wire messages.
-    pub async fn start_clipboard_monitor(
+    fn set_text(&mut self, text: String) -> Result<()> {
+        let Some(cb) = self.clipboard.as_mut() else {
+            return Ok(());
+        };
+
+        cb.set_text(text)
+            .context("Failed to write text to system clipboard")
+    }
+
+    fn get_image(&mut self) -> Result<Option<ClipboardImage>> {
+        let Some(cb) = self.clipboard.as_mut() else {
+            return Ok(None);
+        };
+
+        match cb.get_image() {
+            Ok(image) => {
+                let width = u32::try_from(image.width).map_err(|_| {
+                    anyhow!(
+                        "System clipboard image width exceeds u32 range: {}",
+                        image.width
+                    )
+                })?;
+                let height = u32::try_from(image.height).map_err(|_| {
+                    anyhow!(
+                        "System clipboard image height exceeds u32 range: {}",
+                        image.height
+                    )
+                })?;
+                Ok(Some(ClipboardImage {
+                    width,
+                    height,
+                    data: image.bytes.into_owned(),
+                }))
+            }
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(err) => {
+                Err(anyhow::Error::from(err).context("Failed to read image from system clipboard"))
+            }
+        }
+    }
+
+    fn set_image(&mut self, image: ClipboardImage) -> Result<()> {
+        let Some(cb) = self.clipboard.as_mut() else {
+            return Ok(());
+        };
+
+        let img_data = ImageData {
+            width: image.width as usize,
+            height: image.height as usize,
+            bytes: std::borrow::Cow::Owned(image.data),
+        };
+        cb.set_image(img_data)
+            .context("Failed to write image to system clipboard")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+enum MemorySlot {
+    #[default]
+    Empty,
+    Text(String),
+    Image(ClipboardImage),
+}
+
+#[derive(Debug, Default)]
+struct MemoryClipboardInner {
+    slot: std::sync::Mutex<MemorySlot>,
+    write_count: AtomicU64,
+}
+
+/// Shared handle for inspecting and mutating an in-memory clipboard in tests without touching the host OS clipboard.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryClipboardHandle {
+    inner: Arc<MemoryClipboardInner>,
+}
+
+/// In-memory [`ClipboardBackend`] implementation paired with [`MemoryClipboardHandle`].
+#[derive(Debug, Clone)]
+pub struct MemoryClipboardBackend {
+    inner: Arc<MemoryClipboardInner>,
+}
+
+impl MemoryClipboardHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn backend(&self) -> MemoryClipboardBackend {
+        MemoryClipboardBackend {
+            inner: self.inner.clone(),
+        }
+    }
+
+    pub fn set_text(&self, text: impl Into<String>) {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = MemorySlot::Text(text.into());
+    }
+
+    pub fn get_text(&self) -> Option<String> {
+        let slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            MemorySlot::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn set_image(&self, image: ClipboardImage) {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = MemorySlot::Image(image);
+    }
+
+    pub fn get_image(&self) -> Option<ClipboardImage> {
+        let slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            MemorySlot::Image(image) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = MemorySlot::Empty;
+    }
+
+    /// Number of times [`ClipboardBackend::set_text`] or [`ClipboardBackend::set_image`] was invoked.
+    pub fn write_count(&self) -> u64 {
+        self.inner.write_count.load(Ordering::SeqCst)
+    }
+}
+
+impl ClipboardBackend for MemoryClipboardBackend {
+    fn get_text(&mut self) -> Result<Option<String>> {
+        let slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            MemorySlot::Text(text) if !text.is_empty() => Ok(Some(text.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    fn set_text(&mut self, text: String) -> Result<()> {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = MemorySlot::Text(text);
+        self.inner.write_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn get_image(&mut self) -> Result<Option<ClipboardImage>> {
+        let slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            MemorySlot::Image(image) => Ok(Some(image.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    fn set_image(&mut self, image: ClipboardImage) -> Result<()> {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = MemorySlot::Image(image);
+        self.inner.write_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Represents a local clipboard snapshot to prevent echo-back loops.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipboardContent {
+    Text(String),
+    ImageHash(u64),
+    Files(Vec<String>),
+    Empty,
+}
+
+struct ClipboardState {
+    backend: Box<dyn ClipboardBackend>,
+    last_content: ClipboardContent,
+}
+
+/// Cross-Platform Bi-Directional Clipboard Synchronization Manager.
+pub struct ClipboardChannelHandler {
+    state: Arc<Mutex<ClipboardState>>,
+    poll_interval: Duration,
+}
+
+impl Default for ClipboardChannelHandler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipboardChannelHandler {
+    pub fn new() -> Self {
+        Self::with_backend(Box::new(SystemClipboardBackend::new()))
+    }
+
+    pub fn with_backend(backend: Box<dyn ClipboardBackend>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ClipboardState {
+                backend,
+                last_content: ClipboardContent::Empty,
+            })),
+            poll_interval: DEFAULT_CLIPBOARD_POLL_INTERVAL,
+        }
+    }
+
+    pub fn new_in_memory() -> Self {
+        Self::with_backend(Box::new(MemoryClipboardHandle::new().backend()))
+    }
+
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval.max(Duration::from_millis(10));
+        self
+    }
+
+    /// Spawns a cancellable background polling loop to detect local clipboard updates
+    /// and emit outgoing wire messages without holding locks across `.await`.
+    pub fn start_clipboard_monitor(
         &self,
         outgoing_tx: mpsc::Sender<WireMessage>,
-    ) -> Result<()> {
-        let clipboard = self.clipboard.clone();
-        let last_sent = self.last_sent_content.clone();
-        let is_suppressed = self.is_suppressed.clone();
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let state = self.state.clone();
+        let poll_interval = self.poll_interval;
 
         tokio::spawn(async move {
-            let mut check_interval = tokio::time::interval(Duration::from_millis(300));
+            if *stop_rx.borrow() {
+                return;
+            }
+
+            let mut check_interval = tokio::time::interval(poll_interval);
+            check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             loop {
-                check_interval.tick().await;
-
-                if is_suppressed.load(Ordering::SeqCst) {
-                    continue;
-                }
-
-                let mut cb_lock = clipboard.lock().await;
-                if let Some(cb) = cb_lock.as_mut() {
-                    // 1. Check for Text Content
-                    if let Ok(text) = cb.get_text()
-                        && !text.is_empty()
-                    {
-                        let mut last_lock = last_sent.lock().await;
-                        if *last_lock != ClipboardContent::Text(text.clone()) {
-                            *last_lock = ClipboardContent::Text(text.clone());
-                            debug!(bytes = text.len(), "Local text clipboard change detected");
-
-                            let payload = ClipboardPayload::Text(text);
-                            let msg =
-                                WireMessage::Channel(VirtualChannelMessage::Clipboard(payload));
-                            if outgoing_tx.send(msg).await.is_err() {
-                                break;
-                            }
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
                         }
-                        continue;
                     }
+                    _ = check_interval.tick() => {
+                        let outgoing_msg = {
+                            let mut guard = state.lock().await;
+                            poll_local_clipboard(&mut guard)
+                        };
 
-                    // 2. Check for Image Content
-                    if let Ok(image) = cb.get_image() {
-                        let hash = calculate_image_hash(&image.bytes);
-                        let mut last_lock = last_sent.lock().await;
-                        if *last_lock != ClipboardContent::ImageHash(hash) {
-                            *last_lock = ClipboardContent::ImageHash(hash);
-                            debug!(
-                                width = image.width,
-                                height = image.height,
-                                "Local image clipboard change detected"
-                            );
-
-                            let payload = ClipboardPayload::Image {
-                                width: image.width as u32,
-                                height: image.height as u32,
-                                format: String::from("raw/rgba8"),
-                                data: image.bytes.into_owned(),
-                            };
-                            let msg =
-                                WireMessage::Channel(VirtualChannelMessage::Clipboard(payload));
-                            if outgoing_tx.send(msg).await.is_err() {
-                                break;
+                        if let Some(msg) = outgoing_msg {
+                            let send_fut = outgoing_tx.send(msg);
+                            tokio::pin!(send_fut);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    changed = stop_rx.changed() => {
+                                        if changed.is_err() || *stop_rx.borrow() {
+                                            return;
+                                        }
+                                    }
+                                    res = &mut send_fut => {
+                                        if res.is_err() {
+                                            return;
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        });
-
-        Ok(())
+        })
     }
 
     /// Returns the most recently synchronized clipboard content snapshot.
     pub async fn last_content(&self) -> ClipboardContent {
-        self.last_sent_content.lock().await.clone()
+        self.state.lock().await.last_content.clone()
     }
 
-    /// Ingests incoming remote clipboard payloads and updates the local OS pasteboard.
+    /// Ingests incoming remote clipboard payloads and updates the local pasteboard.
     pub async fn handle_remote_clipboard(&self, payload: ClipboardPayload) -> Result<()> {
-        self.is_suppressed.store(true, Ordering::SeqCst);
-
-        let mut cb_lock = self.clipboard.lock().await;
         match payload {
             ClipboardPayload::Text(text) => {
                 info!(
                     text_len = text.len(),
-                    "Injecting remote text into system clipboard"
+                    "Injecting remote text into clipboard backend"
                 );
-                {
-                    let mut last = self.last_sent_content.lock().await;
-                    *last = ClipboardContent::Text(text.clone());
-                }
-                if let Some(cb) = cb_lock.as_mut() {
-                    let _ = cb.set_text(text);
-                }
+                let mut guard = self.state.lock().await;
+                guard.backend.set_text(text.clone())?;
+                guard.last_content = ClipboardContent::Text(text);
             }
             ClipboardPayload::Image {
                 width,
@@ -154,41 +415,91 @@ impl ClipboardChannelHandler {
                 format: _,
                 data,
             } => {
-                info!(
+                let image = ClipboardImage {
                     width,
                     height,
-                    data_bytes = data.len(),
-                    "Injecting remote image into system clipboard"
+                    data,
+                };
+                image.validate()?;
+                let hash = calculate_image_hash(&image.data);
+                info!(
+                    width = image.width,
+                    height = image.height,
+                    data_bytes = image.data.len(),
+                    "Injecting remote image into clipboard backend"
                 );
-                let hash = calculate_image_hash(&data);
-                {
-                    let mut last = self.last_sent_content.lock().await;
-                    *last = ClipboardContent::ImageHash(hash);
-                }
-                if let Some(cb) = cb_lock.as_mut() {
-                    let img_data = ImageData {
-                        width: width.max(1) as usize,
-                        height: height.max(1) as usize,
-                        bytes: std::borrow::Cow::Owned(data),
-                    };
-                    let _ = cb.set_image(img_data);
-                }
+                let mut guard = self.state.lock().await;
+                guard.backend.set_image(image)?;
+                guard.last_content = ClipboardContent::ImageHash(hash);
             }
             ClipboardPayload::Files(files) => {
                 info!(
                     count = files.len(),
-                    "Injecting remote file path list into system clipboard"
+                    "Recording remote file path list in clipboard state"
                 );
-                let mut last = self.last_sent_content.lock().await;
-                *last = ClipboardContent::Files(files);
+                let mut guard = self.state.lock().await;
+                guard.last_content = ClipboardContent::Files(files);
             }
         }
-        drop(cb_lock);
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        self.is_suppressed.store(false, Ordering::SeqCst);
         Ok(())
     }
+}
+
+fn poll_local_clipboard(guard: &mut ClipboardState) -> Option<WireMessage> {
+    match guard.backend.get_text() {
+        Ok(Some(text)) if !text.is_empty() => {
+            if guard.last_content != ClipboardContent::Text(text.clone()) {
+                guard.last_content = ClipboardContent::Text(text.clone());
+                debug!(bytes = text.len(), "Local text clipboard change detected");
+                return Some(WireMessage::Channel(VirtualChannelMessage::Clipboard(
+                    ClipboardPayload::Text(text),
+                )));
+            }
+            return None;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            debug!("Failed to poll text from clipboard backend: {err:#}");
+        }
+    }
+
+    match guard.backend.get_image() {
+        Ok(Some(image)) => {
+            if let Err(err) = image.validate() {
+                debug!(
+                    width = image.width,
+                    height = image.height,
+                    data_bytes = image.data.len(),
+                    "Skipping invalid local clipboard image: {err:#}"
+                );
+                return None;
+            }
+            let hash = calculate_image_hash(&image.data);
+            if guard.last_content != ClipboardContent::ImageHash(hash) {
+                guard.last_content = ClipboardContent::ImageHash(hash);
+                debug!(
+                    width = image.width,
+                    height = image.height,
+                    "Local image clipboard change detected"
+                );
+                return Some(WireMessage::Channel(VirtualChannelMessage::Clipboard(
+                    ClipboardPayload::Image {
+                        width: image.width,
+                        height: image.height,
+                        format: String::from("raw/rgba8"),
+                        data: image.data,
+                    },
+                )));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            debug!("Failed to poll image from clipboard backend: {err:#}");
+        }
+    }
+
+    None
 }
 
 pub fn calculate_image_hash(data: &[u8]) -> u64 {
@@ -200,6 +511,8 @@ pub fn calculate_image_hash(data: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     pub struct MockClipboardHandler {
@@ -252,6 +565,26 @@ mod tests {
         }
     }
 
+    struct FailingClipboardBackend;
+
+    impl ClipboardBackend for FailingClipboardBackend {
+        fn get_text(&mut self) -> Result<Option<String>> {
+            Err(anyhow!("simulated get_text failure"))
+        }
+
+        fn set_text(&mut self, _text: String) -> Result<()> {
+            Err(anyhow!("simulated set_text failure"))
+        }
+
+        fn get_image(&mut self) -> Result<Option<ClipboardImage>> {
+            Err(anyhow!("simulated get_image failure"))
+        }
+
+        fn set_image(&mut self, _image: ClipboardImage) -> Result<()> {
+            Err(anyhow!("simulated set_image failure"))
+        }
+    }
+
     #[test]
     fn test_clipboard_loopback_echo_suppression() {
         let mut handler = MockClipboardHandler::new();
@@ -285,5 +618,233 @@ mod tests {
         // Distinct image payload passes through; subsequent duplicate is filtered
         assert!(handler.process_incoming_image(&frame_b));
         assert!(!handler.process_incoming_image(&frame_b));
+    }
+
+    #[tokio::test]
+    async fn test_clipboard_monitor_emits_local_changes_and_suppresses_remote_echo() {
+        let handle = MemoryClipboardHandle::new();
+        let handler = ClipboardChannelHandler::with_backend(Box::new(handle.backend()))
+            .with_poll_interval(Duration::from_millis(20));
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let monitor = handler.start_clipboard_monitor(tx, stop_rx);
+
+        // Remote text injection writes to backend once and must not echo back
+        handler
+            .handle_remote_clipboard(ClipboardPayload::Text(String::from("remote-1")))
+            .await
+            .expect("remote text injection should succeed");
+        assert_eq!(handle.get_text(), Some(String::from("remote-1")));
+        assert_eq!(handle.write_count(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "remote text must not echo back to outgoing_tx"
+        );
+
+        // Local text mutation emits exactly once
+        handle.set_text("local-1");
+        let emitted = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("monitor should emit local text update")
+            .expect("channel should remain open");
+        assert_eq!(
+            emitted,
+            WireMessage::Channel(VirtualChannelMessage::Clipboard(ClipboardPayload::Text(
+                String::from("local-1")
+            )))
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "unchanged local text must not emit a duplicate"
+        );
+
+        // Remote 2x2 RGBA8 image writes to backend once and must not echo back
+        let remote_image = vec![10u8; 16];
+        handler
+            .handle_remote_clipboard(ClipboardPayload::Image {
+                width: 2,
+                height: 2,
+                format: String::from("raw/rgba8"),
+                data: remote_image.clone(),
+            })
+            .await
+            .expect("remote image injection should succeed");
+        assert_eq!(
+            handle.get_image(),
+            Some(ClipboardImage {
+                width: 2,
+                height: 2,
+                data: remote_image,
+            })
+        );
+        assert_eq!(handle.write_count(), 2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "remote image must not echo back to outgoing_tx"
+        );
+
+        // Local 2x2 RGBA8 image mutation emits exactly once
+        let local_image = vec![200u8; 16];
+        handle.set_image(ClipboardImage {
+            width: 2,
+            height: 2,
+            data: local_image.clone(),
+        });
+        let emitted_img = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("monitor should emit local image update")
+            .expect("channel should remain open");
+        assert_eq!(
+            emitted_img,
+            WireMessage::Channel(VirtualChannelMessage::Clipboard(ClipboardPayload::Image {
+                width: 2,
+                height: 2,
+                format: String::from("raw/rgba8"),
+                data: local_image,
+            }))
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "unchanged local image must not emit a duplicate"
+        );
+
+        // Stopping via watch channel terminates the JoinHandle cleanly
+        stop_tx.send(true).expect("stop_tx send should succeed");
+        tokio::time::timeout(Duration::from_millis(500), monitor)
+            .await
+            .expect("monitor should exit promptly after stop signal")
+            .expect("monitor task should not panic");
+    }
+
+    #[tokio::test]
+    async fn test_handle_remote_clipboard_rejects_invalid_image_and_propagates_backend_error() {
+        let handle = MemoryClipboardHandle::new();
+        let handler = ClipboardChannelHandler::with_backend(Box::new(handle.backend()));
+
+        let invalid_payloads = vec![
+            // width == 0
+            ClipboardPayload::Image {
+                width: 0,
+                height: 2,
+                format: String::from("raw/rgba8"),
+                data: Vec::new(),
+            },
+            // height == 0
+            ClipboardPayload::Image {
+                width: 2,
+                height: 0,
+                format: String::from("raw/rgba8"),
+                data: Vec::new(),
+            },
+            // wrong data.len() for 2x2 RGBA8 (expected 16, got 12)
+            ClipboardPayload::Image {
+                width: 2,
+                height: 2,
+                format: String::from("raw/rgba8"),
+                data: vec![0u8; 12],
+            },
+            // oversized image (2048x2048x4 = 16 MiB > MAX_CLIPBOARD_IMAGE_BYTES)
+            ClipboardPayload::Image {
+                width: 2048,
+                height: 2048,
+                format: String::from("raw/rgba8"),
+                data: vec![0u8; 2048 * 2048 * 4],
+            },
+        ];
+
+        for payload in invalid_payloads {
+            assert!(
+                handler.handle_remote_clipboard(payload).await.is_err(),
+                "invalid image payload should be rejected"
+            );
+            assert_eq!(handler.last_content().await, ClipboardContent::Empty);
+            assert_eq!(handle.write_count(), 0);
+        }
+
+        // Failing backend propagates errors without mutating last_content
+        let failing_handler =
+            ClipboardChannelHandler::with_backend(Box::new(FailingClipboardBackend));
+        assert!(
+            failing_handler
+                .handle_remote_clipboard(ClipboardPayload::Text(String::from("fail-text")))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            failing_handler.last_content().await,
+            ClipboardContent::Empty
+        );
+
+        assert!(
+            failing_handler
+                .handle_remote_clipboard(ClipboardPayload::Image {
+                    width: 1,
+                    height: 1,
+                    format: String::from("raw/rgba8"),
+                    data: vec![1, 2, 3, 4],
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            failing_handler.last_content().await,
+            ClipboardContent::Empty
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clipboard_monitor_does_not_hold_lock_across_backpressured_send() {
+        let handle = MemoryClipboardHandle::new();
+        let handler = ClipboardChannelHandler::with_backend(Box::new(handle.backend()))
+            .with_poll_interval(Duration::from_millis(10));
+
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(WireMessage::Channel(VirtualChannelMessage::Clipboard(
+            ClipboardPayload::Text(String::from("prefill")),
+        )))
+        .expect("1-slot channel should accept initial prefill");
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let monitor = handler.start_clipboard_monitor(tx, stop_rx);
+
+        // Trigger a local change so the monitor blocks on outgoing_tx.send(...).await
+        handle.set_text("backpressured-local");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // If the monitor held the state mutex across send().await, both calls below would deadlock
+        let last = tokio::time::timeout(Duration::from_millis(200), handler.last_content())
+            .await
+            .expect("last_content must not block while monitor send is backpressured");
+        assert_eq!(
+            last,
+            ClipboardContent::Text(String::from("backpressured-local"))
+        );
+
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            handler.handle_remote_clipboard(ClipboardPayload::Text(String::from(
+                "remote-while-backpressured",
+            ))),
+        )
+        .await
+        .expect("handle_remote_clipboard must not block while monitor send is backpressured")
+        .expect("handle_remote_clipboard should succeed");
+
+        // Drain channel and stop monitor cleanly
+        let _ = rx.recv().await;
+        stop_tx.send(true).expect("stop_tx send should succeed");
+        tokio::time::timeout(Duration::from_millis(500), monitor)
+            .await
+            .expect("monitor should exit cleanly")
+            .expect("monitor task should not panic");
     }
 }

@@ -21,6 +21,22 @@ impl VirtualChannelManager {
         }
     }
 
+    pub fn with_clipboard_backend(backend: Box<dyn ClipboardBackend>) -> Self {
+        Self {
+            clipboard_handler: ClipboardChannelHandler::with_backend(backend),
+        }
+    }
+
+    pub fn with_clipboard_handler(clipboard_handler: ClipboardChannelHandler) -> Self {
+        Self { clipboard_handler }
+    }
+
+    pub fn new_in_memory() -> Self {
+        Self {
+            clipboard_handler: ClipboardChannelHandler::new_in_memory(),
+        }
+    }
+
     /// Route incoming virtual channel messages to specialized handlers
     pub async fn route_channel_message(&self, msg: VirtualChannelMessage) -> Result<()> {
         match msg {
@@ -43,7 +59,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_route_channel_message_all_variants() {
-        let manager = VirtualChannelManager::new();
+        let manager = VirtualChannelManager::new_in_memory();
 
         // 1. VirtualChannelMessage::Clipboard (Text, Image, and Files payloads)
         manager
@@ -86,7 +102,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_route_channel_message_postcard_wire_roundtrip() {
-        let manager = VirtualChannelManager::new();
+        let manager = VirtualChannelManager::new_in_memory();
 
         let wire_frames = vec![
             WireMessage::Channel(VirtualChannelMessage::Clipboard(ClipboardPayload::Text(
