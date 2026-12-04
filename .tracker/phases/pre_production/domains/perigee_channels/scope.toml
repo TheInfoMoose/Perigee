@@ -34,6 +34,6 @@ created_at = "2026-12-03T02:43:53Z"
 [[items.tasks]]
 id = "TASK-0184"
 title = "Abstract ClipboardBackend (SystemClipboardBackend + MemoryClipboardBackend/MemoryClipboardHandle) for test isolation and fix ClipboardChannelHandler lock-across-await, cancellation, deterministic echo suppression, image bounds, and error propagation (BUG-0069, BUG-0077, FEAT-0006)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-04T12:28:17Z"
