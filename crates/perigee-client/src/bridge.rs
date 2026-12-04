@@ -176,7 +176,7 @@ impl QuicSessionBridge {
 
         // Task 3: Inbound QUIC unidirectional stream receiver loop (QuicConnectionManager -> ClientSessionPipeline)
         let conn_uni = connection.clone();
-        let inbound_tx_uni = inbound_tx;
+        let inbound_tx_uni = inbound_tx.clone();
         let running_uni = is_running.clone();
         let uni_handle = tokio::spawn(async move {
             while running_uni.load(Ordering::Relaxed) {
@@ -215,6 +215,53 @@ impl QuicSessionBridge {
             });
         });
 
+        // Task 5: Inbound QUIC bidirectional stream receiver loop (QuicConnectionManager -> ClientSessionPipeline)
+        let conn_bi = connection.clone();
+        let inbound_tx_bi = inbound_tx;
+        let running_bi = is_running.clone();
+        let bi_handle = tokio::spawn(async move {
+            while running_bi.load(Ordering::Relaxed) {
+                let accept_res = tokio::select! {
+                    _ = conn_bi.connection.closed() => break,
+                    res = conn_bi.connection.accept_bi() => res,
+                };
+                let (mut send_stream, mut recv_stream) = match accept_res {
+                    Ok(streams) => streams,
+                    Err(e) => {
+                        if running_bi.load(Ordering::Relaxed) {
+                            debug!(error = %e, "Inbound QUIC bidirectional stream loop ended");
+                        }
+                        break;
+                    }
+                };
+                let data = match recv_stream
+                    .read_to_end(perigee_protocol::MAX_WIRE_FRAME_BYTES + 4)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        debug!(error = %e, "Failed to read inbound QUIC bidirectional stream");
+                        continue;
+                    }
+                };
+                conn_bi
+                    .metrics
+                    .bytes_received
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                match perigee_protocol::decode_length_prefixed(&data) {
+                    Ok(msg) => {
+                        if inbound_tx_bi.send(msg).await.is_err() {
+                            break;
+                        }
+                        let _ = send_stream.finish();
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to decode inbound QUIC bidirectional stream message");
+                    }
+                }
+            }
+        });
+
         let bridge = Self {
             pipeline,
             connection,
@@ -224,6 +271,7 @@ impl QuicSessionBridge {
                 dgram_handle,
                 uni_handle,
                 close_handle,
+                bi_handle,
             ]),
             drained: AtomicBool::new(false),
             disconnect_lock: tokio::sync::Mutex::new(()),

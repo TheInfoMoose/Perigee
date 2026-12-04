@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -28,10 +28,10 @@ use perigee_common::ConnectionProfile;
 use perigee_net::{VpnInterfaceBinding, default_config_dir};
 use perigee_protocol::{
     ControlMessage, HandshakeMessage, InputEvent, PixelFormat, VideoCodec, VirtualChannelMessage,
-    WireMessage, decode_length_prefixed,
+    WireMessage,
 };
 use tokio::sync::{Mutex, mpsc, watch};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::{Message, VpnAdapterBinding};
 
@@ -226,6 +226,7 @@ pub struct UiSessionController {
     telemetry: Arc<StdMutex<HashMap<String, SessionTelemetrySnapshot>>>,
     runtime_holder: Arc<SessionRuntimeHolder>,
     config_dir: Option<PathBuf>,
+    use_in_memory_clipboard: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for UiSessionController {
@@ -251,7 +252,15 @@ impl UiSessionController {
             telemetry: Arc::new(StdMutex::new(HashMap::new())),
             runtime_holder: Arc::new(SessionRuntimeHolder::new()),
             config_dir: None,
+            use_in_memory_clipboard: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Configures whether newly established sessions use an isolated in-memory clipboard
+    /// backend instead of the live OS clipboard (used by tests to avoid mutating host pasteboards).
+    pub fn set_in_memory_clipboard(&self, enabled: bool) {
+        self.use_in_memory_clipboard
+            .store(enabled, Ordering::SeqCst);
     }
 
     /// Spawns a non-blocking [`Task::perform`] that connects the given [`ConnectionProfile`] over QUIC
@@ -378,7 +387,17 @@ impl UiSessionController {
             auth,
         };
 
-        let mut client = match perigee_client::connect(connect_options).await {
+        let connect_result = if self.use_in_memory_clipboard.load(Ordering::SeqCst) {
+            perigee_client::connect_with_channel_manager(
+                connect_options,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            )
+            .await
+        } else {
+            perigee_client::connect(connect_options).await
+        };
+
+        let mut client = match connect_result {
             Ok(session) => session,
             Err(err) => {
                 let status = format!("Failed: {err:#}");
@@ -404,12 +423,12 @@ impl UiSessionController {
         let (rtt_tx, mut rtt_rx) = mpsc::channel(16);
         let _ = connection.start_metrics_monitor(rtt_tx).await;
 
-        let channel_manager = Arc::new(VirtualChannelManager::new());
+        let channel_manager = Arc::clone(&bridge.pipeline.channel_manager);
 
         let latest_frame: Arc<Mutex<Option<DecodedFrameSurface>>> = Arc::new(Mutex::new(None));
         let latest_aligned_plane0: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let frames_presented = Arc::new(AtomicU64::new(0));
-        let channel_messages_routed = Arc::new(AtomicU64::new(0));
+        let channel_messages_routed = Arc::clone(&bridge.pipeline.channel_messages_routed);
 
         // Background Task 1: Video frame consumer & WGPU render pipeline validation/packing
         let render_for_video = Arc::clone(&render_pipeline);
@@ -457,43 +476,7 @@ impl UiSessionController {
             }
         });
 
-        // Background Task 2: Bidirectional QUIC stream listener for VirtualChannelManager
-        let conn_for_bi = Arc::clone(&connection);
-        let bridge_for_bi = Arc::clone(&bridge);
-        let vc_for_bi = Arc::clone(&channel_manager);
-        let vc_counter_for_bi = Arc::clone(&channel_messages_routed);
-        let telemetry_for_bi = Arc::clone(&self.telemetry);
-        let pid_for_bi = profile_id.clone();
-        tokio::spawn(async move {
-            while bridge_for_bi.is_active() {
-                let Ok((mut send_stream, mut recv_stream)) =
-                    conn_for_bi.connection.accept_bi().await
-                else {
-                    break;
-                };
-                let Ok(data) = recv_stream
-                    .read_to_end(perigee_protocol::MAX_WIRE_FRAME_BYTES + 4)
-                    .await
-                else {
-                    continue;
-                };
-                if let Ok(WireMessage::Channel(vc_msg)) = decode_length_prefixed(&data) {
-                    if let Err(err) = vc_for_bi.route_channel_message(vc_msg).await {
-                        warn!(error = %err, "Failed to route incoming VirtualChannelMessage");
-                    } else {
-                        let count = vc_counter_for_bi.fetch_add(1, Ordering::SeqCst) + 1;
-                        if let Ok(mut map) = telemetry_for_bi.lock()
-                            && let Some(entry) = map.get_mut(&pid_for_bi)
-                        {
-                            entry.channel_messages_routed = count;
-                        }
-                        let _ = send_stream.finish();
-                    }
-                }
-            }
-        });
-
-        // Background Task 3: RTT monitor updater
+        // Background Task 2: RTT monitor updater
         let telemetry_for_rtt = Arc::clone(&self.telemetry);
         let bridge_for_rtt = Arc::clone(&bridge);
         let pid_for_rtt = profile_id.clone();
@@ -918,17 +901,21 @@ mod tests {
             .expect("pin the loopback host key");
         let expected_cert_sha256 = listener.server_cert_sha256;
 
+        const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+        const DATAGRAM_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
         // 2. Spawn the simulated host server handling handshake, bandwidth telemetry, video stream, and bi-stream virtual channels
+        let (input_ack_tx, mut input_ack_rx) = tokio::sync::oneshot::channel();
         let server_handle = tokio::spawn(async move {
-            let server_conn = listener
-                .accept()
+            let server_conn = tokio::time::timeout(TEST_TIMEOUT, listener.accept())
                 .await
+                .expect("Timed out waiting for server accept")
                 .expect("Server failed to accept incoming UI client connection");
 
             // Step A: Receive ClientHello emitted by QuicSessionBridge / ClientSessionPipeline
-            let hello = server_conn
-                .recv_uni_message()
+            let hello = tokio::time::timeout(TEST_TIMEOUT, server_conn.recv_uni_message())
                 .await
+                .expect("Timed out waiting for ClientHello")
                 .expect("Server failed to receive ClientHello");
             assert!(matches!(
                 hello,
@@ -936,28 +923,39 @@ mod tests {
             ));
 
             // Step B: Send AuthResponse { success: true } to transition client session to Active
-            server_conn
-                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::AuthResponse {
-                    success: true,
-                    session_token: Some(String::from("ui-loopback-session-token")),
-                    error_message: None,
-                }))
-                .await
-                .expect("Server failed to send AuthResponse");
+            tokio::time::timeout(
+                TEST_TIMEOUT,
+                server_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(String::from("ui-loopback-session-token")),
+                        error_message: None,
+                    },
+                )),
+            )
+            .await
+            .expect("Timed out sending AuthResponse")
+            .expect("Server failed to send AuthResponse");
 
             // Step C: Send BandwidthEstimate with RTT = 3.75 ms
-            server_conn
-                .send_uni_message(&WireMessage::Control(ControlMessage::BandwidthEstimate {
-                    bytes_per_sec: 80_000_000,
-                    rtt_ms: 3.75,
-                    jitter_ms: 0.25,
-                }))
-                .await
-                .expect("Server failed to send BandwidthEstimate");
+            tokio::time::timeout(
+                TEST_TIMEOUT,
+                server_conn.send_uni_message(&WireMessage::Control(
+                    ControlMessage::BandwidthEstimate {
+                        bytes_per_sec: 80_000_000,
+                        rtt_ms: 3.75,
+                        jitter_ms: 0.25,
+                    },
+                )),
+            )
+            .await
+            .expect("Timed out sending BandwidthEstimate")
+            .expect("Server failed to send BandwidthEstimate");
 
             // Step D: Send a 64x64 BGRA8 keyframe (64 * 64 * 4 = 16384 bytes) over uni stream
-            server_conn
-                .send_uni_message(&WireMessage::Video(VideoFrameMessage {
+            tokio::time::timeout(
+                TEST_TIMEOUT,
+                server_conn.send_uni_message(&WireMessage::Video(VideoFrameMessage {
                     frame_id: 1,
                     monitor_id: 1,
                     timestamp_us: 16_666,
@@ -968,14 +966,16 @@ mod tests {
                     stride: 64 * 4,
                     format: PixelFormat::Bgra8,
                     payload: vec![0xCC; 64 * 64 * 4],
-                }))
-                .await
-                .expect("Server failed to send VideoFrame #1");
+                })),
+            )
+            .await
+            .expect("Timed out sending VideoFrame #1")
+            .expect("Server failed to send VideoFrame #1");
 
             // Step E: Receive FrameAck #1 over QUIC datagram
-            let ack_dgram = server_conn
-                .recv_datagram()
+            let ack_dgram = tokio::time::timeout(TEST_TIMEOUT, server_conn.recv_datagram())
                 .await
+                .expect("Timed out waiting for FrameAck #1 datagram")
                 .expect("Server failed to receive FrameAck #1 datagram");
             assert!(matches!(
                 ack_dgram,
@@ -983,22 +983,27 @@ mod tests {
             ));
 
             // Step F: Send a VirtualChannelMessage::Clipboard over a bidirectional QUIC stream
-            let (mut bi_send, _bi_recv) = server_conn
-                .open_bidirectional_stream()
-                .await
-                .expect("Server failed to open bidirectional stream");
+            let (mut bi_send, _bi_recv) =
+                tokio::time::timeout(TEST_TIMEOUT, server_conn.open_bidirectional_stream())
+                    .await
+                    .expect("Timed out opening bidirectional stream")
+                    .expect("Server failed to open bidirectional stream");
             let vc_wire = WireMessage::Channel(VirtualChannelMessage::Clipboard(
                 ClipboardPayload::Text(String::from("ui-session-clipboard-sync")),
             ));
             let framed_vc = encode_length_prefixed(&vc_wire).unwrap();
-            bi_send.write_all(&framed_vc).await.unwrap();
+            tokio::time::timeout(TEST_TIMEOUT, bi_send.write_all(&framed_vc))
+                .await
+                .expect("Timed out writing clipboard bi-stream")
+                .unwrap();
             bi_send.finish().unwrap();
 
             // Step G: Receive peripheral mouse click input over QUIC datagram
-            let input_dgram = server_conn
-                .recv_datagram()
+            let input_dgram = tokio::time::timeout(TEST_TIMEOUT, server_conn.recv_datagram())
                 .await
+                .expect("Timed out waiting for InputEvent datagram")
                 .expect("Server failed to receive InputEvent datagram");
+            let _ = input_ack_tx.send(());
 
             (listener, server_conn, input_dgram)
         });
@@ -1025,6 +1030,7 @@ mod tests {
 
         // 4. Trigger Message::ConnectSession and execute the returned Task::perform future
         app.session_controller.set_config_dir(config_dir.clone());
+        app.session_controller.set_in_memory_clipboard(true);
         let connect_task = app.update(Message::ConnectSession(profile_id.clone()));
         assert_eq!(
             app.session_status(&profile_id),
@@ -1035,8 +1041,9 @@ mod tests {
         assert_eq!(futures.len(), 1, "Expected 1 async Task::perform future");
 
         for fut in futures {
-            let status_msg = fut
+            let status_msg = tokio::time::timeout(TEST_TIMEOUT, fut)
                 .await
+                .expect("Timed out awaiting ConnectSession Task::perform future")
                 .expect("Task::perform future must yield a Message");
             assert!(matches!(
                 &status_msg,
@@ -1118,19 +1125,34 @@ mod tests {
             ClipboardContent::Text(String::from("ui-session-clipboard-sync"))
         );
 
-        // 7. Send peripheral input from ActiveUiSession over QuicSessionBridge datagram channel
-        active_session
-            .send_input(InputEvent::MouseButton {
-                button: MouseButtonCode::Left,
-                state: ElementState::Pressed,
-                x: 32.0,
-                y: 32.0,
-            })
-            .await
-            .expect("Failed to send peripheral input event");
+        // 7. Send peripheral input from ActiveUiSession over QuicSessionBridge datagram channel,
+        //    retrying periodically until received by server_handle so a dropped loopback UDP
+        //    packet cannot stall the test.
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut interval = tokio::time::interval(DATAGRAM_RETRY_INTERVAL);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut input_ack_rx => break,
+                    _ = interval.tick() => {
+                        active_session
+                            .send_input(InputEvent::MouseButton {
+                                button: MouseButtonCode::Left,
+                                state: ElementState::Pressed,
+                                x: 32.0,
+                                y: 32.0,
+                            })
+                            .await
+                            .expect("Failed to send peripheral input event");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Timed out waiting for server to receive InputEvent datagram");
 
         let (_listener, _server_conn, received_input) =
-            tokio::time::timeout(Duration::from_secs(5), server_handle)
+            tokio::time::timeout(TEST_TIMEOUT, server_handle)
                 .await
                 .expect("Server task timed out")
                 .expect("Server task panicked");

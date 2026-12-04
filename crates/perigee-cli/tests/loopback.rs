@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use perigee_cli::{ClientPairArgs, ConnectArgs, client_auth_for, run_client_pair};
-use perigee_client::{ConnectOptions, SessionState, connect};
+use perigee_client::{
+    ClipboardChannelHandler, ClipboardImage, ConnectOptions, MemoryClipboardHandle, SessionState,
+    VirtualChannelManager, connect_with_channel_manager,
+};
 use perigee_host::{HostCodec, HostOptions, MediaMode, bind_host, run_host};
 use perigee_net::{
     ClientAuth, IDENTITY_FILE_NAME, NODE_KEY_LEN, NodeIdentity, PairingWindow,
@@ -65,7 +68,10 @@ async fn test_real_host_and_client_full_lifecycle() {
     // b. Connect first client session and confirm Active state and daemon session count == 1.
     let mut session = tokio::time::timeout(
         Duration::from_secs(5),
-        connect(trusted_options(&addr, &client, host_key)),
+        connect_with_channel_manager(
+            trusted_options(&addr, &client, host_key),
+            Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
     )
     .await
     .expect("connect timed out")
@@ -131,7 +137,10 @@ async fn test_real_host_and_client_full_lifecycle() {
     // f. Reconnect a second session to the same host address -> Active, count back to 1.
     let mut session2 = tokio::time::timeout(
         Duration::from_secs(5),
-        connect(trusted_options(&addr, &client, host_key)),
+        connect_with_channel_manager(
+            trusted_options(&addr, &client, host_key),
+            Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
     )
     .await
     .expect("second connect timed out")
@@ -252,7 +261,10 @@ async fn test_pairing_then_connect() {
     let auth = client_auth_for(&connect_args).expect("auth from the pins pairing wrote");
     let session = tokio::time::timeout(
         Duration::from_secs(5),
-        connect(ConnectOptions::new(addr.to_string(), auth)),
+        connect_with_channel_manager(
+            ConnectOptions::new(addr.to_string(), auth),
+            Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
     )
     .await
     .expect("connect timed out")
@@ -305,7 +317,10 @@ async fn test_real_host_and_client_av1_roundtrip() {
 
     let mut session = tokio::time::timeout(
         Duration::from_secs(5),
-        connect(trusted_options(&addr, &client, host_key)),
+        connect_with_channel_manager(
+            trusted_options(&addr, &client, host_key),
+            Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
     )
     .await
     .expect("connect timed out")
@@ -334,6 +349,238 @@ async fn test_real_host_and_client_av1_roundtrip() {
         .await
         .expect("session.disconnect timed out");
     assert!(session.bridge.tasks_finished());
+
+    let _ = shutdown_tx.send(());
+    let host_result = tokio::time::timeout(Duration::from_secs(5), host_task)
+        .await
+        .expect("run_host timed out on shutdown")
+        .expect("run_host task panicked");
+    assert!(host_result.is_ok());
+    assert_eq!(daemon.active_session_count().await, 0);
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[tokio::test]
+async fn test_real_host_and_client_bidirectional_clipboard_sync() {
+    let config_dir =
+        std::env::temp_dir().join(format!("perigee-loopback-clipboard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config_dir);
+    let client = Arc::new(NodeIdentity::generate().expect("client identity"));
+    TrustedKeys::load(config_dir.join(TRUSTED_CLIENTS_FILE_NAME))
+        .expect("load trust file")
+        .add(client.public_key(), "loopback-clipboard-client")
+        .expect("trust the loopback client");
+
+    let host_opts = HostOptions {
+        bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+        config_dir: Some(config_dir.clone()),
+        media: MediaMode::StandIn,
+        ..Default::default()
+    };
+    let (daemon, listener) = bind_host(&host_opts).expect("bind_host should succeed");
+    let addr = listener
+        .local_addr()
+        .expect("listener.local_addr should succeed");
+    let host_key = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))
+        .expect("host identity")
+        .public_key();
+
+    let host_clip = MemoryClipboardHandle::new();
+    let host_clip_factory = host_clip.clone();
+    daemon.set_channel_manager_factory(move || {
+        let handler = ClipboardChannelHandler::with_backend(Box::new(host_clip_factory.backend()))
+            .with_poll_interval(Duration::from_millis(20));
+        Arc::new(VirtualChannelManager::with_clipboard_handler(handler))
+    });
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_for_host = daemon.clone();
+    let host_task = tokio::spawn(async move {
+        run_host(daemon_for_host, listener, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // 1. Connect real client with an isolated in-memory clipboard backend (20 ms poll interval).
+    let client_clip = MemoryClipboardHandle::new();
+    let client_handler = ClipboardChannelHandler::with_backend(Box::new(client_clip.backend()))
+        .with_poll_interval(Duration::from_millis(20));
+    let client_vcm = Arc::new(VirtualChannelManager::with_clipboard_handler(
+        client_handler,
+    ));
+
+    let session = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_with_channel_manager(trusted_options(&addr, &client, host_key), client_vcm),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect should succeed");
+
+    assert_eq!(session.state(), SessionState::Active);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.active_session_count().await != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for active_session_count == 1");
+
+    // 2. Client -> host text sync with zero echo.
+    client_clip.set_text("hello-from-client");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while host_clip.get_text().as_deref() != Some("hello-from-client") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for client -> host clipboard text sync");
+    assert_eq!(host_clip.get_text().as_deref(), Some("hello-from-client"));
+    assert_eq!(host_clip.write_count(), 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        client_clip.write_count(),
+        0,
+        "client -> host text update must not echo back to client"
+    );
+
+    // 3. Host -> client text sync with zero echo.
+    host_clip.set_text("hello-from-host");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client_clip.get_text().as_deref() != Some("hello-from-host") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for host -> client clipboard text sync");
+    assert_eq!(client_clip.get_text().as_deref(), Some("hello-from-host"));
+    assert_eq!(client_clip.write_count(), 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        host_clip.write_count(),
+        1,
+        "host -> client text update must not echo back to host"
+    );
+
+    // 4. Host -> client RGBA8 image sync with zero echo.
+    let expected_image = ClipboardImage {
+        width: 2,
+        height: 2,
+        data: vec![0x5A; 16],
+    };
+    host_clip.set_image(expected_image.clone());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client_clip.get_image().as_ref() != Some(&expected_image) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for host -> client clipboard RGBA8 image sync");
+    assert_eq!(client_clip.get_image(), Some(expected_image));
+    assert_eq!(client_clip.write_count(), 2);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        host_clip.write_count(),
+        1,
+        "host -> client image update must not echo back to host"
+    );
+
+    // 5. Disconnect cleanly and confirm all bridge/pipeline tasks and host session drained.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session.disconnect("clipboard test done"),
+    )
+    .await
+    .expect("session.disconnect timed out");
+    assert!(session.bridge.tasks_finished());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.active_session_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for active_session_count == 0 after disconnect");
+    assert_eq!(daemon.active_session_count().await, 0);
+
+    // 6. Connect a second session with enable_clipboard = false and fresh MemoryClipboardHandles:
+    //    verify neither side syncs over 100 ms.
+    let host_clip_disabled = MemoryClipboardHandle::new();
+    let host_clip_disabled_factory = host_clip_disabled.clone();
+    daemon.set_channel_manager_factory(move || {
+        let handler =
+            ClipboardChannelHandler::with_backend(Box::new(host_clip_disabled_factory.backend()))
+                .with_poll_interval(Duration::from_millis(20));
+        Arc::new(VirtualChannelManager::with_clipboard_handler(handler))
+    });
+
+    let client_clip_disabled = MemoryClipboardHandle::new();
+    let client_handler_disabled =
+        ClipboardChannelHandler::with_backend(Box::new(client_clip_disabled.backend()))
+            .with_poll_interval(Duration::from_millis(20));
+    let client_vcm_disabled = Arc::new(VirtualChannelManager::with_clipboard_handler(
+        client_handler_disabled,
+    ));
+
+    let mut disabled_opts = trusted_options(&addr, &client, host_key);
+    disabled_opts.session.enable_clipboard = false;
+
+    let session_disabled = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_with_channel_manager(disabled_opts, client_vcm_disabled),
+    )
+    .await
+    .expect("second connect timed out")
+    .expect("second connect should succeed");
+    assert_eq!(session_disabled.state(), SessionState::Active);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.active_session_count().await != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for active_session_count == 1 for disabled session");
+
+    client_clip_disabled.set_text("client-disabled-text");
+    host_clip_disabled.set_text("host-disabled-text");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        host_clip_disabled.get_text().as_deref(),
+        Some("host-disabled-text")
+    );
+    assert_eq!(
+        host_clip_disabled.write_count(),
+        0,
+        "client must not push clipboard updates when enable_clipboard is false"
+    );
+    assert_eq!(
+        client_clip_disabled.get_text().as_deref(),
+        Some("client-disabled-text")
+    );
+    assert_eq!(
+        client_clip_disabled.write_count(),
+        0,
+        "client must not apply remote clipboard updates when enable_clipboard is false"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session_disabled.disconnect("clipboard disabled test done"),
+    )
+    .await
+    .expect("session_disabled.disconnect timed out");
+    assert!(session_disabled.bridge.tasks_finished());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.active_session_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for active_session_count == 0 after second disconnect");
 
     let _ = shutdown_tx.send(());
     let host_result = tokio::time::timeout(Duration::from_secs(5), host_task)
