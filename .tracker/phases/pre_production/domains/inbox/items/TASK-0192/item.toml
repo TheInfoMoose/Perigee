@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0192"
 type = "task"
 title = "Make outbound WireMessage::Channel encode errors non-fatal in perigee-host and perigee-client outbound pumps, and seed host local clipboard before starting monitor (BUG-0078, BUG-0081)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-06T01:27:20Z"
-updated_at = "2026-12-06T01:27:20Z"
+updated_at = "2026-12-06T01:44:11Z"
 source_ref = "STEP 13BD"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0192@2026-12-06T01:41:04Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-06"
+commit = "af90777"
+summary = "STEP 13BD: Make outbound `WireMessage::Channel` encode errors non-fatal in host/client pumps and seed host clipboard (`BUG-0078`, `BUG-0081`) (phased check PASS)"
