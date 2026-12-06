@@ -10,12 +10,16 @@ use perigee_client::{
     ClipboardChannelHandler, ClipboardImage, ConnectOptions, MemoryClipboardHandle, SessionState,
     VirtualChannelManager, connect_with_channel_manager,
 };
-use perigee_host::{HostCodec, HostOptions, MediaMode, bind_host, run_host};
+#[cfg(target_os = "linux")]
+use perigee_host::HostCodec;
+use perigee_host::{HostOptions, MediaMode, bind_host, run_host};
 use perigee_net::{
     ClientAuth, IDENTITY_FILE_NAME, NODE_KEY_LEN, NodeIdentity, PairingWindow,
     TRUSTED_CLIENTS_FILE_NAME, TrustedKeys,
 };
-use perigee_protocol::{InputEvent, PixelFormat};
+use perigee_protocol::InputEvent;
+#[cfg(target_os = "linux")]
+use perigee_protocol::PixelFormat;
 use tokio::sync::oneshot;
 
 fn trusted_options(
@@ -280,6 +284,7 @@ async fn test_pairing_then_connect() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_real_host_and_client_av1_roundtrip() {
     let config_dir =

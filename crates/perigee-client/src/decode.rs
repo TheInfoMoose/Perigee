@@ -1,24 +1,39 @@
 //! Client video decoders, including GStreamer-backed AV1 decoding (`vaav1dec` hardware VA-API
 //! preferred, `av1dec` software fallback) and zero-overhead `RawBgra` passthrough.
 
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "linux")]
+use anyhow::{Context, anyhow};
+use anyhow::{Result, bail};
+#[cfg(target_os = "linux")]
 use gstreamer as gst;
+#[cfg(target_os = "linux")]
 use gstreamer::prelude::*;
+#[cfg(target_os = "linux")]
 use gstreamer_app as gst_app;
+#[cfg(target_os = "linux")]
 use gstreamer_video as gst_video;
+#[cfg(target_os = "linux")]
 use gstreamer_video::VideoFrameExt;
-use perigee_protocol::{PixelFormat, VideoCodec, VideoFrameMessage};
+#[cfg(target_os = "linux")]
+use perigee_protocol::PixelFormat;
+use perigee_protocol::{VideoCodec, VideoFrameMessage};
+#[cfg(target_os = "linux")]
 use tracing::{debug, info, warn};
 
 use crate::render::DecodedFrameSurface;
 
+#[cfg(target_os = "linux")]
 const PULL_SAMPLE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(2);
+#[cfg(target_os = "linux")]
 const APPSINK_MAX_BUFFERS: u32 = 2;
 
+#[cfg(target_os = "linux")]
 static GST_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn ensure_gst_init() -> Result<()> {
     match GST_INIT.get_or_init(|| gst::init().map_err(|err| err.to_string())) {
         Ok(()) => Ok(()),
@@ -31,12 +46,14 @@ pub trait VideoDecoder: Send {
     fn decode(&mut self, frame: &VideoFrameMessage) -> Result<DecodedFrameSurface>;
 }
 
+#[cfg(target_os = "linux")]
 struct ActiveDecoderPipeline {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
     appsink: gst_app::AppSink,
 }
 
+#[cfg(target_os = "linux")]
 impl ActiveDecoderPipeline {
     fn shutdown(&self) {
         if let Err(err) = self.appsrc.end_of_stream() {
@@ -54,11 +71,13 @@ impl ActiveDecoderPipeline {
     }
 }
 
+#[cfg(target_os = "linux")]
 enum DecodeError {
     Pipeline(anyhow::Error),
     TimeoutOrInput(anyhow::Error),
 }
 
+#[cfg(target_os = "linux")]
 impl DecodeError {
     fn is_pipeline_error(&self) -> bool {
         matches!(self, Self::Pipeline(_))
@@ -77,6 +96,7 @@ impl DecodeError {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn should_fallback_to_software(
     element_name: &str,
     has_decoded_frame: bool,
@@ -88,12 +108,14 @@ fn should_fallback_to_software(
 
 /// Live AV1 decoder backed by GStreamer (`vaav1dec` hardware VA-API when available and enabled,
 /// with automatic software fallback to `av1dec`).
+#[cfg(target_os = "linux")]
 pub struct GstreamerAv1Decoder {
     element_name: &'static str,
     active: Option<ActiveDecoderPipeline>,
     has_decoded_frame: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl GstreamerAv1Decoder {
     /// Creates a new GStreamer AV1 decoder, initializing GStreamer and building the decode pipeline.
     pub fn new(prefer_hardware: bool) -> Result<Self> {
@@ -301,6 +323,7 @@ impl GstreamerAv1Decoder {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn extract_rgba_surface(
     frame: &VideoFrameMessage,
     sample: &gst::Sample,
@@ -379,12 +402,14 @@ fn extract_rgba_surface(
     })
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for GstreamerAv1Decoder {
     fn drop(&mut self) {
         self.tear_down_pipeline();
     }
 }
 
+#[cfg(target_os = "linux")]
 impl VideoDecoder for GstreamerAv1Decoder {
     fn decode(&mut self, frame: &VideoFrameMessage) -> Result<DecodedFrameSurface> {
         if frame.codec != VideoCodec::AV1 {
@@ -421,9 +446,11 @@ impl VideoDecoder for GstreamerAv1Decoder {
 }
 
 /// Client-side multi-codec decoder that passes `VideoCodec::RawBgra` frames through without
-/// GStreamer overhead and lazily initializes [`GstreamerAv1Decoder`] on the first `VideoCodec::AV1` frame.
+/// GStreamer overhead and lazily initializes the AV1 decoder on the first `VideoCodec::AV1` frame
+/// (Linux GStreamer backend).
 #[derive(Default)]
 pub struct ClientVideoDecoder {
+    #[cfg(target_os = "linux")]
     av1_decoder: Option<GstreamerAv1Decoder>,
 }
 
@@ -445,6 +472,7 @@ impl VideoDecoder for ClientVideoDecoder {
                 data: frame.payload.clone(),
                 timestamp_us: frame.timestamp_us,
             }),
+            #[cfg(target_os = "linux")]
             VideoCodec::AV1 => {
                 if self.av1_decoder.is_none() {
                     self.av1_decoder = Some(GstreamerAv1Decoder::new(true)?);
@@ -454,6 +482,12 @@ impl VideoDecoder for ClientVideoDecoder {
                     .as_mut()
                     .ok_or_else(|| anyhow!("AV1 decoder was not initialized"))?;
                 decoder.decode(frame)
+            }
+            #[cfg(not(target_os = "linux"))]
+            VideoCodec::AV1 => {
+                bail!(
+                    "AV1 decoding via GStreamer is only available on Linux until native macOS/Windows decoders are implemented"
+                )
             }
             VideoCodec::H265 | VideoCodec::H264 => {
                 bail!(
@@ -465,6 +499,7 @@ impl VideoDecoder for ClientVideoDecoder {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn poll_bus_error(pipeline: &gst::Pipeline) -> Option<String> {
     let bus = pipeline.bus()?;
     while let Some(msg) = bus.pop() {
@@ -477,8 +512,11 @@ fn poll_bus_error(pipeline: &gst::Pipeline) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use perigee_protocol::PixelFormat;
+
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_gstreamer_av1_decoder_rejects_empty_and_wrong_codec() {
         let mut decoder =
@@ -556,6 +594,87 @@ mod tests {
     }
 
     #[test]
+    fn test_client_video_decoder_raw_bgra_and_unsupported_codecs() {
+        let mut decoder = ClientVideoDecoder::new();
+
+        let raw_payload = vec![0x3C; 4 * 4 * 4];
+        let raw_frame = VideoFrameMessage {
+            frame_id: 42,
+            monitor_id: 1,
+            timestamp_us: 16_666,
+            codec: VideoCodec::RawBgra,
+            is_keyframe: true,
+            width: 4,
+            height: 4,
+            stride: 16,
+            format: PixelFormat::Bgra8,
+            payload: raw_payload.clone(),
+        };
+        let surface = decoder
+            .decode(&raw_frame)
+            .expect("4x4 RawBgra frame should pass through");
+        assert_eq!(surface.frame_index, 42);
+        assert_eq!(surface.width, 4);
+        assert_eq!(surface.height, 4);
+        assert_eq!(surface.format, PixelFormat::Bgra8);
+        assert_eq!(surface.data, raw_payload);
+        assert_eq!(surface.timestamp_us, 16_666);
+
+        let h264_frame = VideoFrameMessage {
+            frame_id: 43,
+            monitor_id: 1,
+            timestamp_us: 33_333,
+            codec: VideoCodec::H264,
+            is_keyframe: true,
+            width: 64,
+            height: 64,
+            stride: 64,
+            format: PixelFormat::NV12,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x67],
+        };
+        assert!(decoder.decode(&h264_frame).is_err());
+
+        let h265_frame = VideoFrameMessage {
+            frame_id: 44,
+            monitor_id: 1,
+            timestamp_us: 50_000,
+            codec: VideoCodec::H265,
+            is_keyframe: true,
+            width: 64,
+            height: 64,
+            stride: 64,
+            format: PixelFormat::NV12,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x40],
+        };
+        assert!(decoder.decode(&h265_frame).is_err());
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let av1_frame = VideoFrameMessage {
+                frame_id: 45,
+                monitor_id: 1,
+                timestamp_us: 66_666,
+                codec: VideoCodec::AV1,
+                is_keyframe: true,
+                width: 64,
+                height: 64,
+                stride: 64,
+                format: PixelFormat::NV12,
+                payload: vec![0x12, 0x00, 0x0A],
+            };
+            let err = decoder
+                .decode(&av1_frame)
+                .expect_err("AV1 decoding should fail on non-Linux platforms");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Linux") && msg.contains("GStreamer"),
+                "unexpected AV1 error message: {msg}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_should_fallback_to_software_preserves_vaav1dec_on_corrupt_or_orphaned_frames() {
         assert!(should_fallback_to_software("vaav1dec", false, true, true));
         assert!(!should_fallback_to_software("vaav1dec", false, true, false));
@@ -564,6 +683,7 @@ mod tests {
         assert!(!should_fallback_to_software("av1dec", false, true, true));
     }
 
+    #[cfg(target_os = "linux")]
     fn encode_synthetic_av1_keyframe(width: u32, height: u32) -> Vec<u8> {
         ensure_gst_init().expect("GStreamer should initialize for test AV1 encode");
 
@@ -716,6 +836,7 @@ mod tests {
         payload
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_gstreamer_av1_decoder_decode_fallback_gating() {
         let payload = encode_synthetic_av1_keyframe(64, 64);
