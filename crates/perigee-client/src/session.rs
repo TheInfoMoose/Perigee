@@ -18,7 +18,7 @@ pub use perigee_channels::{
 };
 use perigee_protocol::{
     AudioCodec, ControlMessage, ElementState, HandshakeMessage, InputEvent, KeyModifiers,
-    MouseButtonCode, VideoCodec, WireMessage,
+    MouseButtonCode, VideoCodec, VirtualChannelMessage, WireMessage,
 };
 
 use crate::audio::ClientAudioBuffer;
@@ -27,6 +27,9 @@ use crate::render::DecodedFrameSurface;
 
 /// Upper bound on frame IDs listed in one `LossReport`; a larger gap still forces a keyframe.
 pub const MAX_LOSS_REPORT_FRAMES: usize = 64;
+
+/// Bounded capacity of the queue decoupling inbound virtual-channel routing from `demux_loop`.
+const INBOUND_CHANNEL_QUEUE_CAPACITY: usize = 16;
 
 /// Session configuration options supplied during viewer initialization.
 #[derive(Debug, Clone)]
@@ -92,7 +95,7 @@ struct DemuxContext {
     enable_audio: bool,
     enable_clipboard: bool,
     channel_manager: Arc<VirtualChannelManager>,
-    channel_messages_routed: Arc<AtomicU64>,
+    inbound_channel_tx: Option<mpsc::Sender<VirtualChannelMessage>>,
     state_tx: watch::Sender<SessionState>,
 }
 
@@ -153,6 +156,53 @@ impl ClientSessionPipeline {
         let audio_buffer = Arc::new(Mutex::new(ClientAudioBuffer::default()));
         let channel_messages_routed = Arc::new(AtomicU64::new(0));
 
+        // Optional inbound virtual-channel worker decoupling blocking clipboard I/O from demux_loop
+        let (inbound_channel_tx, inbound_channel_handle) = if config.enable_clipboard {
+            let (tx, mut rx) =
+                mpsc::channel::<VirtualChannelMessage>(INBOUND_CHANNEL_QUEUE_CAPACITY);
+            let mut state_inbound_rx = state_rx.clone();
+            let channel_manager_inbound = channel_manager.clone();
+            let routed_counter = channel_messages_routed.clone();
+            let handle = tokio::spawn(async move {
+                let wait_terminated = async {
+                    loop {
+                        if matches!(
+                            *state_inbound_rx.borrow_and_update(),
+                            SessionState::Terminated { .. }
+                        ) {
+                            break;
+                        }
+                        if state_inbound_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let route_messages = async {
+                    while let Some(vc_msg) = rx.recv().await {
+                        match channel_manager_inbound.route_channel_message(vc_msg).await {
+                            Ok(()) => {
+                                routed_counter.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    error = %e,
+                                    "Failed to route incoming virtual channel message"
+                                );
+                            }
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = wait_terminated => {}
+                    _ = route_messages => {}
+                }
+            });
+            (Some(tx), Some(handle))
+        } else {
+            (None, None)
+        };
+
         // Task 1: Demux incoming wire messages from transport
         let demux_ctx = DemuxContext {
             video_tx: video_tx.clone(),
@@ -162,7 +212,7 @@ impl ClientSessionPipeline {
             enable_audio: config.enable_audio,
             enable_clipboard: config.enable_clipboard,
             channel_manager: channel_manager.clone(),
-            channel_messages_routed: channel_messages_routed.clone(),
+            inbound_channel_tx,
             state_tx: state_tx.clone(),
         };
         let demux_handle = tokio::spawn(async move {
@@ -233,6 +283,9 @@ impl ClientSessionPipeline {
         });
 
         let mut tasks = vec![demux_handle, input_handle, hello_handle];
+        if let Some(handle) = inbound_channel_handle {
+            tasks.push(handle);
+        }
 
         // Task 4 (optional): Local clipboard monitor lifecycle gated on Active -> Terminated
         if config.enable_clipboard {
@@ -320,7 +373,7 @@ impl ClientSessionPipeline {
             enable_audio,
             enable_clipboard,
             channel_manager,
-            channel_messages_routed,
+            inbound_channel_tx,
             state_tx,
         } = ctx;
         let mut frame_count = 0u64;
@@ -350,6 +403,12 @@ impl ClientSessionPipeline {
                         info!(?h, "Handshake update received");
                         match h {
                             HandshakeMessage::AuthResponse { success: true, .. } => {
+                                if enable_clipboard {
+                                    channel_manager
+                                        .clipboard_handler
+                                        .seed_local_clipboard()
+                                        .await;
+                                }
                                 let _ = state_tx.send(SessionState::Active);
                             }
                             HandshakeMessage::AuthResponse {
@@ -502,22 +561,30 @@ impl ClientSessionPipeline {
                         _ => {}
                     },
                     WireMessage::Channel(vc_msg) => {
-                        if enable_clipboard {
-                            match channel_manager.route_channel_message(vc_msg).await {
-                                Ok(()) => {
-                                    channel_messages_routed.fetch_add(1, Ordering::SeqCst);
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        error = %e,
-                                        "Failed to route incoming virtual channel message"
-                                    );
-                                }
-                            }
-                        } else {
+                        if !enable_clipboard {
                             debug!(
                                 "Ignoring virtual channel message because clipboard sync is disabled"
                             );
+                        } else if !matches!(*state_tx.borrow(), SessionState::Active) {
+                            debug!(
+                                state = ?*state_tx.borrow(),
+                                "Ignoring premature virtual channel message before SessionState::Active"
+                            );
+                        } else if let Some(tx) = inbound_channel_tx.as_ref() {
+                            match tx.try_send(vc_msg) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    warn!(
+                                        capacity = INBOUND_CHANNEL_QUEUE_CAPACITY,
+                                        "Inbound virtual channel queue full; dropping message to avoid stalling demux_loop"
+                                    );
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    debug!(
+                                        "Inbound virtual channel worker closed; dropping virtual channel message"
+                                    );
+                                }
+                            }
                         }
                     }
                     WireMessage::Input(_) => {}
@@ -616,9 +683,7 @@ pub fn get_platform_client_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perigee_protocol::{
-        ClipboardPayload, PixelFormat, VideoFrameMessage, VirtualChannelMessage,
-    };
+    use perigee_protocol::{ClipboardPayload, PixelFormat, VideoFrameMessage};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1141,8 +1206,15 @@ mod tests {
                 WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
             ));
 
-            // Mutate clipboard before AuthResponse: monitor must not emit before Active.
+            // Mutate clipboard before AuthResponse: monitor must not emit before Active,
+            // and premature inbound channel messages before Active must be ignored.
             handle.set_text("before-active");
+            host_to_client_tx
+                .send(WireMessage::Channel(VirtualChannelMessage::Clipboard(
+                    ClipboardPayload::Text(String::from("premature-from-host")),
+                )))
+                .await
+                .unwrap();
             assert!(
                 tokio::time::timeout(Duration::from_millis(80), client_to_host_rx.recv())
                     .await
@@ -1166,15 +1238,16 @@ mod tests {
             })
             .await;
 
-            // Existing local clipboard content is emitted once Active.
-            let initial_clip = with_timeout("initial local clipboard", client_to_host_rx.recv())
-                .await
-                .unwrap();
-            assert_eq!(
-                initial_clip,
-                WireMessage::Channel(VirtualChannelMessage::Clipboard(ClipboardPayload::Text(
-                    String::from("before-active")
-                )))
+            // Premature inbound clipboard message sent before AuthResponse was ignored.
+            assert_eq!(handle.get_text(), Some(String::from("before-active")));
+            assert_eq!(pipeline.channel_messages_routed(), 0);
+
+            // Pre-existing local clipboard content was seeded before Active and must NOT be emitted.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), client_to_host_rx.recv())
+                    .await
+                    .is_err(),
+                "pre-existing local clipboard must be seeded and not emitted upon SessionState::Active"
             );
 
             // Subsequent local text update emits WireMessage::Channel(Clipboard(Text(...))).
@@ -1321,5 +1394,156 @@ mod tests {
             .await
             .expect("pipeline tasks should finish within 1s after Terminated");
         }
+    }
+
+    struct SlowClipboardBackend {
+        delay: Duration,
+        text: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl ClipboardBackend for SlowClipboardBackend {
+        fn get_text(&mut self) -> Result<Option<String>> {
+            Ok(self.text.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
+
+        fn set_text(&mut self, text: String) -> Result<()> {
+            std::thread::sleep(self.delay);
+            *self.text.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+            Ok(())
+        }
+
+        fn get_image(&mut self) -> Result<Option<ClipboardImage>> {
+            Ok(None)
+        }
+
+        fn set_image(&mut self, _image: ClipboardImage) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_demux_loop_not_stalled_by_slow_clipboard_backend() {
+        let stored_text = Arc::new(std::sync::Mutex::new(None));
+        let backend = SlowClipboardBackend {
+            delay: Duration::from_millis(250),
+            text: stored_text.clone(),
+        };
+        let handler = ClipboardChannelHandler::with_backend(Box::new(backend))
+            .with_poll_interval(Duration::from_secs(1));
+        let manager = Arc::new(VirtualChannelManager::with_clipboard_handler(handler));
+
+        let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
+        let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
+
+        let config = SessionConfig {
+            enable_clipboard: true,
+            ..Default::default()
+        };
+        let (pipeline, mut state_rx, mut video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                config,
+                host_to_client_rx,
+                client_to_host_tx,
+                manager,
+            );
+
+        let hello = with_timeout("ClientHello", client_to_host_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            hello,
+            WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
+        ));
+
+        host_to_client_tx
+            .send(WireMessage::Handshake(HandshakeMessage::AuthResponse {
+                success: true,
+                session_token: Some(String::from("tok-slow-clip")),
+                error_message: None,
+            }))
+            .await
+            .unwrap();
+        with_timeout("SessionState::Active", async {
+            while *state_rx.borrow_and_update() != SessionState::Active {
+                state_rx.changed().await.unwrap();
+            }
+        })
+        .await;
+
+        let start = Instant::now();
+
+        // Send a slow inbound clipboard write immediately followed by a valid 4x4 RawBgra video frame.
+        host_to_client_tx
+            .send(WireMessage::Channel(VirtualChannelMessage::Clipboard(
+                ClipboardPayload::Text(String::from("slow-clip")),
+            )))
+            .await
+            .unwrap();
+        host_to_client_tx
+            .send(WireMessage::Video(VideoFrameMessage {
+                frame_id: 1,
+                monitor_id: 0,
+                timestamp_us: 1000,
+                codec: VideoCodec::RawBgra,
+                is_keyframe: true,
+                width: 4,
+                height: 4,
+                stride: 16,
+                format: PixelFormat::Bgra8,
+                payload: vec![0xAA; 64],
+            }))
+            .await
+            .unwrap();
+
+        // Decoded video frame and FrameAck must arrive well before the 250ms clipboard write finishes.
+        let (decoded, ack) = tokio::time::timeout(Duration::from_millis(150), async {
+            let decoded = video_rx.recv().await.expect("video_rx closed unexpectedly");
+            let ack = client_to_host_rx
+                .recv()
+                .await
+                .expect("client_to_host_rx closed unexpectedly");
+            (decoded, ack)
+        })
+        .await
+        .expect("video frame and FrameAck must arrive within 150ms without stalling on slow clipboard write");
+
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "demux_loop stalled on slow clipboard backend (elapsed {:?})",
+            start.elapsed()
+        );
+        assert_eq!(decoded.frame_index, 1);
+        assert_eq!(decoded.width, 4);
+        assert_eq!(decoded.height, 4);
+        assert_eq!(decoded.format, PixelFormat::Bgra8);
+        assert!(matches!(
+            ack,
+            WireMessage::Control(ControlMessage::FrameAck { frame_id: 1, .. })
+        ));
+
+        // After the slow clipboard write completes, channel_messages_routed reaches 1.
+        with_timeout("slow clipboard routed", async {
+            while pipeline.channel_messages_routed() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(pipeline.channel_messages_routed(), 1);
+        assert_eq!(
+            *stored_text.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(String::from("slow-clip"))
+        );
+
+        let _ = pipeline.state.send(SessionState::Terminated {
+            reason: String::from("test complete"),
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !pipeline.tasks_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pipeline tasks should finish within 1s after Terminated");
+        assert!(pipeline.tasks_finished());
     }
 }
