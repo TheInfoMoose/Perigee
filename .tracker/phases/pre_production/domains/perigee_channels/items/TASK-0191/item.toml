@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0191"
 type = "task"
 title = "Harden ClipboardChannelHandler: MAX_CLIPBOARD_TEXT_BYTES, spawn_blocking backend offload, seed_local_clipboard + non-immediate interval_at, and oversized local image hash cache with poll backoff (BUG-0078, BUG-0080, BUG-0081, BUG-0082)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_channels"
 created_at = "2026-12-06T01:27:20Z"
-updated_at = "2026-12-06T01:27:20Z"
+updated_at = "2026-12-06T01:41:04Z"
 source_ref = "STEP 13BC"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0191@2026-12-06T01:36:20Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-06"
+commit = "ac533bc"
+summary = "STEP 13BC: Harden `ClipboardChannelHandler` text cap, `spawn_blocking` offload, initial seeding, and oversized-image backoff (`BUG-0078`, `BUG-0080`, `BUG-0081`, `BUG-0082`) (phased check PASS)"
