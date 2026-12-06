@@ -33,7 +33,7 @@ external_id = "FEAT-0006"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_channels"
-title = "Completed 1 implementation step"
+title = "Completed 2 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -54,7 +54,7 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0078"
 title = "Oversized local clipboard text (>16 MiB) kills host session or client outbound pump"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0079"
@@ -64,14 +64,14 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0080"
 title = "Offload synchronous arboard clipboard I/O from Tokio workers and decouple inbound routing from ClientSessionPipeline::demux_loop"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0081"
 title = "Seed initial local clipboard on monitor start to prevent t=0 clipboard swap and gate inbound routing on SessionState::Active"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0082"
 title = "Cache rejected oversized local clipboard image hash in poll_local_clipboard to stop 200 ms repeated reads"
-status = "pending"
+status = "complete"

@@ -19,6 +19,11 @@ id = "perigee_channels"
 type = "rust_crate"
 path = "domains/perigee_channels"
 
+[[scopes.manifest]]
+id = "perigee_client"
+type = "rust_crate"
+path = "domains/perigee_client"
+
 [summary]
-total_items = 2
+total_items = 6
 completed_items = 0

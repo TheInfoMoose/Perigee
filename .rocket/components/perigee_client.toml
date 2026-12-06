@@ -38,7 +38,7 @@ row = 1
 
 [[external_tasks]]
 external_id = "STEPS-perigee_client"
-title = "Completed 11 implementation steps"
+title = "Completed 13 implementation steps"
 status = "complete"
 
 [[external_tasks]]

@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0085"
+type = "bug"
+title = "Add poll backoff for oversized local clipboard text (>12 MiB) in poll_local_clipboard"
+status = "pending"
+severity = "low"
+scope_ref = "perigee_channels"
+created_at = "2026-12-06T03:03:19Z"
+updated_at = "2026-12-06T03:03:42Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
