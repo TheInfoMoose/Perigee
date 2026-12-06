@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0189"
 type = "task"
 title = 'Gate GStreamer AV1 encoder to Linux (cfg(target_os = "linux")) in perigee-host so macOS and Windows CI/release builds compile and pass without GStreamer SDKs (BUG-0065)'
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-06T01:27:20Z"
-updated_at = "2026-12-06T01:27:20Z"
+updated_at = "2026-12-06T01:33:05Z"
 source_ref = "STEP 13BA"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0189@2026-12-06T01:30:04Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-06"
+commit = "813c95f"
+summary = "STEP 13BA: Gate GStreamer AV1 encoder to Linux in `perigee-host` (`BUG-0065`) (phased check PASS)"
