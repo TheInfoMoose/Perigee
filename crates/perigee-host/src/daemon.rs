@@ -527,6 +527,11 @@ impl HostSessionEngine {
             "Starting host frame capture loop"
         );
 
+        self.channel_manager
+            .clipboard_handler
+            .seed_local_clipboard()
+            .await;
+
         let _monitor = self
             .channel_manager
             .clipboard_handler
@@ -741,6 +746,35 @@ impl HostSessionEngine {
 
 fn bitrate_kbps_from_bytes_per_sec(bytes_per_sec: u64) -> u32 {
     u32::try_from(bytes_per_sec.saturating_mul(8) / 1000).unwrap_or(u32::MAX)
+}
+
+/// Encodes and transmits an outbound `WireMessage::Channel` over a QUIC bidirectional stream.
+///
+/// Local wire-encoding errors (for example, `FrameTooLarge`) are logged and dropped without
+/// opening a stream or terminating the session, while QUIC transport errors remain fatal.
+pub(crate) async fn send_outbound_channel_message(
+    conn: &QuicConnectionManager,
+    session_id: &str,
+    msg: &WireMessage,
+) -> Result<()> {
+    let framed = match perigee_protocol::encode_length_prefixed(msg) {
+        Ok(framed) => framed,
+        Err(err) => {
+            warn!(
+                session_id = %session_id,
+                error = %err,
+                "Dropping unencodable outbound virtual channel message"
+            );
+            return Ok(());
+        }
+    };
+    let (mut send, _recv) = conn.open_bidirectional_stream().await?;
+    send.write_all(&framed).await?;
+    send.finish()?;
+    conn.metrics
+        .bytes_sent
+        .fetch_add(framed.len() as u64, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Pumps outbound control/audio (`outgoing_rx`) and video (`video_rx`) messages through `send`
@@ -1141,16 +1175,8 @@ impl PerigeeHostDaemon {
                                 conn_outbound.send_datagram(&msg)
                             }
                             WireMessage::Channel(_) => {
-                                let framed = perigee_protocol::encode_length_prefixed(&msg)?;
-                                let (mut send, _recv) =
-                                    conn_outbound.open_bidirectional_stream().await?;
-                                send.write_all(&framed).await?;
-                                send.finish()?;
-                                conn_outbound
-                                    .metrics
-                                    .bytes_sent
-                                    .fetch_add(framed.len() as u64, Ordering::Relaxed);
-                                Ok(())
+                                send_outbound_channel_message(&conn_outbound, &session_id, &msg)
+                                    .await
                             }
                             WireMessage::Video(video) => {
                                 let send_started = Instant::now();
@@ -2820,5 +2846,167 @@ mod tests {
         .await
         .expect("Timed out waiting for session teardown after Disconnect");
         assert_eq!(daemon.active_session_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_host_outbound_oversized_channel_message_is_non_fatal() {
+        let peers = LoopbackPeers::generate().unwrap();
+        let listener = QuicServerListener::bind_mtls(
+            "127.0.0.1:0".parse().unwrap(),
+            QuicTransportConfig::default(),
+            peers.server_auth(),
+        )
+        .expect("Failed to bind QUIC listener");
+        let server_addr = listener.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let server_conn = listener
+                .accept()
+                .await
+                .expect("Server failed to accept QUIC connection");
+            (listener, server_conn)
+        });
+
+        let client = QuicClientTransport::new(QuicTransportConfig::default());
+        let client_conn = client
+            .connect_mtls(server_addr, peers.client_auth())
+            .await
+            .expect("Client failed to connect to QUIC listener");
+
+        let (_listener, server_conn) = tokio::time::timeout(Duration::from_secs(5), accept_task)
+            .await
+            .expect("Server accept timed out")
+            .expect("Server accept panicked");
+        let server_conn = Arc::new(server_conn);
+
+        let oversized_msg = WireMessage::Channel(VirtualChannelMessage::Clipboard(
+            ClipboardPayload::Text("x".repeat(perigee_protocol::MAX_WIRE_FRAME_BYTES + 1)),
+        ));
+        let valid_msg = WireMessage::Channel(VirtualChannelMessage::Clipboard(
+            ClipboardPayload::Text("after-oversized-host".to_string()),
+        ));
+
+        let (outgoing_tx, outgoing_rx) = mpsc::channel::<WireMessage>(8);
+        let (_video_tx, video_rx) = mpsc::channel::<WireMessage>(8);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        outgoing_tx.send(oversized_msg).await.unwrap();
+        outgoing_tx.send(valid_msg.clone()).await.unwrap();
+        drop(outgoing_tx);
+        drop(_video_tx);
+
+        let bytes_before = server_conn.metrics.bytes_sent.load(Ordering::Relaxed);
+        let conn_for_pump = server_conn.clone();
+        let pump_task = tokio::spawn(async move {
+            pump_outbound_channels(
+                outgoing_rx,
+                video_rx,
+                stop_rx,
+                || true,
+                move |msg| {
+                    let conn = conn_for_pump.clone();
+                    async move { send_outbound_channel_message(&conn, "oversized-test", &msg).await }
+                },
+            )
+            .await
+        });
+
+        let (_bi_send, mut bi_recv) =
+            tokio::time::timeout(Duration::from_secs(2), client_conn.connection.accept_bi())
+                .await
+                .expect("Timed out waiting for subsequent valid host bi-stream")
+                .expect("Failed to accept subsequent valid host bi-stream");
+        let raw_bi = tokio::time::timeout(
+            Duration::from_secs(2),
+            bi_recv.read_to_end(perigee_protocol::MAX_WIRE_FRAME_BYTES + 4),
+        )
+        .await
+        .expect("Timed out reading host outbound bi-stream")
+        .expect("Failed to read host outbound bi-stream");
+        let decoded = decode_length_prefixed(&raw_bi)
+            .expect("Failed to decode subsequent valid host channel message");
+        assert_eq!(decoded, valid_msg);
+
+        let pump_res = tokio::time::timeout(Duration::from_secs(2), pump_task)
+            .await
+            .expect("Outbound pump timed out")
+            .expect("Outbound pump panicked");
+        assert!(
+            pump_res.is_ok(),
+            "Oversized outbound channel message must not fail the host pump: {pump_res:?}"
+        );
+        let bytes_after = server_conn.metrics.bytes_sent.load(Ordering::Relaxed);
+        assert!(
+            bytes_after > bytes_before,
+            "Expected bytes_sent to reflect the subsequent valid message"
+        );
+        let _ = stop_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_host_capture_loop_seeds_preexisting_clipboard_without_emitting() {
+        let host_clip = MemoryClipboardHandle::new();
+        host_clip.set_text("pre-existing-host");
+
+        let handler = ClipboardChannelHandler::with_backend(Box::new(host_clip.backend()))
+            .with_poll_interval(Duration::from_millis(20));
+        let channel_manager = Arc::new(VirtualChannelManager::with_clipboard_handler(handler));
+
+        let session = HostSessionEngine::with_session_options(
+            "seed-clipboard-test".to_string(),
+            CaptureBackendType::WaylandPipeWire,
+            EncoderConfig::default(),
+            SessionBuildOptions {
+                media: MediaMode::StandIn,
+                codec: HostCodec::Raw,
+                output_index: 0,
+                capture_mode: CaptureMode::Auto,
+                broker_socket: None,
+                channel_manager: Some(channel_manager),
+            },
+        )
+        .expect("HostSessionEngine::with_session_options should succeed");
+
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(32);
+        let (video_tx, _video_rx) = mpsc::channel(32);
+        session
+            .run_capture_loop_with_video(outgoing_tx, video_tx)
+            .await
+            .expect("run_capture_loop_with_video should succeed");
+
+        let quiet_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+        loop {
+            match tokio::time::timeout_at(quiet_deadline, outgoing_rx.recv()).await {
+                Err(_) => break,
+                Ok(Some(WireMessage::Channel(other))) => {
+                    panic!(
+                        "Pre-existing host clipboard must not be emitted at session start, got {other:?}"
+                    );
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("outgoing_rx closed unexpectedly"),
+            }
+        }
+
+        host_clip.set_text("fresh-host");
+
+        let emitted = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match outgoing_rx.recv().await {
+                    Some(WireMessage::Channel(msg)) => return msg,
+                    Some(_) => continue,
+                    None => panic!("outgoing_rx closed before emitting fresh-host clipboard"),
+                }
+            }
+        })
+        .await
+        .expect("Timed out waiting for fresh-host clipboard emission");
+
+        assert_eq!(
+            emitted,
+            VirtualChannelMessage::Clipboard(ClipboardPayload::Text("fresh-host".to_string()))
+        );
+
+        session.stop();
     }
 }
