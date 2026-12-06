@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0190"
 type = "task"
 title = 'Gate GStreamer AV1 decoder to Linux (cfg(target_os = "linux")) in perigee-client and perigee-cli AV1 loopback test (BUG-0065)'
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_client"
 created_at = "2026-12-06T01:27:20Z"
-updated_at = "2026-12-06T01:27:20Z"
+updated_at = "2026-12-06T01:36:20Z"
 source_ref = "STEP 13BB"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0190@2026-12-06T01:33:05Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-06"
+commit = "7a1560b"
+summary = "STEP 13BB: Gate GStreamer AV1 decoder to Linux in `perigee-client` and `perigee-cli` loopback tests (`BUG-0065`) (phased check PASS)"

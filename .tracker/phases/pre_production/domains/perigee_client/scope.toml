@@ -153,7 +153,7 @@ created_at = "2026-12-04T12:28:17Z"
 [[items.tasks]]
 id = "TASK-0190"
 title = 'Gate GStreamer AV1 decoder to Linux (cfg(target_os = "linux")) in perigee-client and perigee-cli AV1 loopback test (BUG-0065)'
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-06T01:27:20Z"
 
