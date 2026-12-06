@@ -28,6 +28,7 @@ use crate::backends::{
     WindowsDxgiCapturer,
 };
 use crate::encoder::{EncoderConfig, VideoEncoder};
+#[cfg(target_os = "linux")]
 use crate::encoder_gst::GstreamerAv1Encoder;
 use crate::{
     CaptureBackendType, CapturedFrame, HostCodec, HostInputInjector, MediaMode, NativeInputInjector,
@@ -312,9 +313,18 @@ impl HostSessionEngine {
                         Box::new(crate::encoder::RawVideoEncoder::new(encoder_config))
                     }
                     HostCodec::Av1 => {
-                        encoder_config.codec = VideoCodec::AV1;
-                        encoder_config.enable_hardware_accel = false;
-                        Box::new(GstreamerAv1Encoder::new(encoder_config)?)
+                        #[cfg(target_os = "linux")]
+                        {
+                            encoder_config.codec = VideoCodec::AV1;
+                            encoder_config.enable_hardware_accel = false;
+                            Box::new(GstreamerAv1Encoder::new(encoder_config)?)
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            anyhow::bail!(
+                                "AV1 encoding via GStreamer is only available on Linux; use --codec raw until native macOS/Windows hardware encoders are implemented"
+                            );
+                        }
                     }
                 };
                 let injector: Arc<dyn HostInputInjector> =
@@ -2358,6 +2368,7 @@ mod tests {
             .expect("idle pump should return Ok(())");
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_session_with_av1_codec_emits_av1_frames() {
         let session = HostSessionEngine::with_media_and_codec(
@@ -2500,42 +2511,97 @@ mod tests {
             assert_eq!(raw_msg.payload.len(), expected_raw_len);
 
             // AV1 codec path
-            let av1_engine = HostSessionEngine::with_media_and_codec(
-                format!("standin-av1-{backend:?}"),
-                backend,
-                EncoderConfig::default(),
-                MediaMode::StandIn,
-                HostCodec::Av1,
-            )
-            .expect("StandIn AV1 session should initialize");
+            #[cfg(target_os = "linux")]
+            {
+                let av1_engine = HostSessionEngine::with_media_and_codec(
+                    format!("standin-av1-{backend:?}"),
+                    backend,
+                    EncoderConfig::default(),
+                    MediaMode::StandIn,
+                    HostCodec::Av1,
+                )
+                .expect("StandIn AV1 session should initialize");
 
-            let av1_frame = {
-                let mut cap = av1_engine.capturer.lock().await;
+                let av1_frame = {
+                    let mut cap = av1_engine.capturer.lock().await;
+                    assert!(
+                        !cap.is_live_display(),
+                        "StandIn capturer must not probe live displays for {backend:?}"
+                    );
+                    assert_eq!(cap.backend_type(), backend);
+                    cap.capture_next_frame()
+                        .expect("StandIn AV1 capture_next_frame should succeed")
+                };
+                assert_eq!(av1_frame.width, STANDIN_FRAME_WIDTH);
+                assert_eq!(av1_frame.height, STANDIN_FRAME_HEIGHT);
+                assert_eq!(av1_frame.stride, STANDIN_FRAME_WIDTH * 4);
+                assert_eq!(av1_frame.pixel_format, PixelFormat::Bgra8);
+                assert_eq!(av1_frame.data.len(), expected_raw_len);
+
+                let av1_msg = {
+                    let mut enc = av1_engine.encoder.lock().await;
+                    enc.encode(&av1_frame, true)
+                        .expect("GstreamerAv1Encoder should encode StandIn frame")
+                };
+                assert_eq!(av1_msg.codec, VideoCodec::AV1);
+                assert!(av1_msg.is_keyframe);
+                assert!(!av1_msg.payload.is_empty());
+                assert_eq!(av1_msg.width, STANDIN_FRAME_WIDTH);
+                assert_eq!(av1_msg.height, STANDIN_FRAME_HEIGHT);
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                let err = match HostSessionEngine::with_media_and_codec(
+                    format!("standin-av1-{backend:?}"),
+                    backend,
+                    EncoderConfig::default(),
+                    MediaMode::StandIn,
+                    HostCodec::Av1,
+                ) {
+                    Ok(_) => panic!("StandIn AV1 should return Err on non-Linux for {backend:?}"),
+                    Err(err) => err,
+                };
+                let msg = err.to_string();
                 assert!(
-                    !cap.is_live_display(),
-                    "StandIn capturer must not probe live displays for {backend:?}"
+                    msg.contains("Linux") && msg.contains("GStreamer"),
+                    "unexpected non-Linux AV1 error message: {msg}"
                 );
-                assert_eq!(cap.backend_type(), backend);
-                cap.capture_next_frame()
-                    .expect("StandIn AV1 capture_next_frame should succeed")
-            };
-            assert_eq!(av1_frame.width, STANDIN_FRAME_WIDTH);
-            assert_eq!(av1_frame.height, STANDIN_FRAME_HEIGHT);
-            assert_eq!(av1_frame.stride, STANDIN_FRAME_WIDTH * 4);
-            assert_eq!(av1_frame.pixel_format, PixelFormat::Bgra8);
-            assert_eq!(av1_frame.data.len(), expected_raw_len);
-
-            let av1_msg = {
-                let mut enc = av1_engine.encoder.lock().await;
-                enc.encode(&av1_frame, true)
-                    .expect("GstreamerAv1Encoder should encode StandIn frame")
-            };
-            assert_eq!(av1_msg.codec, VideoCodec::AV1);
-            assert!(av1_msg.is_keyframe);
-            assert!(!av1_msg.payload.is_empty());
-            assert_eq!(av1_msg.width, STANDIN_FRAME_WIDTH);
-            assert_eq!(av1_msg.height, STANDIN_FRAME_HEIGHT);
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn test_standin_raw_codec_does_not_require_gstreamer() {
+        let engine = HostSessionEngine::with_media_and_codec(
+            "standin-raw-cross-platform".to_string(),
+            CaptureBackendType::WaylandPipeWire,
+            EncoderConfig::default(),
+            MediaMode::StandIn,
+            HostCodec::Raw,
+        )
+        .expect("StandIn Raw session should initialize without GStreamer");
+
+        let frame = {
+            let mut cap = engine.capturer.lock().await;
+            cap.capture_next_frame()
+                .expect("StandIn capture_next_frame should succeed")
+        };
+
+        let msg = {
+            let mut enc = engine.encoder.lock().await;
+            enc.encode(&frame, true)
+                .expect("RawVideoEncoder should encode frame without GStreamer")
+        };
+
+        let expected_len = (STANDIN_FRAME_WIDTH * STANDIN_FRAME_HEIGHT * 4) as usize;
+        assert_eq!(msg.codec, VideoCodec::RawBgra);
+        assert!(msg.is_keyframe);
+        assert_eq!(msg.width, STANDIN_FRAME_WIDTH);
+        assert_eq!(msg.height, STANDIN_FRAME_HEIGHT);
+        assert_eq!(msg.stride, STANDIN_FRAME_WIDTH * 4);
+        assert_eq!(msg.format, PixelFormat::Bgra8);
+        assert_eq!(msg.payload.len(), expected_len);
     }
 
     #[tokio::test]

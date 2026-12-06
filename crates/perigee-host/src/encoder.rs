@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use perigee_protocol::{PixelFormat, VideoCodec, VideoFrameMessage};
 
 use crate::CapturedFrame;
+#[cfg(target_os = "linux")]
 pub use crate::encoder_gst::GstreamerAv1Encoder;
 
 /// Video Encoder Configuration

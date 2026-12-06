@@ -63,7 +63,9 @@ pub use encoder::{
     EncoderConfig, RAW_FRAME_MAX_BYTES, RawVideoEncoder, VideoEncoder, fit_raw_frame,
 };
 
+#[cfg(target_os = "linux")]
 pub mod encoder_gst;
+#[cfg(target_os = "linux")]
 pub use encoder_gst::GstreamerAv1Encoder;
 
 pub mod headless;
