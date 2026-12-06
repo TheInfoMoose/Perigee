@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0193"
+type = "task"
+title = "Decouple inbound clipboard routing off ClientSessionPipeline::demux_loop via a bounded worker queue, gate routing on SessionState::Active, and seed client local clipboard before transitioning to Active (BUG-0080, BUG-0081)"
+status = "open"
+severity = "medium"
+scope_ref = "perigee_client"
+created_at = "2026-12-06T01:27:20Z"
+updated_at = "2026-12-06T01:27:20Z"
+source_ref = "STEP 13BE"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

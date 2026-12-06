@@ -564,3 +564,10 @@ title = "Use in-memory clipboard under MediaMode::StandIn, add PerigeeHostDaemon
 status = "closed"
 severity = "medium"
 created_at = "2026-12-04T12:28:17Z"
+
+[[items.tasks]]
+id = "TASK-0189"
+title = 'Gate GStreamer AV1 encoder to Linux (cfg(target_os = "linux")) in perigee-host so macOS and Windows CI/release builds compile and pass without GStreamer SDKs (BUG-0065)'
+status = "open"
+severity = "medium"
+created_at = "2026-12-06T01:27:20Z"
