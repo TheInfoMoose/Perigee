@@ -4,18 +4,22 @@ schema_version = 2
 id = "TASK-0196"
 type = "task"
 title = "Add perigee profile list|add|edit|remove|export|import and resolve perigee connect <profile-or-host> + --reconnect/--no-reconnect flags in perigee-cli (FEAT-0005)"
-status = "pending"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_cli"
 created_at = "2026-12-20T20:51:30Z"
-updated_at = "2026-12-20T21:34:50Z"
+updated_at = "2026-12-20T22:08:06Z"
 source_ref = "STEP 14C"
 
 [effort]
-logged_time_minutes = 4
+logged_time_minutes = 8
 iteration_count = 1
-last_timer_session = "TASK-0196@2026-12-20T21:30:13Z"
+last_timer_session = "TASK-0196@2026-12-20T22:03:12Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-20"
+commit = "3ddca41"
+summary = "STEP 14C: Add `perigee profile` subcommands and profile target resolution to `perigee-cli` (`FEAT-0005`) (phased check PASS)"
