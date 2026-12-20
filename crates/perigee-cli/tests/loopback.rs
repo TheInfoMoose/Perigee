@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use perigee_cli::{ClientPairArgs, ConnectArgs, client_auth_for, run_client_pair};
 use perigee_client::{
-    ClipboardChannelHandler, ClipboardImage, ConnectOptions, MemoryClipboardHandle, SessionState,
-    VirtualChannelManager, connect_with_channel_manager,
+    ClipboardChannelHandler, ClipboardImage, ConnectOptions, MemoryClipboardHandle,
+    ReconnectPolicy, SessionState, VirtualChannelManager, connect_with_channel_manager,
+    connect_with_reconnect_using,
 };
 #[cfg(target_os = "linux")]
 use perigee_host::HostCodec;
@@ -17,10 +18,8 @@ use perigee_net::{
     ClientAuth, IDENTITY_FILE_NAME, NODE_KEY_LEN, NodeIdentity, PairingWindow,
     TRUSTED_CLIENTS_FILE_NAME, TrustedKeys,
 };
-use perigee_protocol::InputEvent;
-#[cfg(target_os = "linux")]
-use perigee_protocol::PixelFormat;
-use tokio::sync::oneshot;
+use perigee_protocol::{InputEvent, PixelFormat};
+use tokio::sync::{oneshot, watch};
 
 fn trusted_options(
     addr: &SocketAddr,
@@ -595,6 +594,221 @@ async fn test_real_host_and_client_bidirectional_clipboard_sync() {
         .expect("run_host task panicked");
     assert!(host_result.is_ok());
     assert_eq!(daemon.active_session_count().await, 0);
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[tokio::test]
+async fn test_real_host_restart_auto_reconnect_resumes_video() {
+    let config_dir =
+        std::env::temp_dir().join(format!("perigee-loopback-reconnect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config_dir);
+
+    let client = Arc::new(NodeIdentity::generate().expect("client identity"));
+    TrustedKeys::load(config_dir.join(TRUSTED_CLIENTS_FILE_NAME))
+        .expect("load trust file")
+        .add(client.public_key(), "loopback-reconnect-client")
+        .expect("trust the loopback client");
+
+    // 1. Boot first real host instance on an ephemeral loopback address.
+    let host_opts_1 = HostOptions {
+        bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+        config_dir: Some(config_dir.clone()),
+        media: MediaMode::StandIn,
+        ..Default::default()
+    };
+    let (daemon1, listener1) = bind_host(&host_opts_1).expect("first bind_host should succeed");
+    let addr = listener1
+        .local_addr()
+        .expect("listener1.local_addr should succeed");
+    let host_key = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))
+        .expect("host identity")
+        .public_key();
+
+    let (shutdown1_tx, shutdown1_rx) = oneshot::channel::<()>();
+    let daemon1_for_host = daemon1.clone();
+    let host_task1 = tokio::spawn(async move {
+        run_host(daemon1_for_host, listener1, async {
+            let _ = shutdown1_rx.await;
+        })
+        .await
+    });
+
+    // 2. Connect initial client session and verify RawBgra video frame receipt.
+    let opts = trusted_options(&addr, &client, host_key);
+    let mut session1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_with_channel_manager(
+            opts.clone(),
+            Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
+    )
+    .await
+    .expect("initial connect timed out")
+    .expect("initial connect should succeed");
+    assert_eq!(session1.state(), SessionState::Active);
+
+    let mut video_rx1 = session1
+        .take_video_rx()
+        .expect("initial video_rx should be available");
+    let frame1 = tokio::time::timeout(Duration::from_secs(5), video_rx1.recv())
+        .await
+        .expect("timed out waiting for initial RawBgra frame")
+        .expect("initial video_rx closed before yielding a frame");
+    frame1
+        .validate()
+        .expect("initial StandIn+Raw frame must be a valid BGRA8 buffer");
+    assert_eq!(frame1.format, PixelFormat::Bgra8);
+    assert_eq!(frame1.width, perigee_host::STANDIN_FRAME_WIDTH);
+    assert_eq!(frame1.height, perigee_host::STANDIN_FRAME_HEIGHT);
+
+    // 3. Shut down first host instance and observe Terminated on session1.state_rx.
+    let _ = shutdown1_tx.send(());
+
+    let terminated_reason = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let SessionState::Terminated { reason } =
+                session1.state_rx.borrow_and_update().clone()
+            {
+                return reason;
+            }
+            if session1.state_rx.changed().await.is_err() {
+                return String::from("session state channel closed");
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for session1 to transition to Terminated");
+
+    let host1_result = tokio::time::timeout(Duration::from_secs(5), host_task1)
+        .await
+        .expect("first run_host timed out on shutdown")
+        .expect("first run_host task panicked");
+    assert!(host1_result.is_ok());
+    assert_eq!(daemon1.active_session_count().await, 0);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session1.disconnect("host restarted"),
+    )
+    .await
+    .expect("session1 disconnect timed out");
+    assert!(session1.bridge.tasks_finished());
+
+    // 4. Start a second host instance bound to the exact same SocketAddr with the same NodeIdentity.
+    let host_opts_2 = HostOptions {
+        bind_addr: addr,
+        config_dir: Some(config_dir.clone()),
+        media: MediaMode::StandIn,
+        ..Default::default()
+    };
+    let (daemon2, listener2) = bind_host(&host_opts_2).expect("second bind_host should succeed");
+    assert_eq!(
+        listener2
+            .local_addr()
+            .expect("listener2.local_addr should succeed"),
+        addr
+    );
+    let (shutdown2_tx, shutdown2_rx) = oneshot::channel::<()>();
+    let daemon2_for_host = daemon2.clone();
+    let host_task2 = tokio::spawn(async move {
+        run_host(daemon2_for_host, listener2, async {
+            let _ = shutdown2_rx.await;
+        })
+        .await
+    });
+
+    // 5. Reconnect using connect_with_reconnect_using and assert Reconnecting -> Active + resumed video.
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let (status_tx, mut status_rx) = watch::channel(SessionState::Terminated {
+        reason: terminated_reason.clone(),
+    });
+    let status_observer = tokio::spawn(async move {
+        let mut saw_reconnecting = false;
+        loop {
+            if matches!(
+                *status_rx.borrow_and_update(),
+                SessionState::Reconnecting { .. }
+            ) {
+                saw_reconnecting = true;
+            }
+            if status_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        saw_reconnecting
+    });
+
+    let policy = ReconnectPolicy {
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(200),
+        max_attempts: Some(10),
+    };
+    let mut session2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_with_reconnect_using(
+            opts,
+            policy,
+            terminated_reason,
+            cancel_rx,
+            Some(&status_tx),
+            || Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
+    )
+    .await
+    .expect("reconnect timed out")
+    .expect("reconnect should succeed after host restart");
+
+    drop(status_tx);
+    let saw_reconnecting = tokio::time::timeout(Duration::from_secs(5), status_observer)
+        .await
+        .expect("status observer timed out")
+        .expect("status observer panicked");
+    assert!(
+        saw_reconnecting,
+        "expected SessionState::Reconnecting to be observed on status_tx"
+    );
+    assert_eq!(session2.state(), SessionState::Active);
+    assert_eq!(session2.peer_node_key(), Some(host_key));
+
+    let mut video_rx2 = session2
+        .take_video_rx()
+        .expect("reconnected video_rx should be available");
+    let frame2 = tokio::time::timeout(Duration::from_secs(5), video_rx2.recv())
+        .await
+        .expect("timed out waiting for resumed RawBgra frame")
+        .expect("reconnected video_rx closed before yielding a frame");
+    frame2
+        .validate()
+        .expect("resumed StandIn+Raw frame must be a valid BGRA8 buffer");
+    assert_eq!(frame2.format, PixelFormat::Bgra8);
+    assert_eq!(frame2.width, perigee_host::STANDIN_FRAME_WIDTH);
+    assert_eq!(frame2.height, perigee_host::STANDIN_FRAME_HEIGHT);
+
+    // 6. Clean teardown with zero hung tasks.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session2.disconnect("reconnect test done"),
+    )
+    .await
+    .expect("session2 disconnect timed out");
+    assert!(session2.bridge.tasks_finished());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon2.active_session_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for daemon2 active_session_count == 0");
+
+    let _ = shutdown2_tx.send(());
+    let host2_result = tokio::time::timeout(Duration::from_secs(5), host_task2)
+        .await
+        .expect("second run_host timed out on shutdown")
+        .expect("second run_host task panicked");
+    assert!(host2_result.is_ok());
+    assert_eq!(daemon2.active_session_count().await, 0);
 
     let _ = std::fs::remove_dir_all(&config_dir);
 }
