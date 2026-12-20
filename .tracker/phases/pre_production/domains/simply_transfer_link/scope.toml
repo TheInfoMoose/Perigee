@@ -17,10 +17,4 @@ tracked_files = [
 
 [items]
 bugs = []
-
-[[items.features]]
-id = "FEAT-0007"
-title = "Verified bidirectional file transfer over simply-transfer-link in CLI and GUI (R5, R11)"
-status = "open"
-severity = "high"
-created_at = "2026-12-03T02:43:54Z"
+features = []

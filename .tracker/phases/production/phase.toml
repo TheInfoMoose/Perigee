@@ -1,7 +1,7 @@
 [phase]
 id = "production"
 title = "Production"
-status = "planned"
+status = "in_progress"
 start_date = "2026-11-18"
 
 [[scopes.manifest]]
@@ -95,5 +95,5 @@ type = "rust_crate"
 path = "domains/simply_transfer_link"
 
 [summary]
-total_items = 0
+total_items = 34
 completed_items = 0

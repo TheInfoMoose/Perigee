@@ -1,31 +1,35 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "13b"
+phase = "14"
 
 [[queue]]
-step = "13BA"
-item = "TASK-0189"
+step = "14A"
+item = "TASK-0194"
 
 [[queue]]
-step = "13BB"
-item = "TASK-0190"
+step = "14B"
+item = "TASK-0195"
 
 [[queue]]
-step = "13BC"
-item = "TASK-0191"
+step = "14C"
+item = "TASK-0196"
 
 [[queue]]
-step = "13BD"
-item = "TASK-0192"
+step = "14D"
+item = "TASK-0197"
 
 [[queue]]
-step = "13BE"
-item = "TASK-0193"
+step = "14E"
+item = "TASK-0198"
 
 [[queue]]
-user = "13BF"
-title = "Apply out-of-band CI, audit, and dependency updates (.cargo/audit.toml, Cargo.toml/Cargo.lock for arboard wayland-data-control + curve25519-dalek + pin-project-lite, and .github/workflows/{ci,release}.yml Linux GStreamer/test/timeout hardening) (BUG-0064, BUG-0065, BUG-0079, TASK-0067, TASK-0171)"
+step = "14F"
+item = "TASK-0199"
 
 [[queue]]
-user = "13BG"
-title = "Live COSMIC Wayland verification (folds [USER] 13G / [USER] 12F): perigee connect --window input/exit chord (BUG-0070), follow-seat --codec av1 native-res 30 FPS (BUG-0071, TASK-0103), and bidirectional clipboard sync with wayland-data-control (FEAT-0006)"
+user = "14G"
+title = "Crates.io security/yank lockfile bump + arboard wayland-data-control + push & green CI verification (supersedes [USER] 13BF; BUG-0064, BUG-0065, BUG-0079, TASK-0067, TASK-0171, RUSTSEC-2026-0620, RUSTSEC-2026-0662, RUSTSEC-2026-0649/0650/0659, yanked serde + pin-project-lite)"
+
+[[queue]]
+user = "14H"
+title = "Live COSMIC Wayland verification (folds [USER] 13BG / 13G / 12F): interactive viewer input/exit chord (BUG-0070), follow-seat --codec av1 native-res 30 FPS (BUG-0071, TASK-0103), bidirectional Wayland clipboard sync (FEAT-0006, BUG-0079), and CLI↔GUI shared profile + reconnect check (FEAT-0005, BUG-0073)"

@@ -14,4 +14,17 @@ tracked_files = [
 
 [items]
 bugs = []
-features = []
+
+[[items.features]]
+id = "FEAT-0005"
+title = "Shared frontend-agnostic ConnectionProfile store across CLI and GUI plus automatic session reconnect (R2, R7)"
+status = "open"
+severity = "high"
+created_at = "2026-12-03T02:43:53Z"
+
+[[items.tasks]]
+id = "TASK-0195"
+title = "Implement frontend-agnostic atomic ProfileStore (profiles.json, 0600 temp+sync+rename, CRUD, ID/name lookup, JSON import/export, default_config_dir_with) in perigee-common (FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-20T20:51:30Z"

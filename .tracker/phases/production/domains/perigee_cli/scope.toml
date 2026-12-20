@@ -14,3 +14,17 @@ tracked_files = [
 [items]
 bugs = []
 features = []
+
+[[items.tasks]]
+id = "TASK-0196"
+title = "Add perigee profile list|add|edit|remove|export|import and resolve perigee connect <profile-or-host> + --reconnect/--no-reconnect flags in perigee-cli (FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-20T20:51:30Z"
+
+[[items.tasks]]
+id = "TASK-0199"
+title = "Wire automatic session reconnect into perigee connect (headless + --window frame/input forwarding) and add end-to-end host-restart loopback test (FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-20T20:51:30Z"
