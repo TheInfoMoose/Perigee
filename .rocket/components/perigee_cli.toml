@@ -27,10 +27,10 @@ row = 2
 
 [[external_tasks]]
 external_id = "STEPS-perigee_cli"
-title = "Completed 6 implementation steps"
+title = "Completed 8 implementation steps"
 status = "complete"
 
 [[external_tasks]]
-external_id = "BUG-0033"
-title = "perigee connect --window silently ignores --dump-frame and blocks Tokio worker without block_in_place"
-status = "complete"
+external_id = "TASK-0201"
+title = "Exercise multi-attempt retry recovery in loopback host-restart auto-reconnect test"
+status = "pending"

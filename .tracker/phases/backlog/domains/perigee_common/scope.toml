@@ -1,0 +1,14 @@
+[scope]
+id = "perigee_common"
+target = "crates/perigee_common"
+tech_stack = []
+
+[items]
+features = []
+
+[[items.bugs]]
+id = "BUG-0093"
+title = "Preserve favorite_ids in ProfileStore::import_json and distinguish import parse error path from local store path"
+status = "pending"
+severity = "low"
+created_at = "2026-12-20T23:53:15Z"

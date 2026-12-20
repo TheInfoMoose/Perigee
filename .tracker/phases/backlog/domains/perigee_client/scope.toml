@@ -12,3 +12,10 @@ title = "Move seed_local_clipboard() off inline handshake/session startup path i
 status = "pending"
 severity = "low"
 created_at = "2026-12-06T03:03:20Z"
+
+[[items.bugs]]
+id = "BUG-0095"
+title = "Bound QUIC transport connect with handshake_timeout so dead-host dials and reconnect unit tests do not stall 20s"
+status = "pending"
+severity = "low"
+created_at = "2026-12-20T23:53:15Z"

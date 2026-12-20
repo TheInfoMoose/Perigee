@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0095"
+type = "bug"
+title = "Bound QUIC transport connect with handshake_timeout so dead-host dials and reconnect unit tests do not stall 20s"
+status = "pending"
+severity = "low"
+scope_ref = "perigee_client"
+created_at = "2026-12-20T23:53:15Z"
+updated_at = "2026-12-20T23:53:27Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

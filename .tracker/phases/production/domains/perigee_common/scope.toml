@@ -12,8 +12,12 @@ tracked_files = [
     "crates/perigee-common/src/vault.rs",
 ]
 
-[items]
-bugs = []
+[[items.bugs]]
+id = "BUG-0091"
+title = "Align ProfileStore save/upsert friendly_name uniqueness, ID trimming, and perigee-ui duplicate-name mutations"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-20T23:52:58Z"
 
 [[items.features]]
 id = "FEAT-0005"

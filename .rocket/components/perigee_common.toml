@@ -33,10 +33,15 @@ external_id = "FEAT-0005"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_common"
-title = "Completed 2 implementation steps"
+title = "Completed 3 implementation steps"
 status = "complete"
 
 [[external_tasks]]
 external_id = "FEAT-0005"
 title = "Shared frontend-agnostic ConnectionProfile store across CLI and GUI plus automatic session reconnect (R2, R7)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0091"
+title = "Align ProfileStore save/upsert friendly_name uniqueness, ID trimming, and perigee-ui duplicate-name mutations"
 status = "pending"

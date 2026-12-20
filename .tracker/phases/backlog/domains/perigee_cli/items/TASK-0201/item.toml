@@ -1,0 +1,19 @@
+schema_version = 2
+
+[item]
+id = "TASK-0201"
+type = "task"
+title = "Exercise multi-attempt retry recovery in loopback host-restart auto-reconnect test"
+status = "pending"
+severity = "low"
+scope_ref = "perigee_cli"
+created_at = "2026-12-20T23:53:15Z"
+updated_at = "2026-12-20T23:53:27Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

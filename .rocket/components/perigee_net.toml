@@ -51,18 +51,3 @@ status = "complete"
 external_id = "FEAT-0001"
 title = "Pair nodes over SSH via simply-transfer-link"
 status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0006"
-title = "Write identity.key atomically and zeroize the DER read buffer"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0007"
-title = "Use a unique temp file and close it before rename in TrustedKeys::save"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0066"
-title = "Unbounded await on unreliable QUIC datagrams with 2s keep-alive hangs macos-latest CI tests for 6 hours"
-status = "complete"

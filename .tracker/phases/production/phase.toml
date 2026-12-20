@@ -61,7 +61,7 @@ path = "domains/perigee_protocol"
 
 [[scopes.manifest]]
 id = "perigee_ui"
-type = "rust_crate"
+type = "ui_crate"
 path = "domains/perigee_ui"
 
 [[scopes.manifest]]
@@ -86,7 +86,7 @@ path = "domains/simply_transfer_snapshots"
 
 [[scopes.manifest]]
 id = "perigee_cli"
-type = "rust_crate"
+type = "cli_crate"
 path = "domains/perigee_cli"
 
 [[scopes.manifest]]
@@ -95,5 +95,5 @@ type = "rust_crate"
 path = "domains/simply_transfer_link"
 
 [summary]
-total_items = 35
+total_items = 40
 completed_items = 7

@@ -24,6 +24,21 @@ id = "perigee_client"
 type = "rust_crate"
 path = "domains/perigee_client"
 
+[[scopes.manifest]]
+id = "perigee_common"
+type = "rust_crate"
+path = "domains/perigee_common"
+
+[[scopes.manifest]]
+id = "perigee_ui"
+type = "ui_crate"
+path = "domains/perigee_ui"
+
+[[scopes.manifest]]
+id = "perigee_cli"
+type = "cli_crate"
+path = "domains/perigee_cli"
+
 [summary]
-total_items = 6
+total_items = 10
 completed_items = 0

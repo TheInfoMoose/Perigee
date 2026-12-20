@@ -46,7 +46,7 @@ external_id = "FEAT-0004"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_ui"
-title = "Completed 11 implementation steps"
+title = "Completed 12 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -60,56 +60,6 @@ title = "Rebuild perigee-ui on upstream System76 libcosmic with live remote desk
 status = "pending"
 
 [[external_tasks]]
-external_id = "BUG-0050"
-title = "Trust & Identity drawer overflows 268px content pane, placing Remove button off-screen"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0051"
-title = "Removing a known_hosts entry in Trust UI deletes all sibling labels sharing the same host key"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0052"
-title = "Reopening Settings drawer on Trust & Identity tab shows stale trust lists"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0055"
-title = "Fixed TRUST_TEXT_MAX_CHARS=32 overflows perigee-drawer-content on viewports narrower than 529px"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0056"
-title = "Unwrapped Settings/Help drawer headers and Trust Node Identity row overflow perigee-drawer-content on narrow viewports"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0058"
-title = "test_settings_trust_wrapped_text_fits_below_529px_viewport checks outer drawer width instead of inner padded width"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0060"
-title = "Settings and Help drawer headers split words mid-word (including 'Scalin'/'g' at 1440px)"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0061"
-title = "test_settings_drawer_navigation_and_visibility header assertion is tautological"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0062"
-title = "Narrow Trust drawer layout tests omit horizontal-row breakpoint check and Scrollable/Close assertions"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0063"
-title = "Trust status_message and error_message prose-wrapping call sites lack word-boundary test assertions"
-status = "complete"
-
-[[external_tasks]]
 external_id = "BUG-0073"
 title = "Production perigee-ui never attaches persistence_config (losing all saved profiles on exit) and boots with hardcoded demo cards"
 status = "pending"
@@ -117,4 +67,19 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0074"
 title = "perigee-ui audio checkboxes dispatch no-op tab select, dropdowns/Sort are dead, active cards lack Disconnect, and 10/11 drawers are empty"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0088"
+title = "Prevent PerigeeApp from silently overwriting corrupt or future-schema profiles.json on next mutation"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0089"
+title = "Validate non-empty host_address in SaveConnectionProfile so empty modal saves do not wedge ProfileStore persistence"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0092"
+title = "Fix PERIGEE_CONFIG_DIR isolation in PerigeeApp::init legacy migration, init_in_config_dir session_controller binding, and UI tests"
 status = "pending"

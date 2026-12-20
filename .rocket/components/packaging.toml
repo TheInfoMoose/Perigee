@@ -76,51 +76,6 @@ title = "Two-app split packaging (full Perigee suite vs lightweight perigee-host
 status = "pending"
 
 [[external_tasks]]
-external_id = "BUG-0004"
-title = "Run host services as a non-root user with an explicit config dir"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0009"
-title = "Clear RUSTSEC-2026-0486 so cargo deny and cargo audit pass"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0010"
-title = "Run macOS and Windows host services with an explicit config dir and non-root user"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0011"
-title = "Give the perigee group a uinput ACL entry instead of relying on MODE"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0017"
-title = "Declare the acl dependency in the rpm package"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0044"
-title = "perigee-capture-broker.socket DirectoryMode=0750 blocks perigee user with EACCES"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0046"
-title = "perigee-host.service RestrictAddressFamilies omits AF_NETLINK needed by get_if_addrs fallback"
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0048"
-title = 'Windows perigee.wxs LockPermissions uses NT AUTHORITY\LocalService in User without Domain, causing Error 1609'
-status = "complete"
-
-[[external_tasks]]
-external_id = "BUG-0049"
-title = "macOS launchd plist comment omits sudo -u _perigee for trust add, risking EACCES on 0600 files"
-status = "complete"
-
-[[external_tasks]]
 external_id = "BUG-0064"
 title = "CI security-audit job fails every run on RUSTSEC-2026-0543 (chrono 0.4.45 unmaintained via russh)"
 status = "pending"
