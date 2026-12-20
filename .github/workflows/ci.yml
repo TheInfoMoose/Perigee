@@ -23,9 +23,10 @@ jobs:
   security-audit:
     name: Security & Dependency Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Stable Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -50,9 +51,10 @@ jobs:
   lint-and-fmt:
     name: Code Quality & Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Linux System Headers
         run: |
@@ -62,11 +64,9 @@ jobs:
             libwayland-dev \
             libdrm-dev \
             libgbm-dev \
-            libinput-dev \
-            libseat-dev \
-            libudev-dev \
             libxkbcommon-dev \
-            libdbus-1-dev
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev
 
       - name: Install Rust Toolchain with Clippy and Rustfmt
         uses: dtolnay/rust-toolchain@stable
@@ -89,6 +89,7 @@ jobs:
     name: Test (${{ matrix.os }})
     needs: [security-audit, lint-and-fmt]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -96,9 +97,9 @@ jobs:
 
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Install Linux Build Dependencies (Wayland, DRM/GBM, XKB, D-Bus)
+      - name: Install Linux Build Dependencies (Wayland, DRM/GBM, XKB, GStreamer)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -107,11 +108,12 @@ jobs:
             libwayland-dev \
             libdrm-dev \
             libgbm-dev \
-            libinput-dev \
-            libseat-dev \
-            libudev-dev \
             libxkbcommon-dev \
-            libdbus-1-dev
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-good
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable

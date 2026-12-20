@@ -41,9 +41,10 @@ jobs:
   pre-release-gate:
     name: Pre-Release Quality & Security Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Linux System Headers
         run: |
@@ -53,11 +54,12 @@ jobs:
             libwayland-dev \
             libdrm-dev \
             libgbm-dev \
-            libinput-dev \
-            libseat-dev \
-            libudev-dev \
             libxkbcommon-dev \
-            libdbus-1-dev
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-good
 
       - name: Install Stable Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -78,6 +80,9 @@ jobs:
       - name: Run Clippy Linter
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Run Workspace Tests
+        run: cargo test --workspace --all-targets --locked
+
       - name: Run Cargo Audit (NIST & RustSec CVE Verification)
         run: cargo audit --deny warnings
 
@@ -91,6 +96,7 @@ jobs:
     name: Release (${{ matrix.target }})
     needs: [pre-release-gate]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -118,7 +124,7 @@ jobs:
 
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Resolve Release Version
         id: meta
@@ -144,11 +150,9 @@ jobs:
             libwayland-dev \
             libdrm-dev \
             libgbm-dev \
-            libinput-dev \
-            libseat-dev \
-            libudev-dev \
             libxkbcommon-dev \
-            libdbus-1-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
             rpm \
             squashfs-tools \
             desktop-file-utils \
@@ -229,7 +233,7 @@ jobs:
             -OutDir "dist"
 
       - name: Upload Target Release Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-${{ matrix.target }}
           path: dist/*
@@ -242,6 +246,7 @@ jobs:
     name: Checksums & Release Publication
     needs: [build-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Resolve Release Tag & Version
         id: meta
@@ -259,7 +264,7 @@ jobs:
           echo "tag=${RAW_TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Download All Platform Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: release-*
           path: release-assets
@@ -271,7 +276,7 @@ jobs:
           sha256sum * | tee SHA256SUMS.txt
 
       - name: Upload Consolidated Release Bundle Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: perigee-${{ steps.meta.outputs.version }}-all-platforms
           path: release-assets/*
