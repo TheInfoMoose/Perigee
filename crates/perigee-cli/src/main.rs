@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use perigee_cli::{
-    CliCommand, ConnectArgs, USAGE, client_auth_for, resolve_cli_command, run_client_admin,
-    run_client_pair,
+    CliCommand, ConnectArgs, USAGE, client_auth_for_target, resolve_cli_command,
+    resolve_connect_args, run_client_admin, run_client_pair, run_profile_command,
 };
 use perigee_client::{
     ClientSession, ConnectOptions, SessionState, ViewerWindowConfig, connect, run_viewer_window,
@@ -46,6 +46,10 @@ async fn main() -> Result<()> {
             println!("{}", run_client_admin(&admin)?);
             Ok(())
         }
+        CliCommand::Profile(cmd) => {
+            println!("{}", run_profile_command(&cmd)?);
+            Ok(())
+        }
         CliCommand::Pair(args) => {
             println!("{}", run_client_pair(&args).await?);
             Ok(())
@@ -77,9 +81,10 @@ async fn main() -> Result<()> {
 }
 
 async fn run_connect(args: ConnectArgs) -> Result<()> {
-    let auth = client_auth_for(&args)?;
-    let mut opts = ConnectOptions::new(args.target.clone(), auth);
-    opts.interface = args.interface;
+    let resolved = resolve_connect_args(&args)?;
+    let auth = client_auth_for_target(&args, &resolved.target)?;
+    let mut opts = ConnectOptions::new(resolved.target.clone(), auth);
+    opts.interface = resolved.interface.clone();
     opts.handshake_timeout = args.handshake_timeout;
 
     let mut session = connect(opts).await?;
@@ -93,7 +98,10 @@ async fn run_connect(args: ConnectArgs) -> Result<()> {
     );
 
     if args.window {
-        return run_connect_window(session, args.target, args.run_for).await;
+        let window_title = resolved
+            .profile_name
+            .unwrap_or_else(|| resolved.target.clone());
+        return run_connect_window(session, window_title, args.run_for).await;
     }
 
     let frame_count = Arc::new(AtomicU64::new(0));

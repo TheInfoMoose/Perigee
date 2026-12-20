@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 perigee-client = { workspace = true }
+perigee-common = { workspace = true }
 perigee-host = { workspace = true }
 perigee-net = { workspace = true }
 perigee-protocol = { workspace = true }

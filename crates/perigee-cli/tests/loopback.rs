@@ -261,6 +261,7 @@ async fn test_pairing_then_connect() {
         config_dir: Some(client_dir.clone()),
         dump_frame: None,
         window: false,
+        auto_reconnect: None,
     };
     let auth = client_auth_for(&connect_args).expect("auth from the pins pairing wrote");
     let session = tokio::time::timeout(

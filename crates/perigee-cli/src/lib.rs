@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use perigee_common::{ConnectionProfile, ProfileStore};
 use perigee_host::{HostCommand, HostOptions, parse_host_args};
 use perigee_net::{
     ClientAuth, DEFAULT_PAIRING_PORT, IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NODE_KEY_LEN,
@@ -15,8 +16,17 @@ use perigee_net::{
 /// Usage text for `perigee --help`.
 pub const USAGE: &str = "\
 Usage:
-  perigee connect <HOST[:PORT]> [--host-key KEY] [--config-dir DIR] [--interface NAME]
-                  [--for SECONDS] [--timeout SECONDS] [--window]
+  perigee connect <PROFILE|HOST[:PORT]> [--host-key KEY] [--config-dir DIR] [--interface NAME]
+                  [--for SECONDS] [--timeout SECONDS] [--reconnect | --no-reconnect] [--window]
+  perigee profile list [--config-dir DIR]
+  perigee profile add <NAME> <HOST[:PORT]> [--group GROUP] [--interface NAME]
+                      [--reconnect | --no-reconnect] [--config-dir DIR]
+  perigee profile edit <ID|NAME> [--name NAME] [--host HOST[:PORT]] [--group GROUP]
+                       [--interface NAME | --clear-interface] [--reconnect | --no-reconnect]
+                       [--config-dir DIR]
+  perigee profile remove <ID|NAME> [--config-dir DIR]
+  perigee profile export [--output FILE] [--config-dir DIR]
+  perigee profile import <FILE> [--config-dir DIR]
   perigee identity [--config-dir DIR]
   perigee trust add <HOST[:PORT]> <KEY> [--config-dir DIR]
   perigee trust list [--config-dir DIR]
@@ -28,7 +38,8 @@ Usage:
   perigee --version
 
 Subcommands:
-  connect    Open a client session to <HOST[:PORT]> and print live session status
+  connect    Open a client session to a saved profile or <HOST[:PORT]> and print live status
+  profile    Manage saved connection profiles in profiles.json (list|add|edit|remove|export|import)
   identity   Print this machine's node key (created on first use)
   trust      Pin a host's node key for a <HOST[:PORT]> target, list or remove pins
   pair       Pair with a host's pairing window (perigee-host pair): the host trusts this
@@ -37,11 +48,13 @@ Subcommands:
 
 Connect options:
   --host-key <KEY>       Host node key to pin (default: the pin saved with perigee trust add)
-  --config-dir <DIR>     Directory holding identity.key and known_hosts
+  --config-dir <DIR>     Directory holding identity.key, known_hosts, and profiles.json
                          (default: PERIGEE_CONFIG_DIR, else ~/.config/perigee)
   --interface <NAME>     Bind outbound socket to network/VPN interface or IP NAME
   --for <SECONDS>        Disconnect cleanly after whole SECONDS have elapsed
   --timeout <SECONDS>    Handshake timeout in whole SECONDS (default: 5)
+  --reconnect            Enable automatic reconnect (overrides saved profile setting)
+  --no-reconnect         Disable automatic reconnect (overrides saved profile setting)
   --dump-frame <FILE>    Write the first received frame to FILE as a PPM (raw frames only)
   --window               Open a bare wgpu viewer window to display the live remote desktop
 
@@ -80,6 +93,58 @@ pub struct ConnectArgs {
     pub dump_frame: Option<PathBuf>,
     /// Open a bare `wgpu` viewer window (`--window`).
     pub window: bool,
+    /// Override automatic reconnect behavior (`--reconnect` / `--no-reconnect`).
+    pub auto_reconnect: Option<bool>,
+}
+
+/// A `perigee profile` management subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileCommand {
+    /// List all saved connection profiles.
+    List { config_dir: Option<PathBuf> },
+    /// Add a new connection profile.
+    Add {
+        config_dir: Option<PathBuf>,
+        name: String,
+        host: String,
+        group: Option<String>,
+        interface: Option<String>,
+        auto_reconnect: bool,
+    },
+    /// Edit an existing connection profile by ID or friendly name.
+    Edit {
+        config_dir: Option<PathBuf>,
+        id_or_name: String,
+        name: Option<String>,
+        host: Option<String>,
+        group: Option<String>,
+        interface: Option<Option<String>>,
+        auto_reconnect: Option<bool>,
+    },
+    /// Remove an existing connection profile by ID or friendly name.
+    Remove {
+        config_dir: Option<PathBuf>,
+        id_or_name: String,
+    },
+    /// Export saved profiles as JSON (to stdout or `--output FILE`).
+    Export {
+        config_dir: Option<PathBuf>,
+        output: Option<PathBuf>,
+    },
+    /// Import profiles from a JSON file.
+    Import {
+        config_dir: Option<PathBuf>,
+        input: PathBuf,
+    },
+}
+
+/// Connect target and options after resolving a saved profile name or ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConnectTarget {
+    pub target: String,
+    pub interface: Option<String>,
+    pub auto_reconnect: bool,
+    pub profile_name: Option<String>,
 }
 
 /// A `perigee` client key-management subcommand.
@@ -120,6 +185,7 @@ pub struct ClientPairArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Connect(ConnectArgs),
+    Profile(ProfileCommand),
     Admin(ClientAdmin),
     Pair(ClientPairArgs),
     Host(HostCommand),
@@ -141,6 +207,7 @@ pub fn parse_cli_args(args: &[String], host_base: HostOptions) -> Result<CliComm
             Ok(CliCommand::Host(cmd))
         }
         "connect" => parse_connect_args(&args[1..]),
+        "profile" => parse_profile_args(&args[1..]).map(CliCommand::Profile),
         "pair" => parse_pair_args(&args[1..]).map(CliCommand::Pair),
         "identity" | "trust" => parse_client_admin(args).map(CliCommand::Admin),
         other => bail!("unknown command '{other}'; run perigee --help"),
@@ -170,6 +237,7 @@ fn parse_connect_args(args: &[String]) -> Result<CliCommand> {
     let mut config_dir: Option<PathBuf> = None;
     let mut dump_frame: Option<PathBuf> = None;
     let mut window = false;
+    let mut auto_reconnect: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -178,6 +246,20 @@ fn parse_connect_args(args: &[String]) -> Result<CliCommand> {
             "-V" | "--version" => return Ok(CliCommand::Version),
             "--window" => {
                 window = true;
+                i += 1;
+            }
+            "--reconnect" => {
+                if auto_reconnect == Some(false) {
+                    bail!("--reconnect cannot be used with --no-reconnect");
+                }
+                auto_reconnect = Some(true);
+                i += 1;
+            }
+            "--no-reconnect" => {
+                if auto_reconnect == Some(true) {
+                    bail!("--no-reconnect cannot be used with --reconnect");
+                }
+                auto_reconnect = Some(false);
                 i += 1;
             }
             "--interface" => {
@@ -270,7 +352,271 @@ fn parse_connect_args(args: &[String]) -> Result<CliCommand> {
         config_dir,
         dump_frame,
         window,
+        auto_reconnect,
     }))
+}
+
+fn next_flag_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str> {
+    match args.get(index + 1) {
+        Some(val) if !val.trim().is_empty() => Ok(val.as_str()),
+        _ => bail!("{flag} needs a value"),
+    }
+}
+
+fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        bail!("usage: perigee profile list | add | edit | remove | export | import");
+    };
+    let rest = &args[1..];
+    match subcommand {
+        "list" => {
+            let mut config_dir = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--config-dir" => {
+                        let val = next_flag_value(rest, i, "--config-dir")?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    arg => bail!(
+                        "unexpected argument '{arg}'; usage: perigee profile list [--config-dir DIR]"
+                    ),
+                }
+            }
+            Ok(ProfileCommand::List { config_dir })
+        }
+        "add" => {
+            let mut config_dir = None;
+            let mut group = None;
+            let mut interface = None;
+            let mut auto_reconnect: Option<bool> = None;
+            let mut positional: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--config-dir" => {
+                        let val = next_flag_value(rest, i, "--config-dir")?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--group" => {
+                        let val = next_flag_value(rest, i, "--group")?;
+                        group = Some(val.to_string());
+                        i += 2;
+                    }
+                    "--interface" => {
+                        let val = next_flag_value(rest, i, "--interface")?;
+                        interface = Some(val.to_string());
+                        i += 2;
+                    }
+                    "--reconnect" => {
+                        if auto_reconnect == Some(false) {
+                            bail!("--reconnect cannot be used with --no-reconnect");
+                        }
+                        auto_reconnect = Some(true);
+                        i += 1;
+                    }
+                    "--no-reconnect" => {
+                        if auto_reconnect == Some(true) {
+                            bail!("--no-reconnect cannot be used with --reconnect");
+                        }
+                        auto_reconnect = Some(false);
+                        i += 1;
+                    }
+                    arg if arg.starts_with('-') => {
+                        bail!("unknown profile add option '{arg}'; run perigee --help");
+                    }
+                    arg => {
+                        positional.push(arg);
+                        i += 1;
+                    }
+                }
+            }
+            let [name, host] = positional.as_slice() else {
+                bail!(
+                    "usage: perigee profile add <NAME> <HOST[:PORT]> [--group GROUP] [--interface NAME] [--reconnect | --no-reconnect] [--config-dir DIR]"
+                );
+            };
+            Ok(ProfileCommand::Add {
+                config_dir,
+                name: (*name).to_string(),
+                host: (*host).to_string(),
+                group,
+                interface,
+                auto_reconnect: auto_reconnect.unwrap_or(true),
+            })
+        }
+        "edit" => {
+            let mut config_dir = None;
+            let mut name = None;
+            let mut host = None;
+            let mut group = None;
+            let mut interface: Option<Option<String>> = None;
+            let mut auto_reconnect: Option<bool> = None;
+            let mut positional: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--config-dir" => {
+                        let val = next_flag_value(rest, i, "--config-dir")?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--name" => {
+                        let val = next_flag_value(rest, i, "--name")?;
+                        name = Some(val.to_string());
+                        i += 2;
+                    }
+                    "--host" => {
+                        let val = next_flag_value(rest, i, "--host")?;
+                        host = Some(val.to_string());
+                        i += 2;
+                    }
+                    "--group" => {
+                        let val = next_flag_value(rest, i, "--group")?;
+                        group = Some(val.to_string());
+                        i += 2;
+                    }
+                    "--interface" => {
+                        if matches!(interface, Some(None)) {
+                            bail!("--interface cannot be used with --clear-interface");
+                        }
+                        let val = next_flag_value(rest, i, "--interface")?;
+                        interface = Some(Some(val.to_string()));
+                        i += 2;
+                    }
+                    "--clear-interface" => {
+                        if matches!(interface, Some(Some(_))) {
+                            bail!("--clear-interface cannot be used with --interface");
+                        }
+                        interface = Some(None);
+                        i += 1;
+                    }
+                    "--reconnect" => {
+                        if auto_reconnect == Some(false) {
+                            bail!("--reconnect cannot be used with --no-reconnect");
+                        }
+                        auto_reconnect = Some(true);
+                        i += 1;
+                    }
+                    "--no-reconnect" => {
+                        if auto_reconnect == Some(true) {
+                            bail!("--no-reconnect cannot be used with --reconnect");
+                        }
+                        auto_reconnect = Some(false);
+                        i += 1;
+                    }
+                    arg if arg.starts_with('-') => {
+                        bail!("unknown profile edit option '{arg}'; run perigee --help");
+                    }
+                    arg => {
+                        positional.push(arg);
+                        i += 1;
+                    }
+                }
+            }
+            let [id_or_name] = positional.as_slice() else {
+                bail!(
+                    "usage: perigee profile edit <ID|NAME> [--name NAME] [--host HOST[:PORT]] [--group GROUP] [--interface NAME | --clear-interface] [--reconnect | --no-reconnect] [--config-dir DIR]"
+                );
+            };
+            Ok(ProfileCommand::Edit {
+                config_dir,
+                id_or_name: (*id_or_name).to_string(),
+                name,
+                host,
+                group,
+                interface,
+                auto_reconnect,
+            })
+        }
+        "remove" => {
+            let mut config_dir = None;
+            let mut positional: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--config-dir" => {
+                        let val = next_flag_value(rest, i, "--config-dir")?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    arg if arg.starts_with('-') => {
+                        bail!("unknown profile remove option '{arg}'; run perigee --help");
+                    }
+                    arg => {
+                        positional.push(arg);
+                        i += 1;
+                    }
+                }
+            }
+            let [id_or_name] = positional.as_slice() else {
+                bail!("usage: perigee profile remove <ID|NAME> [--config-dir DIR]");
+            };
+            Ok(ProfileCommand::Remove {
+                config_dir,
+                id_or_name: (*id_or_name).to_string(),
+            })
+        }
+        "export" => {
+            let mut config_dir = None;
+            let mut output = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--config-dir" => {
+                        let val = next_flag_value(rest, i, "--config-dir")?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--output" => {
+                        let val = next_flag_value(rest, i, "--output")?;
+                        output = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    arg => bail!(
+                        "unexpected argument '{arg}'; usage: perigee profile export [--output FILE] [--config-dir DIR]"
+                    ),
+                }
+            }
+            Ok(ProfileCommand::Export { config_dir, output })
+        }
+        "import" => {
+            let mut config_dir = None;
+            let mut positional: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--config-dir" => {
+                        let val = next_flag_value(rest, i, "--config-dir")?;
+                        config_dir = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    arg if arg.starts_with('-') => {
+                        bail!("unknown profile import option '{arg}'; run perigee --help");
+                    }
+                    arg => {
+                        positional.push(arg);
+                        i += 1;
+                    }
+                }
+            }
+            let [input] = positional.as_slice() else {
+                bail!("usage: perigee profile import <FILE> [--config-dir DIR]");
+            };
+            if input.trim().is_empty() {
+                bail!("profile import needs a file path");
+            }
+            Ok(ProfileCommand::Import {
+                config_dir,
+                input: PathBuf::from(input),
+            })
+        }
+        other => bail!(
+            "unknown profile subcommand '{other}'; usage: perigee profile list | add | edit | remove | export | import"
+        ),
+    }
 }
 
 fn parse_client_admin(args: &[String]) -> Result<ClientAdmin> {
@@ -373,14 +719,215 @@ pub fn client_config_dir(config_dir: &Option<PathBuf>) -> Result<PathBuf> {
         })
 }
 
+/// Resolves `args.target` against the shared `profiles.json` catalog in the client config
+/// directory. When a saved profile matches by ID or case-insensitive friendly name, its
+/// `host_address`, `vpn_binding`, and `auto_reconnect` are inherited unless overridden on the
+/// command line. Otherwise `args.target` is passed through unchanged.
+pub fn resolve_connect_args(args: &ConnectArgs) -> Result<ResolvedConnectTarget> {
+    let store = ProfileStore::in_config_dir(&client_config_dir(&args.config_dir)?);
+    if let Some(profile) = store.find_by_id_or_name(&args.target)? {
+        return Ok(ResolvedConnectTarget {
+            target: profile.host_address,
+            interface: args.interface.clone().or(profile.vpn_binding),
+            auto_reconnect: args.auto_reconnect.unwrap_or(profile.auto_reconnect),
+            profile_name: Some(profile.friendly_name),
+        });
+    }
+    Ok(ResolvedConnectTarget {
+        target: args.target.clone(),
+        interface: args.interface.clone(),
+        auto_reconnect: args.auto_reconnect.unwrap_or(false),
+        profile_name: None,
+    })
+}
+
+/// Builds the mutual-TLS credentials for `perigee connect`: this machine's node identity, and
+/// the host key from `--host-key` or from the `known_hosts` pin saved for `target`.
+pub fn client_auth_for_target(args: &ConnectArgs, target: &str) -> Result<ClientAuth> {
+    perigee_client::load_client_auth(&client_config_dir(&args.config_dir)?, target, args.host_key)
+}
+
 /// Builds the mutual-TLS credentials for `perigee connect`: this machine's node identity, and
 /// the host key from `--host-key` or from the `known_hosts` pin saved for `args.target`.
 pub fn client_auth_for(args: &ConnectArgs) -> Result<ClientAuth> {
-    perigee_client::load_client_auth(
-        &client_config_dir(&args.config_dir)?,
-        &args.target,
-        args.host_key,
-    )
+    client_auth_for_target(args, &args.target)
+}
+
+/// Runs a `perigee profile` subcommand against the shared `profiles.json` store and returns
+/// the text to print.
+pub fn run_profile_command(cmd: &ProfileCommand) -> Result<String> {
+    match cmd {
+        ProfileCommand::List { config_dir } => {
+            let store = ProfileStore::in_config_dir(&client_config_dir(config_dir)?);
+            let profiles = store.list()?;
+            if profiles.is_empty() {
+                return Ok("(no saved profiles)".to_string());
+            }
+            Ok(profiles
+                .iter()
+                .map(|profile| {
+                    format!(
+                        "{}\t{}\t{}\tgroup={}\tinterface={}\tauto_reconnect={}",
+                        profile.id,
+                        profile.friendly_name,
+                        profile.host_address,
+                        profile.group_name,
+                        profile.vpn_binding.as_deref().unwrap_or("default"),
+                        profile.auto_reconnect,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        ProfileCommand::Add {
+            config_dir,
+            name,
+            host,
+            group,
+            interface,
+            auto_reconnect,
+        } => {
+            let trimmed_name = name.trim();
+            if trimmed_name.is_empty() {
+                bail!("profile name must not be empty");
+            }
+            let trimmed_host = host.trim();
+            if trimmed_host.is_empty() {
+                bail!("profile host must not be empty");
+            }
+            let group_name = match group {
+                Some(group) => {
+                    let trimmed = group.trim();
+                    if trimmed.is_empty() {
+                        bail!("profile group must not be empty");
+                    }
+                    trimmed.to_string()
+                }
+                None => "Group 1".to_string(),
+            };
+            let vpn_binding = match interface {
+                Some(iface) => {
+                    let trimmed = iface.trim();
+                    if trimmed.is_empty() {
+                        bail!("profile interface must not be empty");
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => None,
+            };
+            let store = ProfileStore::in_config_dir(&client_config_dir(config_dir)?);
+            let profile = ConnectionProfile {
+                friendly_name: trimmed_name.to_string(),
+                group_name,
+                host_address: trimmed_host.to_string(),
+                vpn_binding,
+                auto_reconnect: *auto_reconnect,
+                ..ConnectionProfile::default()
+            };
+            let saved = store.upsert(profile)?;
+            Ok(format!(
+                "added profile {} ({}) -> {}",
+                saved.friendly_name, saved.id, saved.host_address
+            ))
+        }
+        ProfileCommand::Edit {
+            config_dir,
+            id_or_name,
+            name,
+            host,
+            group,
+            interface,
+            auto_reconnect,
+        } => {
+            if name.is_none()
+                && host.is_none()
+                && group.is_none()
+                && interface.is_none()
+                && auto_reconnect.is_none()
+            {
+                bail!("profile edit requires at least one field to update");
+            }
+            let store = ProfileStore::in_config_dir(&client_config_dir(config_dir)?);
+            let Some(mut profile) = store.find_by_id_or_name(id_or_name)? else {
+                bail!("connection profile '{}' not found", id_or_name.trim());
+            };
+            if let Some(new_name) = name {
+                let trimmed = new_name.trim();
+                if trimmed.is_empty() {
+                    bail!("profile name must not be empty");
+                }
+                profile.friendly_name = trimmed.to_string();
+            }
+            if let Some(new_host) = host {
+                let trimmed = new_host.trim();
+                if trimmed.is_empty() {
+                    bail!("profile host must not be empty");
+                }
+                profile.host_address = trimmed.to_string();
+            }
+            if let Some(new_group) = group {
+                let trimmed = new_group.trim();
+                if trimmed.is_empty() {
+                    bail!("profile group must not be empty");
+                }
+                profile.group_name = trimmed.to_string();
+            }
+            if let Some(new_interface) = interface {
+                profile.vpn_binding = match new_interface {
+                    Some(iface) => {
+                        let trimmed = iface.trim();
+                        if trimmed.is_empty() {
+                            bail!("profile interface must not be empty");
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    None => None,
+                };
+            }
+            if let Some(reconnect) = auto_reconnect {
+                profile.auto_reconnect = *reconnect;
+            }
+            let saved = store.upsert(profile)?;
+            Ok(format!(
+                "updated profile {} ({}) -> {}",
+                saved.friendly_name, saved.id, saved.host_address
+            ))
+        }
+        ProfileCommand::Remove {
+            config_dir,
+            id_or_name,
+        } => {
+            let store = ProfileStore::in_config_dir(&client_config_dir(config_dir)?);
+            let removed = store.remove(id_or_name)?;
+            Ok(format!(
+                "removed profile {} ({})",
+                removed.friendly_name, removed.id
+            ))
+        }
+        ProfileCommand::Export { config_dir, output } => {
+            let store = ProfileStore::in_config_dir(&client_config_dir(config_dir)?);
+            let json = store.export_json()?;
+            if let Some(path) = output {
+                std::fs::write(path, &json).with_context(|| {
+                    format!("failed to write exported profiles to {}", path.display())
+                })?;
+                Ok(format!("exported profiles to {}", path.display()))
+            } else {
+                Ok(json)
+            }
+        }
+        ProfileCommand::Import { config_dir, input } => {
+            let store = ProfileStore::in_config_dir(&client_config_dir(config_dir)?);
+            let json = std::fs::read_to_string(input)
+                .with_context(|| format!("failed to read profiles from {}", input.display()))?;
+            let imported = store.import_json(&json)?;
+            Ok(format!(
+                "imported {} profile(s) from {}",
+                imported.len(),
+                input.display()
+            ))
+        }
+    }
 }
 
 /// Runs a client key-management subcommand and returns the text to print.
@@ -478,6 +1025,7 @@ mod tests {
                 config_dir: None,
                 dump_frame: None,
                 window: false,
+                auto_reconnect: None,
             })
         );
 
@@ -506,6 +1054,7 @@ mod tests {
                 config_dir: None,
                 dump_frame: None,
                 window: false,
+                auto_reconnect: None,
             })
         );
     }
@@ -679,6 +1228,7 @@ mod tests {
             config_dir: Some(dir.clone()),
             dump_frame: None,
             window: false,
+            auto_reconnect: None,
         };
         let err = client_auth_for(&args).unwrap_err();
         assert!(
@@ -777,6 +1327,7 @@ mod tests {
             config_dir: config_dir.clone(),
             dump_frame: None,
             window: false,
+            auto_reconnect: None,
         };
         assert_eq!(client_auth_for(&args).unwrap().host_key, key);
         run_client_admin(&ClientAdmin::TrustRemove {
@@ -909,5 +1460,456 @@ mod tests {
                 "expected error mentioning --dump-frame and --window, got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_profile_subcommands_and_connect_reconnect_flags() {
+        let base = HostOptions::default;
+
+        // connect --reconnect / --no-reconnect and conflict rejection
+        let CliCommand::Connect(reconnect_args) =
+            parse_cli_args(&s(&["connect", "192.0.2.10:4433", "--reconnect"]), base()).unwrap()
+        else {
+            panic!("expected Connect");
+        };
+        assert_eq!(reconnect_args.auto_reconnect, Some(true));
+
+        let CliCommand::Connect(no_reconnect_args) = parse_cli_args(
+            &s(&["connect", "192.0.2.10:4433", "--no-reconnect"]),
+            base(),
+        )
+        .unwrap() else {
+            panic!("expected Connect");
+        };
+        assert_eq!(no_reconnect_args.auto_reconnect, Some(false));
+
+        assert!(
+            parse_cli_args(
+                &s(&[
+                    "connect",
+                    "192.0.2.10:4433",
+                    "--reconnect",
+                    "--no-reconnect",
+                ]),
+                base(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(
+                &s(&[
+                    "connect",
+                    "192.0.2.10:4433",
+                    "--no-reconnect",
+                    "--reconnect",
+                ]),
+                base(),
+            )
+            .is_err()
+        );
+
+        // profile list
+        assert_eq!(
+            parse_cli_args(
+                &s(&["profile", "list", "--config-dir", "/tmp/perigee-test"]),
+                base(),
+            )
+            .unwrap(),
+            CliCommand::Profile(ProfileCommand::List {
+                config_dir: Some(PathBuf::from("/tmp/perigee-test")),
+            })
+        );
+
+        // profile add (default auto_reconnect = true)
+        assert_eq!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "add",
+                    "Lab Alpha",
+                    "192.0.2.10:4433",
+                    "--group",
+                    "Lab",
+                    "--interface",
+                    "wg0",
+                    "--config-dir",
+                    "/tmp/perigee-test",
+                ]),
+                base(),
+            )
+            .unwrap(),
+            CliCommand::Profile(ProfileCommand::Add {
+                config_dir: Some(PathBuf::from("/tmp/perigee-test")),
+                name: "Lab Alpha".to_string(),
+                host: "192.0.2.10:4433".to_string(),
+                group: Some("Lab".to_string()),
+                interface: Some("wg0".to_string()),
+                auto_reconnect: true,
+            })
+        );
+
+        // profile add with --no-reconnect and conflict rejection
+        assert_eq!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "add",
+                    "Lab Beta",
+                    "192.0.2.11:4433",
+                    "--no-reconnect"
+                ]),
+                base(),
+            )
+            .unwrap(),
+            CliCommand::Profile(ProfileCommand::Add {
+                config_dir: None,
+                name: "Lab Beta".to_string(),
+                host: "192.0.2.11:4433".to_string(),
+                group: None,
+                interface: None,
+                auto_reconnect: false,
+            })
+        );
+        assert!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "add",
+                    "Lab Beta",
+                    "192.0.2.11:4433",
+                    "--reconnect",
+                    "--no-reconnect",
+                ]),
+                base(),
+            )
+            .is_err()
+        );
+
+        // profile edit (fields, --clear-interface, conflicts)
+        assert_eq!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "edit",
+                    "Lab Alpha",
+                    "--name",
+                    "Lab Prime",
+                    "--host",
+                    "192.0.2.12:4433",
+                    "--group",
+                    "Prod",
+                    "--clear-interface",
+                    "--no-reconnect",
+                    "--config-dir",
+                    "/tmp/perigee-test",
+                ]),
+                base(),
+            )
+            .unwrap(),
+            CliCommand::Profile(ProfileCommand::Edit {
+                config_dir: Some(PathBuf::from("/tmp/perigee-test")),
+                id_or_name: "Lab Alpha".to_string(),
+                name: Some("Lab Prime".to_string()),
+                host: Some("192.0.2.12:4433".to_string()),
+                group: Some("Prod".to_string()),
+                interface: Some(None),
+                auto_reconnect: Some(false),
+            })
+        );
+        assert!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "edit",
+                    "Lab Alpha",
+                    "--interface",
+                    "wg0",
+                    "--clear-interface",
+                ]),
+                base(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "edit",
+                    "Lab Alpha",
+                    "--reconnect",
+                    "--no-reconnect",
+                ]),
+                base(),
+            )
+            .is_err()
+        );
+
+        // profile remove
+        assert_eq!(
+            parse_cli_args(&s(&["profile", "remove", "Lab Prime"]), base()).unwrap(),
+            CliCommand::Profile(ProfileCommand::Remove {
+                config_dir: None,
+                id_or_name: "Lab Prime".to_string(),
+            })
+        );
+
+        // profile export & import
+        assert_eq!(
+            parse_cli_args(
+                &s(&["profile", "export", "--output", "/tmp/profiles-export.json"]),
+                base(),
+            )
+            .unwrap(),
+            CliCommand::Profile(ProfileCommand::Export {
+                config_dir: None,
+                output: Some(PathBuf::from("/tmp/profiles-export.json")),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "import",
+                    "/tmp/profiles-export.json",
+                    "--config-dir",
+                    "/tmp/perigee-test",
+                ]),
+                base(),
+            )
+            .unwrap(),
+            CliCommand::Profile(ProfileCommand::Import {
+                config_dir: Some(PathBuf::from("/tmp/perigee-test")),
+                input: PathBuf::from("/tmp/profiles-export.json"),
+            })
+        );
+
+        // unknown profile subcommand returns usage error
+        let unknown_err = parse_cli_args(&s(&["profile", "frobnicate"]), base()).unwrap_err();
+        let msg = unknown_err.to_string();
+        assert!(
+            msg.contains("usage:") && msg.contains("profile"),
+            "expected usage error for unknown profile subcommand, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_run_profile_command_crud_and_import_export() {
+        let dir =
+            std::env::temp_dir().join(format!("perigee-cli-profiles-crud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config_dir = Some(dir.clone());
+        let export_file = dir.join("exported-profiles.json");
+
+        // 1. list empty
+        assert_eq!(
+            run_profile_command(&ProfileCommand::List {
+                config_dir: config_dir.clone(),
+            })
+            .unwrap(),
+            "(no saved profiles)"
+        );
+
+        // 2. add
+        let added_msg = run_profile_command(&ProfileCommand::Add {
+            config_dir: config_dir.clone(),
+            name: "Workstation Alpha".to_string(),
+            host: "192.0.2.10:4433".to_string(),
+            group: None,
+            interface: Some("wg0".to_string()),
+            auto_reconnect: true,
+        })
+        .unwrap();
+        assert!(added_msg.contains("Workstation Alpha"), "got: {added_msg}");
+        assert!(added_msg.contains("192.0.2.10:4433"), "got: {added_msg}");
+
+        // 3. list non-empty
+        let listed = run_profile_command(&ProfileCommand::List {
+            config_dir: config_dir.clone(),
+        })
+        .unwrap();
+        assert_eq!(listed.lines().count(), 1);
+        assert!(listed.contains("Workstation Alpha"), "got: {listed}");
+        assert!(listed.contains("192.0.2.10:4433"), "got: {listed}");
+        assert!(listed.contains("Group 1"), "got: {listed}");
+        assert!(listed.contains("wg0"), "got: {listed}");
+        assert!(listed.contains("true"), "got: {listed}");
+
+        // 4. edit (error when no fields provided, then real edit)
+        assert!(
+            run_profile_command(&ProfileCommand::Edit {
+                config_dir: config_dir.clone(),
+                id_or_name: "Workstation Alpha".to_string(),
+                name: None,
+                host: None,
+                group: None,
+                interface: None,
+                auto_reconnect: None,
+            })
+            .is_err()
+        );
+        let edited_msg = run_profile_command(&ProfileCommand::Edit {
+            config_dir: config_dir.clone(),
+            id_or_name: "workstation alpha".to_string(),
+            name: Some("Workstation Prime".to_string()),
+            host: Some("host.example.com:4433".to_string()),
+            group: Some("Engineering".to_string()),
+            interface: Some(None),
+            auto_reconnect: Some(false),
+        })
+        .unwrap();
+        assert!(
+            edited_msg.contains("Workstation Prime"),
+            "got: {edited_msg}"
+        );
+        assert!(
+            edited_msg.contains("host.example.com:4433"),
+            "got: {edited_msg}"
+        );
+
+        let listed_after_edit = run_profile_command(&ProfileCommand::List {
+            config_dir: config_dir.clone(),
+        })
+        .unwrap();
+        assert!(listed_after_edit.contains("Workstation Prime"));
+        assert!(listed_after_edit.contains("host.example.com:4433"));
+        assert!(listed_after_edit.contains("Engineering"));
+        assert!(listed_after_edit.contains("default"));
+        assert!(listed_after_edit.contains("false"));
+
+        // 5. export --output
+        let export_msg = run_profile_command(&ProfileCommand::Export {
+            config_dir: config_dir.clone(),
+            output: Some(export_file.clone()),
+        })
+        .unwrap();
+        assert!(
+            export_msg.contains(&export_file.display().to_string()),
+            "got: {export_msg}"
+        );
+        assert!(export_file.exists());
+
+        // 6. remove
+        let removed_msg = run_profile_command(&ProfileCommand::Remove {
+            config_dir: config_dir.clone(),
+            id_or_name: "Workstation Prime".to_string(),
+        })
+        .unwrap();
+        assert!(
+            removed_msg.contains("Workstation Prime"),
+            "got: {removed_msg}"
+        );
+        assert_eq!(
+            run_profile_command(&ProfileCommand::List {
+                config_dir: config_dir.clone(),
+            })
+            .unwrap(),
+            "(no saved profiles)"
+        );
+
+        // 7. import
+        let imported_msg = run_profile_command(&ProfileCommand::Import {
+            config_dir: config_dir.clone(),
+            input: export_file.clone(),
+        })
+        .unwrap();
+        assert!(imported_msg.contains("1"), "got: {imported_msg}");
+
+        // 8. list restored
+        let restored = run_profile_command(&ProfileCommand::List { config_dir }).unwrap();
+        assert_eq!(restored.lines().count(), 1);
+        assert!(restored.contains("Workstation Prime"), "got: {restored}");
+        assert!(
+            restored.contains("host.example.com:4433"),
+            "got: {restored}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_connect_args_profile_vs_raw_host() {
+        let dir = std::env::temp_dir().join(format!(
+            "perigee-cli-resolve-profile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = ProfileStore::in_config_dir(&dir);
+        let saved = store
+            .upsert(ConnectionProfile {
+                id: "prof-lab-1".to_string(),
+                friendly_name: "Lab Workstation".to_string(),
+                group_name: "Lab".to_string(),
+                host_address: "192.0.2.50:4433".to_string(),
+                vpn_binding: Some("wg0".to_string()),
+                auto_reconnect: true,
+                ..ConnectionProfile::default()
+            })
+            .unwrap();
+
+        let make_args =
+            |target: &str, interface: Option<&str>, auto_reconnect: Option<bool>| ConnectArgs {
+                target: target.to_string(),
+                interface: interface.map(str::to_string),
+                run_for: None,
+                handshake_timeout: perigee_client::DEFAULT_HANDSHAKE_TIMEOUT,
+                host_key: None,
+                config_dir: Some(dir.clone()),
+                dump_frame: None,
+                window: false,
+                auto_reconnect,
+            };
+
+        // Resolve by case-insensitive friendly name (inherits host, vpn_binding, auto_reconnect)
+        let by_name = resolve_connect_args(&make_args("lab workstation", None, None)).unwrap();
+        assert_eq!(
+            by_name,
+            ResolvedConnectTarget {
+                target: "192.0.2.50:4433".to_string(),
+                interface: Some("wg0".to_string()),
+                auto_reconnect: true,
+                profile_name: Some("Lab Workstation".to_string()),
+            }
+        );
+
+        // Resolve by ID with CLI overrides (--interface and --no-reconnect)
+        let by_id_override =
+            resolve_connect_args(&make_args(&saved.id, Some("tailscale0"), Some(false))).unwrap();
+        assert_eq!(
+            by_id_override,
+            ResolvedConnectTarget {
+                target: "192.0.2.50:4433".to_string(),
+                interface: Some("tailscale0".to_string()),
+                auto_reconnect: false,
+                profile_name: Some("Lab Workstation".to_string()),
+            }
+        );
+
+        // Raw host target passes through unchanged
+        let raw_host = resolve_connect_args(&make_args("192.0.2.10:4433", None, None)).unwrap();
+        assert_eq!(
+            raw_host,
+            ResolvedConnectTarget {
+                target: "192.0.2.10:4433".to_string(),
+                interface: None,
+                auto_reconnect: false,
+                profile_name: None,
+            }
+        );
+
+        // Raw host with explicit --reconnect and --interface
+        let raw_with_flags =
+            resolve_connect_args(&make_args("192.0.2.10:4433", Some("eth0"), Some(true))).unwrap();
+        assert_eq!(
+            raw_with_flags,
+            ResolvedConnectTarget {
+                target: "192.0.2.10:4433".to_string(),
+                interface: Some("eth0".to_string()),
+                auto_reconnect: true,
+                profile_name: None,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
