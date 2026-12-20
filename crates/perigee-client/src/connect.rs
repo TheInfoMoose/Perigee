@@ -23,6 +23,47 @@ pub const DEFAULT_PERIGEE_PORT: u16 = 4433;
 /// Default maximum time to wait for a session handshake response after QUIC connects.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default initial backoff delay before the first automatic reconnect attempt.
+pub const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Default maximum backoff delay between automatic reconnect attempts.
+pub const DEFAULT_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Bounded exponential backoff policy for automatic session reconnect loops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    /// Maximum number of reconnect attempts before terminating (`None` retries until cancelled).
+    pub max_attempts: Option<u32>,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: DEFAULT_RECONNECT_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_RECONNECT_MAX_BACKOFF,
+            max_attempts: None,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// Computes the bounded exponential backoff delay for `attempt` (1-indexed).
+    ///
+    /// Returns `initial_backoff.min(max_backoff)` for `attempt <= 1` and doubles
+    /// on each subsequent attempt without integer overflow, capped at `max_backoff`.
+    pub fn backoff_for_attempt(&self, attempt: u32) -> Duration {
+        if attempt <= 1 {
+            return self.initial_backoff.min(self.max_backoff);
+        }
+        let shift = (attempt - 1).min(30);
+        self.initial_backoff
+            .saturating_mul(1u32 << shift)
+            .min(self.max_backoff)
+    }
+}
+
 /// Parses or resolves a target host address string into a [`SocketAddr`].
 ///
 /// Accepts `ip:port`, `[ipv6]:port`, bare IP addresses (defaulting to port `4433`),
@@ -264,6 +305,141 @@ pub async fn connect_with_channel_manager(
                 "no handshake response from {target_addr} within {timeout:?}"
             ))
             .with_context(|| format!("Handshake with '{target_label}' timed out"))
+        }
+    }
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow_and_update() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Repeatedly attempts to establish a [`ClientSession`] using bounded exponential backoff
+/// from `policy`, publishing [`SessionState::Reconnecting`] transitions to `status_tx`
+/// until a connection succeeds, `policy.max_attempts` is exhausted, or `cancel_rx` becomes `true`.
+pub async fn connect_with_reconnect(
+    options: ConnectOptions,
+    policy: ReconnectPolicy,
+    initial_reason: impl Into<String>,
+    cancel_rx: watch::Receiver<bool>,
+    status_tx: Option<&watch::Sender<SessionState>>,
+) -> Result<ClientSession> {
+    let enable_clipboard = options.session.enable_clipboard;
+    connect_with_reconnect_using(
+        options,
+        policy,
+        initial_reason,
+        cancel_rx,
+        status_tx,
+        move || {
+            Arc::new(if enable_clipboard {
+                VirtualChannelManager::new()
+            } else {
+                VirtualChannelManager::new_in_memory()
+            })
+        },
+    )
+    .await
+}
+
+/// Like [`connect_with_reconnect`], but constructs a fresh [`VirtualChannelManager`] for each
+/// attempt using `make_channel_manager`.
+pub async fn connect_with_reconnect_using<F>(
+    options: ConnectOptions,
+    policy: ReconnectPolicy,
+    initial_reason: impl Into<String>,
+    mut cancel_rx: watch::Receiver<bool>,
+    status_tx: Option<&watch::Sender<SessionState>>,
+    mut make_channel_manager: F,
+) -> Result<ClientSession>
+where
+    F: FnMut() -> Arc<VirtualChannelManager>,
+{
+    let mut last_reason = initial_reason.into();
+    let mut attempt: u32 = 1;
+
+    loop {
+        if let Some(max) = policy.max_attempts
+            && attempt > max
+        {
+            let reason = format!("reconnect exhausted after {max} attempt(s): {last_reason}");
+            if let Some(tx) = status_tx {
+                let _ = tx.send(SessionState::Terminated {
+                    reason: reason.clone(),
+                });
+            }
+            return Err(anyhow!(reason));
+        }
+
+        if *cancel_rx.borrow_and_update() {
+            if let Some(tx) = status_tx {
+                let _ = tx.send(SessionState::Terminated {
+                    reason: String::from("reconnect cancelled"),
+                });
+            }
+            return Err(anyhow!("reconnect cancelled"));
+        }
+
+        if let Some(tx) = status_tx {
+            let _ = tx.send(SessionState::Reconnecting {
+                attempt,
+                reason: last_reason.clone(),
+            });
+        }
+
+        let backoff = policy.backoff_for_attempt(attempt);
+        tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel_rx) => {
+                if let Some(tx) = status_tx {
+                    let _ = tx.send(SessionState::Terminated {
+                        reason: String::from("reconnect cancelled"),
+                    });
+                }
+                return Err(anyhow!("reconnect cancelled"));
+            }
+            () = tokio::time::sleep(backoff) => {}
+        }
+
+        let attempt_result = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel_rx) => {
+                if let Some(tx) = status_tx {
+                    let _ = tx.send(SessionState::Terminated {
+                        reason: String::from("reconnect cancelled"),
+                    });
+                }
+                return Err(anyhow!("reconnect cancelled"));
+            }
+            res = connect_with_channel_manager(options.clone(), make_channel_manager()) => res,
+        };
+
+        match attempt_result {
+            Ok(session) => {
+                if *cancel_rx.borrow_and_update() {
+                    session.disconnect("reconnect cancelled").await;
+                    if let Some(tx) = status_tx {
+                        let _ = tx.send(SessionState::Terminated {
+                            reason: String::from("reconnect cancelled"),
+                        });
+                    }
+                    return Err(anyhow!("reconnect cancelled"));
+                }
+                if let Some(tx) = status_tx {
+                    let _ = tx.send(SessionState::Active);
+                }
+                return Ok(session);
+            }
+            Err(err) => {
+                last_reason = format!("{err:#}");
+                attempt = attempt.saturating_add(1);
+            }
         }
     }
 }
@@ -585,5 +761,283 @@ mod tests {
             "unexpected error: {err:#}"
         );
         let _ = with_timeout("server task", server_task).await.unwrap();
+    }
+
+    #[test]
+    fn test_reconnect_policy_exponential_backoff_bounds() {
+        let default_policy = ReconnectPolicy::default();
+        assert_eq!(
+            default_policy.initial_backoff,
+            DEFAULT_RECONNECT_INITIAL_BACKOFF
+        );
+        assert_eq!(default_policy.max_backoff, DEFAULT_RECONNECT_MAX_BACKOFF);
+        assert_eq!(default_policy.max_attempts, None);
+
+        let policy = ReconnectPolicy {
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(30),
+            max_attempts: None,
+        };
+        assert_eq!(policy.backoff_for_attempt(0), Duration::from_millis(500));
+        assert_eq!(policy.backoff_for_attempt(1), Duration::from_millis(500));
+        assert_eq!(policy.backoff_for_attempt(2), Duration::from_secs(1));
+        assert_eq!(policy.backoff_for_attempt(3), Duration::from_secs(2));
+        assert_eq!(policy.backoff_for_attempt(10), Duration::from_secs(30));
+        assert_eq!(
+            policy.backoff_for_attempt(u32::MAX),
+            Duration::from_secs(30)
+        );
+
+        let clamped = ReconnectPolicy {
+            initial_backoff: Duration::from_secs(60),
+            max_backoff: Duration::from_secs(10),
+            max_attempts: Some(3),
+        };
+        assert_eq!(clamped.backoff_for_attempt(0), Duration::from_secs(10));
+        assert_eq!(clamped.backoff_for_attempt(1), Duration::from_secs(10));
+        assert_eq!(
+            clamped.backoff_for_attempt(u32::MAX),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connect_with_reconnect_recovers_and_publishes_reconnecting_state() {
+        let peers = LoopbackPeers::generate().unwrap();
+        let first_listener = QuicServerListener::bind_mtls(
+            "127.0.0.1:0".parse().unwrap(),
+            QuicTransportConfig::default(),
+            peers.server_auth(),
+        )
+        .expect("Failed to bind initial QUIC listener");
+        let server_addr = first_listener.local_addr().unwrap();
+
+        let server_auth = peers.server_auth();
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: reject handshake, then close and reopen on the same loopback port.
+            let first_conn = with_timeout("server accept attempt 1", first_listener.accept())
+                .await
+                .expect("Server failed to accept attempt 1");
+            let _hello = with_timeout(
+                "server recv ClientHello attempt 1",
+                first_conn.recv_uni_message(),
+            )
+            .await
+            .expect("Failed to read ClientHello on attempt 1");
+            with_timeout(
+                "server reject attempt 1",
+                first_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: false,
+                        session_token: None,
+                        error_message: Some(String::from("host restarting")),
+                    },
+                )),
+            )
+            .await
+            .expect("Failed to send rejection on attempt 1");
+            first_conn.connection.close(0u32.into(), b"restarting");
+            drop(first_conn);
+            first_listener.endpoint.close(0u32.into(), b"restarting");
+            first_listener.endpoint.wait_idle().await;
+            drop(first_listener);
+
+            let reopened_listener = {
+                let mut attempts = 0u32;
+                loop {
+                    match QuicServerListener::bind_mtls(
+                        server_addr,
+                        QuicTransportConfig::default(),
+                        server_auth.clone(),
+                    ) {
+                        Ok(listener) => break listener,
+                        Err(err) if attempts < 20 => {
+                            attempts += 1;
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let _ = err;
+                        }
+                        Err(err) => {
+                            panic!("Failed to reopen QUIC listener on loopback port: {err:#}")
+                        }
+                    }
+                }
+            };
+
+            let second_conn = with_timeout("server accept attempt 2", reopened_listener.accept())
+                .await
+                .expect("Server failed to accept attempt 2");
+            let hello = with_timeout(
+                "server recv ClientHello attempt 2",
+                second_conn.recv_uni_message(),
+            )
+            .await
+            .expect("Failed to read ClientHello on attempt 2");
+            assert!(matches!(
+                hello,
+                WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
+            ));
+            with_timeout(
+                "server send AuthResponse attempt 2",
+                second_conn.send_uni_message(&WireMessage::Handshake(
+                    HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(String::from("tok-reconnect-02")),
+                        error_message: None,
+                    },
+                )),
+            )
+            .await
+            .expect("Failed to send AuthResponse on attempt 2");
+            (reopened_listener, second_conn)
+        });
+
+        let (status_tx, mut status_rx) = watch::channel(SessionState::Connecting);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let status_observer = tokio::spawn(async move {
+            let mut observed = Vec::new();
+            while status_rx.changed().await.is_ok() {
+                let state = status_rx.borrow().clone();
+                let is_active = matches!(state, SessionState::Active);
+                observed.push(state);
+                if is_active {
+                    break;
+                }
+            }
+            observed
+        });
+
+        let policy = ReconnectPolicy {
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(80),
+            max_attempts: Some(5),
+        };
+        let options = ConnectOptions::new(server_addr.to_string(), peers.client_auth());
+        let session = with_timeout(
+            "connect_with_reconnect_using",
+            connect_with_reconnect_using(
+                options,
+                policy,
+                "connection lost",
+                cancel_rx,
+                Some(&status_tx),
+                || Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
+        )
+        .await
+        .expect("reconnect should recover and return a live session");
+
+        assert_eq!(session.state(), SessionState::Active);
+
+        let observed = with_timeout("status observer", status_observer)
+            .await
+            .unwrap();
+        assert!(
+            observed
+                .iter()
+                .any(|s| matches!(s, SessionState::Reconnecting { attempt: 1, .. })),
+            "expected SessionState::Reconnecting {{ attempt: 1, .. }}, observed: {observed:?}"
+        );
+        assert!(
+            observed
+                .iter()
+                .any(|s| matches!(s, SessionState::Reconnecting { attempt: 2, .. })),
+            "expected SessionState::Reconnecting {{ attempt: 2, .. }}, observed: {observed:?}"
+        );
+        assert_eq!(observed.last(), Some(&SessionState::Active));
+
+        with_timeout("client disconnect", session.disconnect("test done")).await;
+        let _ = with_timeout("server task", server_task).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_connect_with_reconnect_respects_max_attempts_and_cancel() {
+        let peers = LoopbackPeers::generate().unwrap();
+
+        // (a) Unreachable port with max_attempts: Some(2) fails and sets SessionState::Terminated.
+        let probe_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let unused_addr = probe_socket.local_addr().unwrap();
+        drop(probe_socket);
+
+        let (status_tx, status_rx) = watch::channel(SessionState::Connecting);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut options = ConnectOptions::new(unused_addr.to_string(), peers.client_auth());
+        options.handshake_timeout = Duration::from_millis(200);
+        let policy = ReconnectPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            max_attempts: Some(2),
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_with_reconnect_using(
+                options,
+                policy,
+                "peer unreachable",
+                cancel_rx,
+                Some(&status_tx),
+                || Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
+        )
+        .await
+        .expect("max_attempts reconnect should finish within timeout");
+        let Err(err) = result else {
+            panic!("expected reconnect to fail after exhausting max_attempts");
+        };
+        let err_text = format!("{err:#}");
+        assert!(
+            err_text.contains('2'),
+            "expected error to mention max attempts (2), got: {err_text}"
+        );
+        assert!(
+            matches!(&*status_rx.borrow(), SessionState::Terminated { .. }),
+            "expected SessionState::Terminated, got: {:?}",
+            *status_rx.borrow()
+        );
+
+        // (b) Cancelling during a 10 s backoff returns Err within 250 ms.
+        let (cancel_status_tx, cancel_status_rx) = watch::channel(SessionState::Connecting);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_options = ConnectOptions::new(unused_addr.to_string(), peers.client_auth());
+        let long_backoff_policy = ReconnectPolicy {
+            initial_backoff: Duration::from_secs(10),
+            max_backoff: Duration::from_secs(10),
+            max_attempts: None,
+        };
+
+        let cancel_trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let start = std::time::Instant::now();
+        let cancel_result = tokio::time::timeout(
+            Duration::from_millis(250),
+            connect_with_reconnect_using(
+                cancel_options,
+                long_backoff_policy,
+                "connection lost",
+                cancel_rx,
+                Some(&cancel_status_tx),
+                || Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
+        )
+        .await
+        .expect("cancelled reconnect must return within 250 ms");
+        assert!(
+            cancel_result.is_err(),
+            "expected cancelled reconnect to return Err"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "expected cancellation within 250 ms, took {:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(&*cancel_status_rx.borrow(), SessionState::Terminated { .. }),
+            "expected SessionState::Terminated on cancel, got: {:?}",
+            *cancel_status_rx.borrow()
+        );
+        let _ = cancel_trigger.await;
     }
 }

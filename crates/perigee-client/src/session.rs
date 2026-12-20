@@ -77,7 +77,7 @@ pub enum SessionState {
     Connecting,
     Authenticating,
     Active,
-    /// Reserved for session resume (Phase 4); not sent yet.
+    /// Emitted by reconnect loops during bounded exponential backoff between connection attempts.
     Reconnecting {
         attempt: u32,
         reason: String,
