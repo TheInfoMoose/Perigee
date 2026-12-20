@@ -5,9 +5,11 @@
 
 pub mod env;
 pub mod models;
+pub mod store;
 
 pub use env::*;
 pub use models::*;
+pub use store::*;
 
 #[cfg(test)]
 mod tests {
