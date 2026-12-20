@@ -13,7 +13,10 @@ use cosmic::widget::{
 };
 use cosmic::{Application, Element};
 
-use perigee_common::{ConnectionProfile, RuntimeEnvironment};
+use perigee_common::{
+    ConnectionProfile, PROFILE_STORE_SCHEMA_VERSION, ProfileCatalog, ProfileStore,
+    RuntimeEnvironment,
+};
 use perigee_protocol::WireMessage;
 
 use crate::{
@@ -76,6 +79,7 @@ pub struct PerigeeApp {
     pub trust_state: TrustUiState,
     pub diagnostics_drawer_open: bool,
     pub active_help_section: HelpSection,
+    pub profile_store: Option<ProfileStore>,
     pub persistence_config: Option<cosmic_config::Config>,
     pub session_controller: UiSessionController,
     pub session_statuses: HashMap<String, String>,
@@ -153,7 +157,23 @@ impl Application for PerigeeApp {
     }
 
     fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        Self::new(core)
+        let (mut app, task) = Self::init_in_config_dir(core, perigee_net::default_config_dir());
+        if app
+            .profile_store
+            .as_ref()
+            .is_some_and(|store| !store.exists())
+        {
+            let legacy_profiles_path = cosmic_config::Config::resolve_config_root()
+                .join(Self::APP_ID)
+                .join(format!("v{}", crate::CONFIG_VERSION))
+                .join(crate::PROFILES_CONFIG_KEY);
+            if legacy_profiles_path.exists()
+                && let Ok(legacy) = crate::open_ui_config()
+            {
+                app.migrate_legacy_cosmic_config_to_store(&legacy);
+            }
+        }
+        (app, task)
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
@@ -196,7 +216,9 @@ impl Application for PerigeeApp {
 }
 
 impl PerigeeApp {
-    pub fn new(mut core: Core) -> (Self, Command<Message>) {
+    /// Constructs an empty in-memory [`PerigeeApp`] with zero connection cards and no disk store
+    /// attached (`profile_store: None`, `persistence_config: None`).
+    pub fn new_empty(mut core: Core) -> (Self, Command<Message>) {
         if core.window_width == 0 {
             core.window_width = 1440;
         }
@@ -213,36 +235,7 @@ impl PerigeeApp {
             active_nav: NavItem::AllDesktops,
             search_query: String::new(),
             is_grid_view: true,
-            connection_cards: vec![
-                ProfileUiState {
-                    profile: ConnectionProfile {
-                        id: String::from("prof-1"),
-                        friendly_name: String::from("macOS Workstation M3"),
-                        host_address: String::from("192.0.2.10:4433"),
-                        group_name: String::from("Group 1"),
-                        vpn_binding: Some(String::from("utun3")),
-                        ..Default::default()
-                    },
-                    is_favorite: true,
-                    vpn_binding: VpnAdapterBinding::WireGuard(String::from("utun3")),
-                    active_fps: Some(60.0),
-                    active_rtt_ms: Some(12.4),
-                },
-                ProfileUiState {
-                    profile: ConnectionProfile {
-                        id: String::from("prof-2"),
-                        friendly_name: String::from("Wayland Arch Build Box"),
-                        host_address: String::from("192.0.2.11:4433"),
-                        group_name: String::from("Group 1"),
-                        vpn_binding: Some(String::from("tailscale0")),
-                        ..Default::default()
-                    },
-                    is_favorite: false,
-                    vpn_binding: VpnAdapterBinding::Tailscale,
-                    active_fps: None,
-                    active_rtt_ms: None,
-                },
-            ],
+            connection_cards: Vec::new(),
             active_context_menu: None,
             quick_add_menu_open: false,
             exported_profiles: Vec::new(),
@@ -253,12 +246,166 @@ impl PerigeeApp {
             trust_state: TrustUiState::default(),
             diagnostics_drawer_open: false,
             active_help_section: HelpSection::Documentation,
+            profile_store: None,
             persistence_config: None,
             session_controller: UiSessionController::new(),
             session_statuses: HashMap::new(),
         };
 
         (app, Command::none())
+    }
+
+    /// Deterministic in-memory test and preview constructor populated with two fixture cards and
+    /// no disk persistence (`profile_store: None`, `persistence_config: None`).
+    ///
+    /// Production startup uses [`PerigeeApp::init`] / [`PerigeeApp::init_in_config_dir`].
+    pub fn new(core: Core) -> (Self, Command<Message>) {
+        let (mut app, cmd) = Self::new_empty(core);
+        app.connection_cards = vec![
+            ProfileUiState {
+                profile: ConnectionProfile {
+                    id: String::from("prof-1"),
+                    friendly_name: String::from("macOS Workstation M3"),
+                    host_address: String::from("192.0.2.10:4433"),
+                    group_name: String::from("Group 1"),
+                    vpn_binding: Some(String::from("utun3")),
+                    ..Default::default()
+                },
+                is_favorite: true,
+                vpn_binding: VpnAdapterBinding::WireGuard(String::from("utun3")),
+                active_fps: Some(60.0),
+                active_rtt_ms: Some(12.4),
+            },
+            ProfileUiState {
+                profile: ConnectionProfile {
+                    id: String::from("prof-2"),
+                    friendly_name: String::from("Wayland Arch Build Box"),
+                    host_address: String::from("192.0.2.11:4433"),
+                    group_name: String::from("Group 1"),
+                    vpn_binding: Some(String::from("tailscale0")),
+                    ..Default::default()
+                },
+                is_favorite: false,
+                vpn_binding: VpnAdapterBinding::Tailscale,
+                active_fps: None,
+                active_rtt_ms: None,
+            },
+        ];
+
+        (app, cmd)
+    }
+
+    /// Initializes a production [`PerigeeApp`] bound to `<config_dir>/profiles.json` when
+    /// `config_dir` is `Some`, starting empty on fresh installs without creating files on disk.
+    pub fn init_in_config_dir(
+        core: Core,
+        config_dir: Option<std::path::PathBuf>,
+    ) -> (Self, Command<Message>) {
+        let (mut app, cmd) = Self::new_empty(core);
+        if let Some(dir) = config_dir {
+            let store = ProfileStore::in_config_dir(&dir);
+            if store.exists() {
+                match store.load() {
+                    Ok(catalog) => app.apply_profile_catalog(catalog),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            path = %store.path().display(),
+                            "Failed to load connection profiles from profile store"
+                        );
+                    }
+                }
+            }
+            app.profile_store = Some(store);
+        }
+        (app, cmd)
+    }
+
+    /// Attaches a shared [`ProfileStore`], replacing `connection_cards` with the catalog loaded
+    /// from disk (or empty when `profiles.json` does not exist) without panicking on load errors.
+    pub fn with_profile_store(mut self, store: ProfileStore) -> Self {
+        match store.load() {
+            Ok(catalog) => self.apply_profile_catalog(catalog),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %store.path().display(),
+                    "Failed to load connection profiles from profile store"
+                );
+                self.connection_cards.clear();
+            }
+        }
+        self.profile_store = Some(store);
+        self
+    }
+
+    /// Performs a one-time migration of non-empty legacy `cosmic-config` profiles into the
+    /// attached [`ProfileStore`] when `profiles.json` does not yet exist on disk.
+    pub fn migrate_legacy_cosmic_config_to_store(
+        &mut self,
+        config: &cosmic_config::Config,
+    ) -> bool {
+        let Some(store) = self.profile_store.clone() else {
+            return false;
+        };
+        if store.exists() {
+            return false;
+        }
+        let Ok(profiles) = crate::load_connection_profiles(config) else {
+            return false;
+        };
+        if profiles.is_empty() {
+            return false;
+        }
+        let favorite_ids: Vec<String> = config
+            .get(crate::FAVORITE_PROFILES_CONFIG_KEY)
+            .unwrap_or_default();
+        let catalog = ProfileCatalog {
+            version: PROFILE_STORE_SCHEMA_VERSION,
+            profiles,
+            favorite_ids,
+        };
+        if let Err(err) = store.save(&catalog) {
+            tracing::warn!(
+                error = %err,
+                path = %store.path().display(),
+                "Failed to migrate legacy cosmic-config profiles to profile store"
+            );
+            return false;
+        }
+        self.apply_profile_catalog(catalog);
+        true
+    }
+
+    fn apply_profile_catalog(&mut self, catalog: ProfileCatalog) {
+        let favorite_ids = catalog.favorite_ids;
+        self.connection_cards = catalog
+            .profiles
+            .into_iter()
+            .map(|p| {
+                let is_fav = favorite_ids.iter().any(|id| id == &p.id);
+                ProfileUiState::from_profile(p, is_fav)
+            })
+            .collect();
+    }
+
+    fn build_profile_catalog(&self) -> ProfileCatalog {
+        let profiles: Vec<ConnectionProfile> = self
+            .connection_cards
+            .iter()
+            .map(|c| c.profile.clone())
+            .collect();
+        let favorite_ids: Vec<String> = self
+            .connection_cards
+            .iter()
+            .filter(|c| c.is_favorite)
+            .map(|c| c.profile.id.clone())
+            .collect();
+        ProfileCatalog {
+            version: PROFILE_STORE_SCHEMA_VERSION,
+            profiles,
+            favorite_ids,
+        }
     }
 
     /// Returns the most recent session status string recorded for `profile_id`.
@@ -280,6 +427,16 @@ impl PerigeeApp {
     }
 
     fn auto_persist_profiles(&self) {
+        if let Some(ref store) = self.profile_store {
+            let catalog = self.build_profile_catalog();
+            if let Err(err) = store.save(&catalog) {
+                tracing::warn!(
+                    error = %err,
+                    path = %store.path().display(),
+                    "Failed to auto-persist connection profiles to profile store"
+                );
+            }
+        }
         if let Some(ref config) = self.persistence_config
             && let Err(err) = self.save_profiles_to_config(config)
         {
@@ -391,6 +548,17 @@ impl PerigeeApp {
                         }
                     }
                     self.auto_persist_profiles();
+                } else if let Some(store) = self.profile_store.clone() {
+                    match store.load() {
+                        Ok(catalog) => self.apply_profile_catalog(catalog),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                path = %store.path().display(),
+                                "Failed to reload connection profiles from profile store"
+                            );
+                        }
+                    }
                 } else if let Some(config) = self.persistence_config.clone() {
                     let _ = self.load_profiles_from_config(&config);
                 }
@@ -1239,10 +1407,18 @@ mod tests {
         assert_ne!(app_pixmap.data(), dark_pixmap.data());
     }
 
-    #[test]
-    fn test_perigee_app_runner_interactive_workflow() {
+    fn headless_fixture_runner() -> cosmic::CosmicAppRunner<PerigeeApp> {
+        crate::tests::ensure_workspace_xdg_config_home();
         let mut runner =
             cosmic::CosmicAppRunner::<PerigeeApp>::headless(cosmic::app::Settings::default(), ());
+        let (fixture_app, _) = PerigeeApp::new(runner.app.core.clone());
+        runner.app = fixture_app;
+        runner
+    }
+
+    #[test]
+    fn test_perigee_app_runner_interactive_workflow() {
+        let mut runner = headless_fixture_runner();
         assert_eq!(runner.viewport_size(), (1440, 900));
         assert_eq!(runner.app.connection_cards.len(), 2);
 
@@ -1781,8 +1957,7 @@ mod tests {
         assert_eq!(app.session_status("prof-1"), Some("Connecting"));
 
         // 8. Interactive CosmicAppRunner pointer click workflow for card context menu & Quick Add menu
-        let mut runner =
-            cosmic::CosmicAppRunner::<PerigeeApp>::headless(cosmic::app::Settings::default(), ());
+        let mut runner = headless_fixture_runner();
         let initial_scene = runner.layout_scene();
         let card_more_btn = initial_scene
             .boxes
@@ -1875,8 +2050,7 @@ mod tests {
 
     #[test]
     fn test_ui_mockup_parity_icons_menus_and_responsive_scaling() {
-        let mut runner =
-            cosmic::CosmicAppRunner::<PerigeeApp>::headless(cosmic::app::Settings::default(), ());
+        let mut runner = headless_fixture_runner();
 
         // 1. Open all overlays (Quick Add menu, Card Context menu, Add Desktop modal, Settings drawer, Help drawer)
         // and verify all symbolic icons from UI_Fix.md + PerigeeLayout-PNG.drawio.png are bound in the scene tree.

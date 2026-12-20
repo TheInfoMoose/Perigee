@@ -59,7 +59,7 @@ mod tests {
 
     static INIT_XDG_CONFIG_HOME: Once = Once::new();
 
-    fn ensure_workspace_xdg_config_home() {
+    pub(crate) fn ensure_workspace_xdg_config_home() {
         INIT_XDG_CONFIG_HOME.call_once(|| {
             let workspace_test_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
@@ -267,5 +267,247 @@ mod tests {
         );
 
         cleanup_test_config(&config);
+    }
+
+    fn create_isolated_profile_store_dir(test_suffix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "perigee-ui-profile-store-{test_suffix}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_production_init_boots_empty_without_demo_cards_and_persists_to_profile_store() {
+        let dir = create_isolated_profile_store_dir("prod_init");
+        let store = perigee_common::ProfileStore::in_config_dir(&dir);
+
+        let (mut app, _) = PerigeeApp::init_in_config_dir(Core::new(), Some(dir.clone()));
+        assert!(app.connection_cards.is_empty());
+        assert!(app.profile_store.is_some());
+        assert!(
+            !store.exists(),
+            "empty production init must not create profiles.json on disk"
+        );
+        let initial_grid_text = app.view_connection_grid().collect_text();
+        assert!(
+            !initial_grid_text
+                .iter()
+                .any(|t| t == "macOS Workstation M3")
+        );
+        assert!(
+            !initial_grid_text
+                .iter()
+                .any(|t| t == "Wayland Arch Build Box")
+        );
+
+        // 1. Add a profile via modal -> persists to profiles.json
+        let _ = app.update(Message::OpenAddDesktopModal);
+        let _ = app.update(Message::UpdateModalName("Wayland Studio Node".to_string()));
+        let _ = app.update(Message::UpdateModalHost("192.0.2.21:4433".to_string()));
+        let _ = app.update(Message::SelectModalVpn(VpnAdapterBinding::Tailscale));
+        let _ = app.update(Message::SaveConnectionProfile);
+        assert_eq!(app.connection_cards.len(), 1);
+        assert!(store.exists());
+        let first_id = app.connection_cards[0].profile.id.clone();
+
+        // 2. Toggle favorite -> persists
+        let _ = app.update(Message::ToggleFavorite(first_id.clone()));
+        assert!(app.connection_cards[0].is_favorite);
+
+        // 3. Duplicate -> persists
+        let _ = app.update(Message::DuplicateConnection(first_id.clone()));
+        assert_eq!(app.connection_cards.len(), 2);
+        assert_eq!(
+            app.connection_cards[1].profile.friendly_name,
+            "Wayland Studio Node (Copy)"
+        );
+
+        // 4. Add a second distinct profile and delete the original -> persists
+        let _ = app.update(Message::OpenAddDesktopModal);
+        let _ = app.update(Message::UpdateModalName("Linux Render Box".to_string()));
+        let _ = app.update(Message::UpdateModalHost("192.0.2.22:4433".to_string()));
+        let _ = app.update(Message::SaveConnectionProfile);
+        assert_eq!(app.connection_cards.len(), 3);
+
+        let _ = app.update(Message::DeleteConnection(first_id));
+        assert_eq!(app.connection_cards.len(), 2);
+
+        // 5. Boot a fresh production instance on the same config dir
+        let (restored, _) = PerigeeApp::init_in_config_dir(Core::new(), Some(dir.clone()));
+        let on_disk = store.load().expect("ProfileStore::load should succeed");
+
+        assert_eq!(restored.connection_cards.len(), 2);
+        assert_eq!(on_disk.profiles.len(), 2);
+        assert_eq!(
+            restored.connection_cards[0].profile, on_disk.profiles[0],
+            "first card must match profiles.json"
+        );
+        assert_eq!(
+            restored.connection_cards[1].profile, on_disk.profiles[1],
+            "second card must match profiles.json"
+        );
+        assert_eq!(
+            restored.connection_cards[0].profile.friendly_name,
+            "Wayland Studio Node (Copy)"
+        );
+        assert!(restored.connection_cards[0].is_favorite);
+        assert_eq!(
+            restored.connection_cards[1].profile.friendly_name,
+            "Linux Render Box"
+        );
+        assert!(!restored.connection_cards[1].is_favorite);
+        assert_eq!(
+            on_disk.favorite_ids,
+            vec![restored.connection_cards[0].profile.id.clone()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_profile_store_shared_with_cli_and_narrow_viewport_render() {
+        let dir = create_isolated_profile_store_dir("shared_cli_narrow");
+        let store = perigee_common::ProfileStore::in_config_dir(&dir);
+
+        // Empty-grid render & layout at 1440x900 and 448x600
+        let (mut empty_app, _) = PerigeeApp::init_in_config_dir(Core::new(), Some(dir.clone()));
+        assert!(empty_app.connection_cards.is_empty());
+        for (w, h) in [(1440_u32, 900_u32), (448_u32, 600_u32)] {
+            let _ = empty_app.on_resize(w, h);
+            let boxes = cosmic::layout::compute_layout(&empty_app.view(), w as f32, h as f32);
+            let root = boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_ROOT_SHELL))
+                .expect("empty view must contain root shell layout box");
+            assert!(root.width > 0.0 && root.height > 0.0);
+            let group = boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_GROUP_SECTION))
+                .expect("empty view must contain group section layout box");
+            assert!(group.width > 0.0 && group.height > 0.0);
+        }
+
+        // Write a long-named profile via shared ProfileStore (as `perigee profile add` does)
+        let long_name = "Production Wayland Render Workstation Primary Node 01";
+        let cli_profile = ConnectionProfile {
+            id: String::from("prof-cli-long-01"),
+            friendly_name: String::from(long_name),
+            group_name: String::from("Group 1"),
+            host_address: String::from("192.0.2.30:4433"),
+            vpn_binding: Some(String::from("wg0")),
+            ..Default::default()
+        };
+        store
+            .upsert(cli_profile.clone())
+            .expect("ProfileStore::upsert should succeed");
+
+        let (mut loaded_app, _) = PerigeeApp::init_in_config_dir(Core::new(), Some(dir.clone()));
+        assert_eq!(loaded_app.connection_cards.len(), 1);
+        assert_eq!(loaded_app.connection_cards[0].profile, cli_profile);
+
+        let grid_text = loaded_app.view_connection_grid().collect_text();
+        assert!(
+            grid_text.iter().any(|t| t == long_name),
+            "long-named CLI profile must be visible in view_connection_grid()"
+        );
+
+        for (w, h) in [(1440_u32, 900_u32), (448_u32, 600_u32)] {
+            let _ = loaded_app.on_resize(w, h);
+            let boxes = cosmic::layout::compute_layout(&loaded_app.view(), w as f32, h as f32);
+            let root = boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_ROOT_SHELL))
+                .expect("loaded view must contain root shell layout box");
+            assert!(root.width > 0.0 && root.height > 0.0);
+            let group = boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_GROUP_SECTION))
+                .expect("loaded view must contain group section layout box");
+            assert!(group.width > 0.0 && group.height > 0.0);
+            let card = boxes
+                .iter()
+                .find(|b| b.class.as_deref() == Some(cosmic::CLASS_CONNECTION_CARD))
+                .expect("loaded view must contain connection card layout box");
+            assert!(card.width > 0.0 && card.height > 0.0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_migrate_legacy_cosmic_config_to_profile_store() {
+        let config = create_isolated_test_config("migrate_legacy");
+        let dir = create_isolated_profile_store_dir("migrate_legacy");
+        let store = perigee_common::ProfileStore::in_config_dir(&dir);
+
+        let legacy_profiles = vec![
+            ConnectionProfile {
+                id: String::from("prof-legacy-1"),
+                friendly_name: String::from("Legacy Studio Mac"),
+                group_name: String::from("Group 1"),
+                host_address: String::from("192.0.2.41:4433"),
+                vpn_binding: Some(String::from("utun3")),
+                ..Default::default()
+            },
+            ConnectionProfile {
+                id: String::from("prof-legacy-2"),
+                friendly_name: String::from("Legacy Wayland Host"),
+                group_name: String::from("Group 1"),
+                host_address: String::from("192.0.2.42:4433"),
+                vpn_binding: Some(String::from("tailscale0")),
+                ..Default::default()
+            },
+        ];
+        save_connection_profiles(&config, &legacy_profiles)
+            .expect("saving legacy profiles to cosmic-config failed");
+        config
+            .set(
+                FAVORITE_PROFILES_CONFIG_KEY,
+                &vec![String::from("prof-legacy-2")],
+            )
+            .expect("saving legacy favorites to cosmic-config failed");
+
+        let (mut app, _) = PerigeeApp::init_in_config_dir(Core::new(), Some(dir.clone()));
+        assert!(app.connection_cards.is_empty());
+        assert!(!store.exists());
+
+        assert!(
+            app.migrate_legacy_cosmic_config_to_store(&config),
+            "first migration must populate profiles.json and return true"
+        );
+        assert!(store.exists());
+        assert_eq!(app.connection_cards.len(), 2);
+        assert!(!app.connection_cards[0].is_favorite);
+        assert!(app.connection_cards[1].is_favorite);
+
+        let migrated = store.load().expect("load after migration should succeed");
+        assert_eq!(migrated.profiles, legacy_profiles);
+        assert_eq!(migrated.favorite_ids, vec![String::from("prof-legacy-2")]);
+
+        // Subsequent edits to ProfileStore must not be overwritten by a second migration call
+        let added_later = ConnectionProfile {
+            id: String::from("prof-post-migration"),
+            friendly_name: String::from("Post Migration Box"),
+            group_name: String::from("Group 1"),
+            host_address: String::from("192.0.2.43:4433"),
+            ..Default::default()
+        };
+        store
+            .upsert(added_later.clone())
+            .expect("post-migration upsert should succeed");
+
+        assert!(
+            !app.migrate_legacy_cosmic_config_to_store(&config),
+            "second migration call must return false once profiles.json exists"
+        );
+        let after_second = store.load().expect("load after second migration call");
+        assert_eq!(after_second.profiles.len(), 3);
+        assert_eq!(after_second.profiles[2], added_later);
+
+        cleanup_test_config(&config);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
