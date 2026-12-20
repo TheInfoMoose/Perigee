@@ -39,6 +39,6 @@ created_at = "2026-12-03T02:43:52Z"
 [[items.tasks]]
 id = "TASK-0197"
 title = "Wire production perigee-ui (PerigeeApp::init) to shared ProfileStore (with one-time cosmic-config migration), remove hardcoded demo cards from production boot, and auto-persist mutations (FEAT-0005, BUG-0073)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-20T20:51:30Z"
