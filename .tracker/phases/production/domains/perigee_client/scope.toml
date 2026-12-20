@@ -27,6 +27,6 @@ created_at = "2026-12-03T02:42:17Z"
 [[items.tasks]]
 id = "TASK-0198"
 title = "Implement ReconnectPolicy and connect_with_reconnect (SessionState::Reconnecting bounded exponential backoff with cancellation) in perigee-client (FEAT-0005)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-20T20:51:30Z"
