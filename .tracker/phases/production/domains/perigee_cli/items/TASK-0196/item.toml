@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0196"
 type = "task"
 title = "Add perigee profile list|add|edit|remove|export|import and resolve perigee connect <profile-or-host> + --reconnect/--no-reconnect flags in perigee-cli (FEAT-0005)"
-status = "open"
+status = "pending"
 severity = "medium"
 scope_ref = "perigee_cli"
 created_at = "2026-12-20T20:51:30Z"
-updated_at = "2026-12-20T20:51:30Z"
+updated_at = "2026-12-20T21:34:50Z"
 source_ref = "STEP 14C"
 
 [effort]
