@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0194"
 type = "task"
 title = "Fix .cargo/audit.toml (RUSTSEC-2026-0543) and harden .github/workflows/{ci,release}.yml (Linux GStreamer dev/runtime apt deps, release.yml workspace tests, job timeout-minutes, Node 24 actions, trimmed apt lists) (BUG-0064, BUG-0065, TASK-0067, TASK-0171)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-20T20:51:30Z"
-updated_at = "2026-12-20T20:51:30Z"
+updated_at = "2026-12-20T21:26:54Z"
 source_ref = "STEP 14A"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0194@2026-12-20T21:23:04Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-20"
+commit = "27d28d3"
+summary = "STEP 14A: Fix `.cargo/audit.toml` and harden `.github/workflows/{ci,release}.yml` (`BUG-0064`, `BUG-0065`, `TASK-0067`, `TASK-0171`) (phased check PASS)"
