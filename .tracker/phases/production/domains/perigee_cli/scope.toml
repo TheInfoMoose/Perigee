@@ -32,6 +32,6 @@ created_at = "2026-12-20T20:51:30Z"
 [[items.tasks]]
 id = "TASK-0200"
 title = "Allow crates/perigee-cli/tests/loopback.rs callsite update for ConnectArgs::auto_reconnect"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-12-20T21:31:38Z"
