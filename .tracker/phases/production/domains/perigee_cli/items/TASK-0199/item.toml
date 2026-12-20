@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0199"
 type = "task"
 title = "Wire automatic session reconnect into perigee connect (headless + --window frame/input forwarding) and add end-to-end host-restart loopback test (FEAT-0005)"
-status = "open"
+status = "pending"
 severity = "medium"
 scope_ref = "perigee_cli"
 created_at = "2026-12-20T20:51:30Z"
-updated_at = "2026-12-20T20:51:30Z"
+updated_at = "2026-12-20T21:45:39Z"
 source_ref = "STEP 14F"
 
 [effort]
