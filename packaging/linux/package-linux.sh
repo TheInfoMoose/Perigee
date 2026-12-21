@@ -17,12 +17,12 @@ cd "${WORKSPACE_ROOT}"
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
-if [[ -f "target/${TARGET}/release/perigee-ui" && ( ! -f "target/release/perigee-ui" || "target/${TARGET}/release/perigee-ui" -nt "target/release/perigee-ui" ) ]]; then
+if [[ -f "target/${TARGET}/release/perigee" && -f "target/${TARGET}/release/perigee-host" && ( ! -f "target/release/perigee" || "target/${TARGET}/release/perigee" -nt "target/release/perigee" ) ]]; then
     BIN_DIR="target/${TARGET}/release"
-elif [[ -f "target/release/perigee-ui" ]]; then
+elif [[ -f "target/release/perigee" && -f "target/release/perigee-host" ]]; then
     BIN_DIR="target/release"
 else
-    echo "ERROR: Compiled binaries not found in target/${TARGET}/release or target/release" >&2
+    echo "ERROR: Compiled binaries (perigee / perigee-host) not found in target/${TARGET}/release or target/release" >&2
     exit 1
 fi
 echo "==> Packaging release binaries from: ${BIN_DIR}"
@@ -73,7 +73,6 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 STAGE_TAR="${WORK_DIR}/perigee-${VERSION}-${TARGET}"
 mkdir -p "${STAGE_TAR}/bin" "${STAGE_TAR}/share/applications" "${STAGE_TAR}/share/icons" "${STAGE_TAR}/share/systemd"
 
-install -m 0755 "${BIN_DIR}/perigee-ui" "${STAGE_TAR}/bin/perigee-ui"
 install -m 0755 "${BIN_DIR}/perigee-host" "${STAGE_TAR}/bin/perigee-host"
 install -m 0755 "${BIN_DIR}/perigee" "${STAGE_TAR}/bin/perigee"
 install -m 0644 "packaging/linux/com.theinfomoose.Perigee.desktop" "${STAGE_TAR}/share/applications/"
@@ -109,7 +108,6 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         "${DEB_ROOT}/usr/lib/modules-load.d" \
         "${DEB_ROOT}/usr/share/doc/perigee"
 
-    install -m 0755 "${BIN_DIR}/perigee-ui" "${DEB_ROOT}/usr/bin/perigee-ui"
     install -m 0755 "${BIN_DIR}/perigee-host" "${DEB_ROOT}/usr/bin/perigee-host"
     install -m 0755 "${BIN_DIR}/perigee" "${DEB_ROOT}/usr/bin/perigee"
     install -m 0644 "packaging/linux/com.theinfomoose.Perigee.desktop" "${DEB_ROOT}/usr/share/applications/com.theinfomoose.Perigee.desktop"
@@ -146,10 +144,10 @@ Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libwayland-client0, libdrm2, libgbm1, libxkbcommon0, libdbus-1-3, acl
 Maintainer: TheInfoMoose <https://github.com/TheInfoMoose/Perigee>
 Homepage: https://github.com/TheInfoMoose/Perigee
-Description: Zero-copy QUIC remote display viewer and host daemon for COSMIC
+Description: Zero-copy QUIC remote display client and host daemon
  Perigee is a hyper-optimized, zero-copy, cross-platform remote display
- application built in pure Rust for COSMIC Desktop and modern systems.
- Includes the perigee-ui viewer, the perigee-host host daemon, and the perigee CLI.
+ application built in pure Rust for Linux, macOS, and Windows.
+ Includes the perigee client CLI and the perigee-host daemon.
 EOF
 
     DEB_FILE="${OUT_DIR}/perigee_${VERSION}_${DEB_ARCH}.deb"
@@ -177,7 +175,7 @@ if command -v rpmbuild >/dev/null 2>&1; then
 Name:           perigee
 Version:        ${RPM_VERSION}
 Release:        1
-Summary:        Zero-copy QUIC remote display viewer and host daemon for COSMIC
+Summary:        Zero-copy QUIC remote display client and host daemon
 License:        GPL-3.0-only
 URL:            https://github.com/TheInfoMoose/Perigee
 BuildArch:      ${RPM_ARCH}
@@ -185,8 +183,8 @@ Requires:       acl
 
 %description
 Perigee is a hyper-optimized, zero-copy, cross-platform remote display
-application built in pure Rust for COSMIC Desktop and modern platforms.
-Includes the perigee-ui viewer, the perigee-host host daemon, and the perigee CLI.
+application built in pure Rust for Linux, macOS, and Windows.
+Includes the perigee client CLI and the perigee-host daemon.
 
 %install
 mkdir -p %{buildroot}/usr/bin
@@ -196,7 +194,6 @@ mkdir -p %{buildroot}/usr/lib/systemd/system
 mkdir -p %{buildroot}/usr/lib/sysusers.d %{buildroot}/usr/lib/udev/rules.d %{buildroot}/usr/lib/modules-load.d
 mkdir -p %{buildroot}/usr/share/doc/perigee
 
-install -m 0755 "${WORKSPACE_ROOT}/${BIN_DIR}/perigee-ui" %{buildroot}/usr/bin/perigee-ui
 install -m 0755 "${WORKSPACE_ROOT}/${BIN_DIR}/perigee-host" %{buildroot}/usr/bin/perigee-host
 install -m 0755 "${WORKSPACE_ROOT}/${BIN_DIR}/perigee" %{buildroot}/usr/bin/perigee
 install -m 0644 "${WORKSPACE_ROOT}/packaging/linux/com.theinfomoose.Perigee.desktop" %{buildroot}/usr/share/applications/com.theinfomoose.Perigee.desktop
@@ -224,7 +221,6 @@ udevadm trigger --name-match=uinput || :
 setfacl -m g:perigee:rw /dev/uinput 2>/dev/null || :
 
 %files
-/usr/bin/perigee-ui
 /usr/bin/perigee-host
 /usr/bin/perigee
 /usr/share/applications/com.theinfomoose.Perigee.desktop
@@ -272,7 +268,6 @@ else
 fi
 ln -sf "com.theinfomoose.Perigee.png" "${APPDIR}/.DirIcon"
 
-install -m 0755 "${BIN_DIR}/perigee-ui" "${APPDIR}/usr/bin/perigee-ui"
 install -m 0755 "${BIN_DIR}/perigee-host" "${APPDIR}/usr/bin/perigee-host"
 install -m 0755 "${BIN_DIR}/perigee" "${APPDIR}/usr/bin/perigee"
 install -m 0644 "packaging/linux/com.theinfomoose.Perigee.desktop" "${APPDIR}/usr/share/applications/com.theinfomoose.Perigee.desktop"

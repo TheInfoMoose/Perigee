@@ -14,12 +14,12 @@ cd "${WORKSPACE_ROOT}"
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
-if [[ -f "target/${TARGET}/release/perigee-ui" && ( ! -f "target/release/perigee-ui" || "target/${TARGET}/release/perigee-ui" -nt "target/release/perigee-ui" ) ]]; then
+if [[ -f "target/${TARGET}/release/perigee" && -f "target/${TARGET}/release/perigee-host" && ( ! -f "target/release/perigee" || "target/${TARGET}/release/perigee" -nt "target/release/perigee" ) ]]; then
     BIN_DIR="target/${TARGET}/release"
-elif [[ -f "target/release/perigee-ui" ]]; then
+elif [[ -f "target/release/perigee" && -f "target/release/perigee-host" ]]; then
     BIN_DIR="target/release"
 else
-    echo "ERROR: Compiled binaries not found in target/${TARGET}/release or target/release" >&2
+    echo "ERROR: Compiled binaries (perigee / perigee-host) not found in target/${TARGET}/release or target/release" >&2
     exit 1
 fi
 echo "==> Packaging release binaries from: ${BIN_DIR}"
@@ -33,7 +33,6 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 STAGE_TAR="${WORK_DIR}/perigee-${VERSION}-${TARGET}"
 mkdir -p "${STAGE_TAR}/bin" "${STAGE_TAR}/share/launchd"
 
-install -m 0755 "${BIN_DIR}/perigee-ui" "${STAGE_TAR}/bin/perigee-ui"
 install -m 0755 "${BIN_DIR}/perigee-host" "${STAGE_TAR}/bin/perigee-host"
 install -m 0755 "${BIN_DIR}/perigee" "${STAGE_TAR}/bin/perigee"
 install -m 0644 "packaging/macos/com.theinfomoose.perigee-host.plist" "${STAGE_TAR}/share/launchd/"
@@ -51,7 +50,6 @@ DMG_STAGE="${WORK_DIR}/dmg-root"
 APP_BUNDLE="${DMG_STAGE}/Perigee.app"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
-install -m 0755 "${BIN_DIR}/perigee-ui" "${APP_BUNDLE}/Contents/MacOS/perigee-ui"
 install -m 0755 "${BIN_DIR}/perigee-host" "${APP_BUNDLE}/Contents/MacOS/perigee-host"
 install -m 0755 "${BIN_DIR}/perigee" "${APP_BUNDLE}/Contents/MacOS/perigee"
 install -m 0644 "packaging/macos/com.theinfomoose.perigee-host.plist" "${APP_BUNDLE}/Contents/Resources/"

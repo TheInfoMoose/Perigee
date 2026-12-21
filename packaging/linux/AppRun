@@ -24,4 +24,4 @@ if [[ "${1:-}" == "--cli" ]]; then
     exec "${APPDIR}/usr/bin/perigee" "$@"
 fi
 
-exec "${APPDIR}/usr/bin/perigee-ui" "$@"
+exec "${APPDIR}/usr/bin/perigee" "$@"

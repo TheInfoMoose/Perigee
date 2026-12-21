@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>Perigee</string>
     <key>CFBundleExecutable</key>
-    <string>perigee-ui</string>
+    <string>perigee</string>
     <key>CFBundleIconFile</key>
     <string>Perigee.icns</string>
     <key>CFBundleIdentifier</key>

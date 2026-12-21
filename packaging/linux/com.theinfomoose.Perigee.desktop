@@ -1,12 +1,12 @@
 [Desktop Entry]
 Name=Perigee
-GenericName=Remote Desktop Viewer
-Comment=Zero-copy QUIC remote display viewer for COSMIC and modern desktops
-Exec=perigee-ui
+GenericName=Remote Desktop Client
+Comment=Zero-copy QUIC remote display client and host
+Exec=perigee
 Icon=com.theinfomoose.Perigee
-Terminal=false
+Terminal=true
 Type=Application
 Categories=Network;RemoteAccess;System;
-Keywords=remote;desktop;quic;wayland;cosmic;rdp;vnc;
+Keywords=remote;desktop;quic;wayland;rdp;vnc;
 StartupNotify=true
 StartupWMClass=com.theinfomoose.Perigee

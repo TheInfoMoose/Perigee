@@ -23,15 +23,17 @@ $OutDirPath = (Resolve-Path $OutDir).Path
 $TargetBinDir = Join-Path $WorkspaceRoot "target\$Target\release"
 $DefaultBinDir = Join-Path $WorkspaceRoot "target\release"
 
-$TargetUiExe = Join-Path $TargetBinDir "perigee-ui.exe"
-$DefaultUiExe = Join-Path $DefaultBinDir "perigee-ui.exe"
+$TargetCliExe = Join-Path $TargetBinDir "perigee.exe"
+$TargetHostExe = Join-Path $TargetBinDir "perigee-host.exe"
+$DefaultCliExe = Join-Path $DefaultBinDir "perigee.exe"
+$DefaultHostExe = Join-Path $DefaultBinDir "perigee-host.exe"
 
-if ((Test-Path $TargetUiExe) -and ((-not (Test-Path $DefaultUiExe)) -or ((Get-Item $TargetUiExe).LastWriteTimeUtc -ge (Get-Item $DefaultUiExe).LastWriteTimeUtc))) {
+if ((Test-Path $TargetCliExe) -and (Test-Path $TargetHostExe) -and ((-not (Test-Path $DefaultCliExe)) -or ((Get-Item $TargetCliExe).LastWriteTimeUtc -ge (Get-Item $DefaultCliExe).LastWriteTimeUtc))) {
     $BinDir = $TargetBinDir
-} elseif (Test-Path $DefaultUiExe) {
+} elseif ((Test-Path $DefaultCliExe) -and (Test-Path $DefaultHostExe)) {
     $BinDir = $DefaultBinDir
 } else {
-    throw "Compiled binaries (perigee-ui.exe / perigee-host.exe / perigee.exe) not found in $TargetBinDir or $DefaultBinDir"
+    throw "Compiled binaries (perigee.exe / perigee-host.exe) not found in $TargetBinDir or $DefaultBinDir"
 }
 Write-Host "==> Packaging release binaries from: $BinDir"
 
@@ -50,7 +52,6 @@ if (Test-Path $StageDir) {
 }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-Copy-Item (Join-Path $BinDir "perigee-ui.exe") -Destination $StageDir
 Copy-Item (Join-Path $BinDir "perigee-host.exe") -Destination $StageDir
 Copy-Item (Join-Path $BinDir "perigee.exe") -Destination $StageDir
 Copy-Item (Join-Path $WorkspaceRoot "packaging\icons\perigee.ico") -Destination $StageDir
