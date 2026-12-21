@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0203"
 type = "task"
 title = 'Delete crates/perigee-ui, vendor/libcosmic/, [patch."https://github.com/pop-os/libcosmic"], UI-only workspace deps, and .agents/skills/perigee-cosmic-iced-ui/; update Cargo.toml, Cargo.lock, deny.toml, and perigee-quality-gate skill (retires FEAT-0004, BUG-0057, BUG-0073, BUG-0074, BUG-0088, BUG-0089, BUG-0092, BUG-0094)'
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-21T01:30:02Z"
-updated_at = "2026-12-21T01:30:02Z"
+updated_at = "2026-12-21T01:42:55Z"
 source_ref = "STEP 15B"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0203@2026-12-21T01:39:39Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "0749f30"
+summary = "STEP 15B: Delete `crates/perigee-ui`, `vendor/libcosmic/`, and UI-only workspace dependencies (phased check PASS)"
