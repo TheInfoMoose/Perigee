@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0208"
 type = "task"
 title = "Amend STEP 15C POST_GATE grep to use word boundary for perigee-ui"
-status = "pending"
+status = "closed"
 severity = "high"
 scope_ref = "packaging"
 created_at = "2026-12-21T01:45:13Z"
-updated_at = "2026-12-21T01:45:16Z"
+updated_at = "2026-12-21T02:31:45Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "dbe0d11"
+summary = "Updated STEP 15C POST_GATE negative marker grep from '! grep -q perigee-ui' to '! grep -qw perigee-ui' so legitimate perigee-uinput config lines in packaging/linux/package-linux.sh do not false-positive; marked STEP 15C Restaged: 1 and restaged STEP 15C + [USER] 15G in Orrery."
