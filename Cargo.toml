@@ -9,11 +9,7 @@ members = [
     "crates/perigee-channels",
     "crates/perigee-client",
     "crates/perigee-host",
-    "crates/perigee-ui",
     "crates/perigee-cli",
-]
-exclude = [
-    "vendor/libcosmic",
 ]
 
 [workspace.package]
@@ -34,24 +30,11 @@ perigee-net = { path = "crates/perigee-net", version = "0.1.0" }
 perigee-channels = { path = "crates/perigee-channels", version = "0.1.0" }
 perigee-client = { path = "crates/perigee-client", version = "0.1.0" }
 perigee-host = { path = "crates/perigee-host", version = "0.1.0" }
-perigee-ui = { path = "crates/perigee-ui", version = "0.1.0" }
 perigee-cli = { path = "crates/perigee-cli", version = "0.1.0" }
 
-# Graphical UI & Rendering Engine (COSMIC Native + Linux, macOS, Windows)
-libcosmic = { path = "vendor/libcosmic", version = "1.0.0", features = ["tokio", "wgpu", "winit", "multi-window"] }
-cosmic-config = { path = "vendor/libcosmic/cosmic-config", version = "1.0.0" }
+# Rendering Engine (wgpu + winit)
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "dx12", "wgsl"] }
-glow = "0.18.0"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
-raw-window-handle = "0.6.2"
-bytemuck = { version = "1.25.2", features = ["derive"] }
-tiny-skia = "0.12.0"
-taffy = "0.10.1"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico"] }
-png = "0.18.1"
-rfd = "0.17.2"
-notify = "8.2.0"
-notify-rust = "4.18.2"
 
 # Linux Wayland / Smithay / DRM / X11 Capture & Input Backends (Debian, RHEL, SUSE, Arch)
 smithay-client-toolkit = "0.19.2"
@@ -137,10 +120,6 @@ tempfile = "3.27.0"
 # Structured Logging & Diagnostics
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-
-[patch."https://github.com/pop-os/libcosmic"]
-libcosmic = { path = "vendor/libcosmic" }
-cosmic-config = { path = "vendor/libcosmic/cosmic-config" }
 
 [profile.release]
 opt-level = 3

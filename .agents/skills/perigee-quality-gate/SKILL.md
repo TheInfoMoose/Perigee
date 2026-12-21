@@ -18,7 +18,7 @@ Run the bundled verification script from the repository root:
 .agents/skills/perigee-quality-gate/scripts/verify-crate.sh <crate-name>
 ```
 
-* Omit `<crate-name>` (or pass `--all`) to run tests across the entire 7-crate workspace.
+* Omit `<crate-name>` (or pass `--all`) to run tests across the entire 9-crate workspace.
 * Example for `perigee-net`:
   ```bash
   .agents/skills/perigee-quality-gate/scripts/verify-crate.sh perigee-net
