@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0211"
 type = "task"
 title = "Retire dead stand-in linux_capture.rs & linux_input.rs (perigee-host), relocate FrameCapturer + DRM_FORMAT_* to backends/mod.rs and pure-Rust evdev helpers to backends/evdev.rs, remove wayland-protocols-wlr/x11rb/xkbcommon from manifests + Cargo.lock, and sync .rocket/components/perigee_host.toml (TASK-0173)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-21T03:30:51Z"
-updated_at = "2026-12-21T03:30:51Z"
+updated_at = "2026-12-21T03:50:05Z"
 source_ref = "STEP 16C"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0211@2026-12-21T03:45:16Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "6638d59"
+summary = "STEP 16C: Retire dead stand-in Linux capture/input modules and prune remaining 3 Linux stand-in dependencies (phased check PASS)"

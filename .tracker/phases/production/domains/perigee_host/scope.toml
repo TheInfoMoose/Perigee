@@ -85,7 +85,7 @@ created_at = "2026-12-03T02:44:00Z"
 [[items.tasks]]
 id = "TASK-0211"
 title = "Retire dead stand-in linux_capture.rs & linux_input.rs (perigee-host), relocate FrameCapturer + DRM_FORMAT_* to backends/mod.rs and pure-Rust evdev helpers to backends/evdev.rs, remove wayland-protocols-wlr/x11rb/xkbcommon from manifests + Cargo.lock, and sync .rocket/components/perigee_host.toml (TASK-0173)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-21T03:30:51Z"
 
