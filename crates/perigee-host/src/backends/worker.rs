@@ -77,14 +77,14 @@ impl WorkerCommand {
         self.build_with_mode(session, output, CaptureMode::Auto)
     }
 
-    /// Builds the worker process for `session` with the given `capture_mode` and [`crate::HostCodec::Raw`].
+    /// Builds the worker process for `session` with the given `capture_mode` and [`crate::HostCodec::Av1`].
     pub fn build_with_mode(
         &self,
         session: &ActiveSession,
         output: usize,
         capture_mode: CaptureMode,
     ) -> Command {
-        self.build_with_options(session, output, capture_mode, crate::HostCodec::Raw)
+        self.build_with_options(session, output, capture_mode, crate::HostCodec::Av1)
     }
 
     /// Builds the worker process for `session` with the given `capture_mode` and `codec`: its uid
@@ -498,7 +498,7 @@ impl WorkerCapturer {
             command,
             output,
             capture_mode: CaptureMode::Auto,
-            codec: crate::HostCodec::Raw,
+            codec: crate::HostCodec::Av1,
             broker_socket: None,
             seat: "seat0".to_string(),
             loginctl,
@@ -753,7 +753,7 @@ impl FrameCapturer for WorkerCapturer {
             width: self.last_frame.width,
             height: self.last_frame.height,
             scale_factor: 1.0,
-            refresh_rate_hz: 10,
+            refresh_rate_hz: crate::daemon::LIVE_AV1_FPS,
             is_primary: true,
         }])
     }
@@ -911,7 +911,7 @@ mod tests {
                 "--capture-mode",
                 "auto",
                 "--codec",
-                "raw"
+                "av1"
             ]
         );
         let envs: Vec<(String, Option<String>)> = cmd
@@ -1264,7 +1264,7 @@ mod tests {
                 "--capture-mode",
                 "auto",
                 "--codec",
-                "raw"
+                "av1"
             ]
         );
 
@@ -1301,7 +1301,7 @@ mod tests {
                 "--capture-mode",
                 "dmabuf",
                 "--codec",
-                "raw"
+                "av1"
             ]
         );
 

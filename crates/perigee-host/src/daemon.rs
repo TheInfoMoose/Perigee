@@ -179,20 +179,19 @@ impl HostSessionEngine {
     }
 
     /// Creates a [`HostSessionEngine`] whose capture, encoder and input follow `media`,
-    /// using [`HostCodec::Raw`].
+    /// selecting [`HostCodec::Raw`] for [`MediaMode::StandIn`] and [`HostCodec::Av1`] for
+    /// [`MediaMode::Live`] and [`MediaMode::FollowSeat`].
     pub fn with_media(
         session_id: String,
         backend_type: CaptureBackendType,
         encoder_config: EncoderConfig,
         media: MediaMode,
     ) -> Result<Self> {
-        Self::with_media_and_codec(
-            session_id,
-            backend_type,
-            encoder_config,
-            media,
-            HostCodec::Raw,
-        )
+        let codec = match media {
+            MediaMode::StandIn => HostCodec::Raw,
+            MediaMode::Live | MediaMode::FollowSeat => HostCodec::Av1,
+        };
+        Self::with_media_and_codec(session_id, backend_type, encoder_config, media, codec)
     }
 
     /// Creates a [`HostSessionEngine`] whose capture, encoder and input follow `media` and `codec`,
@@ -268,10 +267,14 @@ impl HostSessionEngine {
             broker_socket,
             channel_manager,
         } = options;
-        let fps = match (media, codec) {
-            (MediaMode::StandIn, _) => encoder_config.target_fps,
-            (MediaMode::Live | MediaMode::FollowSeat, HostCodec::Raw) => LIVE_RAW_FPS,
-            (MediaMode::Live | MediaMode::FollowSeat, HostCodec::Av1) => LIVE_AV1_FPS,
+        if matches!(media, MediaMode::Live | MediaMode::FollowSeat) && codec == HostCodec::Raw {
+            anyhow::bail!(
+                "RawVideoEncoder is retired from live/follow-seat sessions; use HostCodec::Av1"
+            );
+        }
+        let fps = match media {
+            MediaMode::StandIn => encoder_config.target_fps,
+            MediaMode::Live | MediaMode::FollowSeat => LIVE_AV1_FPS,
         };
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)));
         let (capturer, encoder, input_injector, screen_sink, capture_stop) = match media {
@@ -347,9 +350,9 @@ impl HostSessionEngine {
         codec: HostCodec,
     ) -> Result<Box<dyn VideoEncoder>> {
         match codec {
-            HostCodec::Raw => Ok(Box::new(crate::encoder::RawVideoEncoder::new(
-                encoder_config,
-            ))),
+            HostCodec::Raw => anyhow::bail!(
+                "RawVideoEncoder is retired from live/follow-seat sessions; use HostCodec::Av1"
+            ),
             HostCodec::Av1 => {
                 encoder_config.codec = VideoCodec::AV1;
                 encoder_config.enable_hardware_accel = true;
@@ -2983,5 +2986,26 @@ mod tests {
         );
 
         session.stop();
+    }
+
+    #[test]
+    fn test_live_and_follow_seat_engine_reject_raw_codec() {
+        for media in [MediaMode::Live, MediaMode::FollowSeat] {
+            let err = match HostSessionEngine::with_media_and_codec(
+                format!("reject-raw-{media:?}"),
+                CaptureBackendType::WaylandPipeWire,
+                EncoderConfig::default(),
+                media,
+                HostCodec::Raw,
+            ) {
+                Ok(_) => panic!("expected {media:?} + HostCodec::Raw to return Err"),
+                Err(err) => err,
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("HostCodec::Av1"),
+                "expected error mentioning HostCodec::Av1 for {media:?}, got: {msg}"
+            );
+        }
     }
 }

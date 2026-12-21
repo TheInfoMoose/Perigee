@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use perigee_common::{ConnectionProfile, ProfileStore};
-use perigee_host::{HostCommand, HostOptions, parse_host_args};
+use perigee_host::{HostCommand, HostOptions, parse_host_args, resolve_host_command};
 use perigee_net::{
     ClientAuth, DEFAULT_PAIRING_PORT, IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NODE_KEY_LEN,
     NodeIdentity, TrustedKeys, default_config_dir, node_key_from_hex, node_key_to_hex,
@@ -64,7 +64,7 @@ Host options:
   --name <NODE>          Host node identifier (default: perigee-host-node)
   --config-dir <DIR>     Directory holding identity.key and trusted_clients
   --media <MODE>         standin (default), live or follow-seat (see perigee-host --help)
-  --codec <CODEC>        raw (default) or av1 (see perigee-host --help)
+  --codec <CODEC>        av1 (default for live/follow-seat) or raw (standin only; see perigee-host --help)
 
 General options:
   -h, --help             Print this help text and exit
@@ -222,7 +222,7 @@ pub fn resolve_cli_command(
 ) -> Result<CliCommand> {
     match parse_cli_args(args, HostOptions::default())? {
         CliCommand::Host(HostCommand::Run(_)) => {
-            parse_cli_args(args, HostOptions::from_env_with(get)?)
+            Ok(CliCommand::Host(resolve_host_command(&args[1..], get)?))
         }
         other => Ok(other),
     }
@@ -1911,5 +1911,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_host_rejects_raw_env_with_follow_seat() {
+        let empty_env = |_: &str| None;
+        let raw_env = |k: &str| (k == "PERIGEE_CODEC").then(|| "raw".to_string());
+
+        assert_eq!(
+            resolve_cli_command(&s(&["host", "--media", "follow-seat"]), empty_env).unwrap(),
+            CliCommand::Host(HostCommand::Run(HostOptions {
+                media: perigee_host::MediaMode::FollowSeat,
+                codec: perigee_host::HostCodec::Av1,
+                ..HostOptions::default()
+            }))
+        );
+        assert!(resolve_cli_command(&s(&["host", "--media", "follow-seat"]), raw_env).is_err());
     }
 }

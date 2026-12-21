@@ -60,10 +60,10 @@ pub fn format_spawn_request(req: &BrokerSpawnRequest) -> String {
     format!("SPAWN {} {mode} {codec}\n", req.output)
 }
 
-/// Parses a `"SPAWN <output> <mode> [<raw|av1>]"` line request (trimmed), accepting both the
-/// 3-token form and the legacy 2-token form (which defaults `codec` to [`HostCodec::Raw`]),
+/// Parses a `"SPAWN <output> <mode> [av1]"` line request (trimmed), accepting both the
+/// 3-token form and the 2-token form (which defaults `codec` to [`HostCodec::Av1`]),
 /// and rejecting unknown verbs, wrong token counts, invalid `usize` output indices, invalid
-/// [`CaptureMode`] values, or invalid codec tokens.
+/// [`CaptureMode`] values, `"raw"` codec requests, or invalid codec tokens.
 pub fn parse_spawn_request(line: &str) -> Result<BrokerSpawnRequest> {
     let trimmed = line.trim();
     let mut parts = trimmed.split_whitespace();
@@ -78,10 +78,10 @@ pub fn parse_spawn_request(line: &str) -> Result<BrokerSpawnRequest> {
         .next()
         .context("broker SPAWN request missing capture mode")?;
     let codec = match parts.next() {
-        None => HostCodec::Raw,
-        Some("raw") => HostCodec::Raw,
+        None => HostCodec::Av1,
         Some("av1") => HostCodec::Av1,
-        Some(other) => bail!("invalid broker codec '{other}' (expected 'raw' or 'av1')"),
+        Some("raw") => bail!("broker codec 'raw' is retired for live capture workers; use 'av1'"),
+        Some(other) => bail!("invalid broker codec '{other}' (expected 'av1')"),
     };
     if parts.next().is_some() {
         bail!("broker SPAWN request has unexpected trailing tokens");
@@ -770,21 +770,13 @@ mod tests {
     #[test]
     fn test_broker_protocol_parse_and_format_roundtrip() {
         for (output, mode, codec, expected_line) in [
-            (0, CaptureMode::Auto, HostCodec::Raw, "SPAWN 0 auto raw\n"),
             (0, CaptureMode::Auto, HostCodec::Av1, "SPAWN 0 auto av1\n"),
-            (
-                1,
-                CaptureMode::Dmabuf,
-                HostCodec::Raw,
-                "SPAWN 1 dmabuf raw\n",
-            ),
             (
                 1,
                 CaptureMode::Dmabuf,
                 HostCodec::Av1,
                 "SPAWN 1 dmabuf av1\n",
             ),
-            (2, CaptureMode::Shm, HostCodec::Raw, "SPAWN 2 shm raw\n"),
             (2, CaptureMode::Shm, HostCodec::Av1, "SPAWN 2 shm av1\n"),
         ] {
             let req = BrokerSpawnRequest {
@@ -797,13 +789,13 @@ mod tests {
             assert_eq!(parse_spawn_request(&formatted).unwrap(), req);
         }
 
-        // Legacy 2-token SPAWN requests remain backward-compatible and default to HostCodec::Raw.
+        // Legacy 2-token SPAWN requests default to HostCodec::Av1.
         assert_eq!(
             parse_spawn_request("SPAWN 0 auto\n").unwrap(),
             BrokerSpawnRequest {
                 output: 0,
                 capture_mode: CaptureMode::Auto,
-                codec: HostCodec::Raw,
+                codec: HostCodec::Av1,
             }
         );
 
@@ -812,6 +804,7 @@ mod tests {
             "   \n",
             "EXEC 0 auto\n",
             "SPAWN 0\n",
+            "SPAWN 0 auto raw\n",
             "SPAWN 0 auto extra\n",
             "SPAWN 0 auto av1 extra\n",
             "SPAWN -1 auto\n",
@@ -823,6 +816,31 @@ mod tests {
                 "expected parse failure for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_broker_spawn_defaults_to_av1_and_rejects_raw() {
+        assert_eq!(
+            parse_spawn_request("SPAWN 0 auto").unwrap(),
+            BrokerSpawnRequest {
+                output: 0,
+                capture_mode: CaptureMode::Auto,
+                codec: HostCodec::Av1,
+            }
+        );
+        assert_eq!(
+            parse_spawn_request("SPAWN 0 dmabuf av1").unwrap(),
+            BrokerSpawnRequest {
+                output: 0,
+                capture_mode: CaptureMode::Dmabuf,
+                codec: HostCodec::Av1,
+            }
+        );
+        let err = parse_spawn_request("SPAWN 0 auto raw").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("raw"),
+            "expected raw codec rejection error, got: {err:#}"
+        );
     }
 
     #[test]
@@ -873,7 +891,7 @@ mod tests {
         });
 
         let err =
-            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw).unwrap_err();
+            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Av1).unwrap_err();
         server.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);
 
@@ -916,7 +934,7 @@ mod tests {
             server_broker.handle_connection(stream);
         });
 
-        let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw)
+        let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Av1)
             .unwrap()
             .expect("expected active session worker");
         assert_eq!(worker.session_id, "c7");
@@ -962,7 +980,7 @@ mod tests {
         });
 
         let result =
-            request_broker_worker(&socket_path, 0, CaptureMode::Shm, HostCodec::Raw).unwrap();
+            request_broker_worker(&socket_path, 0, CaptureMode::Shm, HostCodec::Av1).unwrap();
         server.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);
 
@@ -1069,7 +1087,7 @@ mod tests {
 
         let mut active_workers = Vec::with_capacity(MAX_BROKER_CONCURRENT_WORKERS);
         for _ in 0..MAX_BROKER_CONCURRENT_WORKERS {
-            let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw)
+            let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Av1)
                 .unwrap()
                 .expect("expected active session worker");
             let mut reader = BufReader::new(&worker.stdout);
@@ -1081,7 +1099,7 @@ mod tests {
         }
 
         let err =
-            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw).unwrap_err();
+            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Av1).unwrap_err();
         let err_msg = format!("{err:#}");
         assert!(
             err_msg.contains("too many active workers"),
@@ -1101,7 +1119,7 @@ mod tests {
         });
 
         let recovered_worker =
-            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Raw)
+            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Av1)
                 .unwrap()
                 .expect("expected worker after active slots were released");
         let mut reader = BufReader::new(&recovered_worker.stdout);

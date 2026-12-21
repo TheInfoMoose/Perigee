@@ -115,7 +115,7 @@ pub enum MediaMode {
     StandIn,
     /// Linux only: capture the compositor this process reaches through `WAYLAND_DISPLAY`
     /// (`ext-image-copy-capture-v1`, output 0), inject input through `/dev/uinput`, and send
-    /// raw frames at [`daemon::LIVE_RAW_FPS`].
+    /// compressed AV1 frames at [`daemon::LIVE_AV1_FPS`].
     Live,
     /// Linux only: follow logind's active session on seat0 (greeter → user → greeter) through a
     /// `capture-worker` running as that session's user; input through `/dev/uinput`. For the
@@ -126,10 +126,10 @@ pub enum MediaMode {
 /// Video codec a host session uses (`perigee-host --codec`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HostCodec {
-    /// Uncompressed raw frames (default).
-    #[default]
+    /// Uncompressed raw frames (stand-in offline test fixtures only).
     Raw,
-    /// GStreamer AV1 encoder (`vaav1enc` hardware VA-API preferred, `av1enc` software fallback).
+    /// GStreamer AV1 encoder (`vaav1enc` hardware VA-API preferred, `av1enc` software fallback; default).
+    #[default]
     Av1,
 }
 
