@@ -2447,10 +2447,7 @@ dependencies = [
  "uuid",
  "wayland-client",
  "wayland-protocols",
- "wayland-protocols-wlr",
  "windows",
- "x11rb",
- "xkbcommon",
 ]
 
 [[package]]
@@ -4496,17 +4493,6 @@ name = "xcursor"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
-
-[[package]]
-name = "xkbcommon"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a974f48060a14e95705c01f24ad9c3345022f4d97441b8a36beb7ed5c4a02d"
-dependencies = [
- "libc",
- "memmap2",
- "xkeysym",
-]
 
 [[package]]
 name = "xkbcommon-dl"

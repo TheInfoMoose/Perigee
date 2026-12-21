@@ -36,7 +36,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
 
 use perigee_protocol::{MonitorInfo, PixelFormat};
 
-use crate::backends::linux_capture::FrameCapturer;
+use crate::backends::FrameCapturer;
 use crate::{CaptureBackendType, CapturedFrame};
 
 static SHM_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);

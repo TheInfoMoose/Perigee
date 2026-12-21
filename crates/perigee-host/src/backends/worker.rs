@@ -21,7 +21,7 @@ use perigee_protocol::{
     decode_wire_message,
 };
 
-use crate::backends::linux_capture::FrameCapturer;
+use crate::backends::FrameCapturer;
 use crate::backends::wayland_dmabuf::CaptureMode;
 use crate::seat::{ActiveSession, LoginctlRunner, SystemLoginctl, query_active_session};
 use crate::{CaptureBackendType, CapturedFrame};

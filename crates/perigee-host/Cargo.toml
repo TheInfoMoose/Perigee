@@ -32,9 +32,6 @@ gstreamer-video = { workspace = true }
 libc = { workspace = true }
 wayland-client = { workspace = true }
 wayland-protocols = { workspace = true }
-wayland-protocols-wlr = { workspace = true }
-x11rb = { workspace = true }
-xkbcommon = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true }

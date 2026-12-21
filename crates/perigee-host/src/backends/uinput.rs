@@ -19,7 +19,7 @@ use tracing::{debug, info};
 use perigee_protocol::{ElementState, InputEvent, MonitorInfo, WheelUnit};
 
 use crate::HostInputInjector;
-use crate::backends::linux_input::{
+use crate::backends::evdev::{
     EVDEV_BTN_EXTRA, EVDEV_BTN_LEFT, mouse_button_to_evdev, normalize_pointer_coordinates,
     translate_key_to_evdev_scancode,
 };

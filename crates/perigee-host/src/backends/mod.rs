@@ -1,9 +1,69 @@
 //! Operating system display capture and input injection backends.
 
+use anyhow::Result;
+
+use perigee_protocol::{MonitorInfo, PixelFormat};
+
+use crate::{CaptureBackendType, CapturedFrame};
+
+/// Standard DRM FourCC code for 32-bit `XRGB8888` (`[31:0] x:R:G:B 8:8:8:8` little-endian -> `BGRA8` in memory).
+pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+/// Standard DRM FourCC code for 32-bit `ARGB8888` (`[31:0] A:R:G:B 8:8:8:8` little-endian -> `BGRA8` in memory).
+pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+/// Standard DRM FourCC code for 32-bit `XBGR8888` (`[31:0] x:B:G:R 8:8:8:8` little-endian -> `RGBA8` in memory).
+pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+/// Standard DRM FourCC code for 32-bit `ABGR8888` (`[31:0] A:B:G:R 8:8:8:8` little-endian -> `RGBA8` in memory).
+pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+/// Standard DRM FourCC code for 2-plane `NV12` YCbCr 4:2:0.
+pub const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+
+/// Maps a DRM FourCC code to the corresponding wire [`PixelFormat`].
+pub fn map_drm_fourcc_to_pixel_format(fourcc: u32) -> Option<PixelFormat> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(drm_fmt) = drm_fourcc::DrmFourcc::try_from(fourcc) {
+            return match drm_fmt {
+                drm_fourcc::DrmFourcc::Xrgb8888 | drm_fourcc::DrmFourcc::Argb8888 => {
+                    Some(PixelFormat::Bgra8)
+                }
+                drm_fourcc::DrmFourcc::Xbgr8888 | drm_fourcc::DrmFourcc::Abgr8888 => {
+                    Some(PixelFormat::Rgba8)
+                }
+                drm_fourcc::DrmFourcc::Nv12 => Some(PixelFormat::NV12),
+                drm_fourcc::DrmFourcc::Yuv420 => Some(PixelFormat::YUV420P),
+                drm_fourcc::DrmFourcc::Yuv444 => Some(PixelFormat::YUV444P),
+                _ => None,
+            };
+        }
+    }
+
+    match fourcc {
+        DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => Some(PixelFormat::Bgra8),
+        DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888 => Some(PixelFormat::Rgba8),
+        DRM_FORMAT_NV12 => Some(PixelFormat::NV12),
+        _ => None,
+    }
+}
+
+/// Abstract Host Display Frame Capturer Interface.
+pub trait FrameCapturer: Send + Sync {
+    /// Returns the active [`CaptureBackendType`] for this capturer.
+    fn backend_type(&self) -> CaptureBackendType;
+
+    /// Returns `true` if the initial display probe detected a running display server,
+    /// or `false` if the probe did not find one.
+    fn is_live_display(&self) -> bool;
+
+    /// Enumerates the display monitors visible to this capture backend.
+    fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>>;
+
+    /// Returns the next [`CapturedFrame`] from this capture backend.
+    fn capture_next_frame(&mut self) -> Result<CapturedFrame>;
+}
+
 #[cfg(target_os = "linux")]
 pub mod broker;
-pub mod linux_capture;
-pub mod linux_input;
+pub mod evdev;
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod uinput;
@@ -21,18 +81,9 @@ pub use broker::{
     recv_response_with_fds, request_broker_worker, send_response_with_fds,
     validate_non_root_session,
 };
-pub use linux_capture::{
-    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_XBGR8888,
-    DRM_FORMAT_XRGB8888, DmaBufPlaneDescriptor, FrameCapturer, GbmDmabufSurface,
-    LinuxCaptureController, WaylandDmabufCapturer, X11ShmCapturer, map_drm_fourcc_to_pixel_format,
-};
-pub use linux_input::{
+pub use evdev::{
     EVDEV_BTN_EXTRA, EVDEV_BTN_LEFT, EVDEV_BTN_MIDDLE, EVDEV_BTN_RIGHT, EVDEV_BTN_SIDE,
-    LinuxInputController, NormalizedPointerCoords, WaylandVirtualInputInjector, X11_BUTTON_BACK,
-    X11_BUTTON_FORWARD, X11_BUTTON_LEFT, X11_BUTTON_MIDDLE, X11_BUTTON_RIGHT,
-    X11_BUTTON_SCROLL_DOWN, X11_BUTTON_SCROLL_LEFT, X11_BUTTON_SCROLL_RIGHT, X11_BUTTON_SCROLL_UP,
-    X11XTestInputInjector, XKB_EVDEV_OFFSET, encode_xkb_modifiers_mask, evdev_to_x11_keycode,
-    mouse_button_to_evdev, mouse_button_to_x11_detail, normalize_pointer_coordinates,
+    NormalizedPointerCoords, mouse_button_to_evdev, normalize_pointer_coordinates,
     translate_key_to_evdev_scancode,
 };
 pub use macos::{
@@ -77,3 +128,33 @@ pub use worker::{
     LayoutSink, WorkerCapturer, WorkerCommand, WorkerMessage, WorkerStopper, read_worker_frame,
     read_worker_message,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_drm_fourcc_mapping() {
+        assert_eq!(
+            map_drm_fourcc_to_pixel_format(DRM_FORMAT_XRGB8888),
+            Some(PixelFormat::Bgra8)
+        );
+        assert_eq!(
+            map_drm_fourcc_to_pixel_format(DRM_FORMAT_ARGB8888),
+            Some(PixelFormat::Bgra8)
+        );
+        assert_eq!(
+            map_drm_fourcc_to_pixel_format(DRM_FORMAT_XBGR8888),
+            Some(PixelFormat::Rgba8)
+        );
+        assert_eq!(
+            map_drm_fourcc_to_pixel_format(DRM_FORMAT_ABGR8888),
+            Some(PixelFormat::Rgba8)
+        );
+        assert_eq!(
+            map_drm_fourcc_to_pixel_format(DRM_FORMAT_NV12),
+            Some(PixelFormat::NV12)
+        );
+        assert_eq!(map_drm_fourcc_to_pixel_format(0), None);
+    }
+}

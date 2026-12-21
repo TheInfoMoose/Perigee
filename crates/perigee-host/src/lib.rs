@@ -27,9 +27,8 @@ pub use backends::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_XBGR8888,
     DRM_FORMAT_XRGB8888, DXGI_FORMAT_B8G8R8A8_UNORM_RAW, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB_RAW,
     DXGI_FORMAT_NV12_RAW, DXGI_FORMAT_R8G8B8A8_UNORM_RAW, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB_RAW,
-    DmaBufPlaneDescriptor, DxgiSubresourceLayout, EVDEV_BTN_EXTRA, EVDEV_BTN_LEFT,
-    EVDEV_BTN_MIDDLE, EVDEV_BTN_RIGHT, EVDEV_BTN_SIDE, FrameCapturer, GbmDmabufSurface,
-    IoSurfacePlaneDescriptor, LinuxCaptureController, LinuxInputController, MacOsCgEventInjector,
+    DxgiSubresourceLayout, EVDEV_BTN_EXTRA, EVDEV_BTN_LEFT, EVDEV_BTN_MIDDLE, EVDEV_BTN_RIGHT,
+    EVDEV_BTN_SIDE, FrameCapturer, IoSurfacePlaneDescriptor, MacOsCgEventInjector,
     MacOsIoSurfaceDescriptor, MacOsScreenCaptureKitCapturer, NormalizedPointerCoords,
     TranslatedCgEvent, TranslatedWin32Input, VK_CONTROL_CODE, VK_LWIN_CODE, VK_MENU_CODE,
     VK_SHIFT_CODE, WIN32_KEYEVENTF_EXTENDEDKEY, WIN32_KEYEVENTF_KEYUP, WIN32_KEYEVENTF_SCANCODE,
@@ -38,15 +37,10 @@ pub use backends::{
     WIN32_MOUSEEVENTF_MIDDLEUP, WIN32_MOUSEEVENTF_MOVE, WIN32_MOUSEEVENTF_RIGHTDOWN,
     WIN32_MOUSEEVENTF_RIGHTUP, WIN32_MOUSEEVENTF_VIRTUALDESK, WIN32_MOUSEEVENTF_WHEEL,
     WIN32_MOUSEEVENTF_XDOWN, WIN32_MOUSEEVENTF_XUP, WIN32_WHEEL_DELTA, WIN32_XBUTTON1,
-    WIN32_XBUTTON2, WaylandDmabufCapturer, WaylandVirtualInputInjector, WindowsDxgiCapturer,
-    WindowsDxgiSurfaceDescriptor, WindowsSendInputInjector, X11_BUTTON_BACK, X11_BUTTON_FORWARD,
-    X11_BUTTON_LEFT, X11_BUTTON_MIDDLE, X11_BUTTON_RIGHT, X11_BUTTON_SCROLL_DOWN,
-    X11_BUTTON_SCROLL_LEFT, X11_BUTTON_SCROLL_RIGHT, X11_BUTTON_SCROLL_UP, X11ShmCapturer,
-    X11XTestInputInjector, XKB_EVDEV_OFFSET, encode_win32_modifier_transitions,
-    encode_xkb_modifiers_mask, evdev_to_x11_keycode, map_cv_pixel_format_to_wire,
-    map_drm_fourcc_to_pixel_format, map_dxgi_format_to_wire, map_scancode_to_macos_keycode,
-    map_scancode_to_win32_vk, mouse_button_to_evdev, mouse_button_to_x11_detail,
-    normalize_pointer_coordinates, normalize_win32_absolute_coords,
+    WIN32_XBUTTON2, WindowsDxgiCapturer, WindowsDxgiSurfaceDescriptor, WindowsSendInputInjector,
+    encode_win32_modifier_transitions, map_cv_pixel_format_to_wire, map_drm_fourcc_to_pixel_format,
+    map_dxgi_format_to_wire, map_scancode_to_macos_keycode, map_scancode_to_win32_vk,
+    mouse_button_to_evdev, normalize_pointer_coordinates, normalize_win32_absolute_coords,
     normalize_win32_virtual_desktop_coords, translate_input_event_to_cg,
     translate_input_event_to_win32, translate_key_to_evdev_scancode,
     translate_modifiers_to_cg_flags,
@@ -162,7 +156,6 @@ pub trait HostInputInjector: Send + Sync {
 pub struct NativeInputInjector {
     backend: CaptureBackendType,
     live_injection_enabled: bool,
-    linux_controller: Option<LinuxInputController>,
     macos_injector: Option<MacOsCgEventInjector>,
     windows_injector: Option<WindowsSendInputInjector>,
 }
@@ -171,12 +164,6 @@ impl NativeInputInjector {
     /// Creates a non-live stand-in [`NativeInputInjector`] that never executes live OS
     /// `CGEventPost` or `SendInput` calls.
     pub fn new_standin(backend: CaptureBackendType) -> Self {
-        let linux_controller = match backend {
-            CaptureBackendType::WaylandPipeWire | CaptureBackendType::X11Fallback => {
-                LinuxInputController::new(backend, 2560, 1440).ok()
-            }
-            _ => None,
-        };
         let macos_injector = match backend {
             CaptureBackendType::MacOsScreenCaptureKit => {
                 Some(MacOsCgEventInjector::new(2560, 1440))
@@ -190,7 +177,6 @@ impl NativeInputInjector {
         Self {
             backend,
             live_injection_enabled: false,
-            linux_controller,
             macos_injector,
             windows_injector,
         }
@@ -207,12 +193,6 @@ impl NativeInputInjector {
     /// Creates a [`NativeInputInjector`] with live macOS/Windows OS input posting enabled
     /// on matching host platforms.
     pub fn new_live(backend: CaptureBackendType) -> Self {
-        let linux_controller = match backend {
-            CaptureBackendType::WaylandPipeWire | CaptureBackendType::X11Fallback => {
-                LinuxInputController::new(backend, 2560, 1440).ok()
-            }
-            _ => None,
-        };
         let macos_injector = match backend {
             CaptureBackendType::MacOsScreenCaptureKit => {
                 Some(MacOsCgEventInjector::new_live(2560, 1440))
@@ -231,7 +211,6 @@ impl NativeInputInjector {
         Self {
             backend,
             live_injection_enabled,
-            linux_controller,
             macos_injector,
             windows_injector,
         }
@@ -252,9 +231,7 @@ impl HostInputInjector for NativeInputInjector {
                 }
             }
             CaptureBackendType::WaylandPipeWire | CaptureBackendType::X11Fallback => {
-                if let Some(ctrl) = &self.linux_controller {
-                    ctrl.inject_input(event)?;
-                }
+                // Stand-in no-op; live Linux sessions use `UinputInjector` directly.
             }
             CaptureBackendType::WindowsDxgi => {
                 if let Some(injector) = &self.windows_injector {

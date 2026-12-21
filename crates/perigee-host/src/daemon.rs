@@ -23,10 +23,7 @@ use perigee_protocol::{
 };
 
 use crate::audio::HostAudioCapturer;
-use crate::backends::{
-    CaptureMode, FrameCapturer, LinuxCaptureController, MacOsScreenCaptureKitCapturer,
-    WindowsDxgiCapturer,
-};
+use crate::backends::{CaptureMode, FrameCapturer};
 use crate::encoder::{EncoderConfig, VideoEncoder};
 #[cfg(target_os = "linux")]
 use crate::encoder_gst::GstreamerAv1Encoder;
@@ -172,28 +169,6 @@ pub struct HostSessionEngine {
 }
 
 impl HostSessionEngine {
-    /// Instantiates the platform [`FrameCapturer`] implementation matching `backend_type`.
-    pub fn build_frame_capturer(
-        backend_type: CaptureBackendType,
-        display_id: u32,
-        width: u32,
-        height: u32,
-    ) -> Result<Box<dyn FrameCapturer>> {
-        let w = width.max(1);
-        let h = height.max(1);
-        match backend_type {
-            CaptureBackendType::WaylandPipeWire | CaptureBackendType::X11Fallback => Ok(Box::new(
-                LinuxCaptureController::new(backend_type, display_id, w, h)?,
-            )),
-            CaptureBackendType::MacOsScreenCaptureKit => Ok(Box::new(
-                MacOsScreenCaptureKitCapturer::new(display_id, w, h)?,
-            )),
-            CaptureBackendType::WindowsDxgi => {
-                Ok(Box::new(WindowsDxgiCapturer::new(display_id, w, h)?))
-            }
-        }
-    }
-
     /// Creates a new [`HostSessionEngine`] for an authenticated remote viewer session.
     pub fn new(
         session_id: String,

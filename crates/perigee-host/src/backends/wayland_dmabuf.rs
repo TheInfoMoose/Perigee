@@ -65,13 +65,13 @@ mod linux {
     use perigee_protocol::{MonitorInfo, PixelFormat};
 
     use super::CaptureMode;
-    use crate::backends::linux_capture::{
-        DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
-        FrameCapturer,
-    };
     use crate::backends::wayland_shm::{
         CaptureCancel, OutputInfo, WaylandShmCapturer, output_info_to_monitor_info,
         wait_fd_events_or_cancelled, wait_readable_or_cancelled,
+    };
+    use crate::backends::{
+        DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+        FrameCapturer,
     };
     use crate::{CaptureBackendType, CapturedFrame};
 
@@ -921,7 +921,7 @@ pub use linux::{
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::backends::linux_capture::{
+    use crate::backends::{
         DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, DRM_FORMAT_XBGR8888,
         DRM_FORMAT_XRGB8888,
     };

@@ -36,14 +36,11 @@ perigee-cli = { path = "crates/perigee-cli", version = "0.1.0" }
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "dx12", "wgsl"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 
-# Linux Wayland / Smithay / DRM / X11 Capture & Input Backends (Debian, RHEL, SUSE, Arch)
+# Linux Wayland / DRM / GBM Capture & Input Backends (Debian, RHEL, SUSE, Arch)
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
-wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 drm-fourcc = "2.2.0"
 gbm = "0.18.0"
-xkbcommon = "0.9.0"
-x11rb = { version = "0.13.2", features = ["shm", "xfixes", "xtest", "randr"] }
 
 # Windows DXGI / D3D11 / WASAPI / Win32 Backends
 windows = { version = "0.62.2", features = [
