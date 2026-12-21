@@ -1,35 +1,31 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "14"
+phase = "15"
 
 [[queue]]
-step = "14A"
-item = "TASK-0194"
+step = "15A"
+item = "TASK-0202"
 
 [[queue]]
-step = "14B"
-item = "TASK-0195"
+step = "15B"
+item = "TASK-0203"
 
 [[queue]]
-step = "14C"
-item = "TASK-0196"
+step = "15C"
+item = "TASK-0204"
 
 [[queue]]
-step = "14D"
-item = "TASK-0197"
+step = "15D"
+item = "TASK-0205"
 
 [[queue]]
-step = "14E"
-item = "TASK-0198"
+step = "15E"
+item = "TASK-0206"
 
 [[queue]]
-step = "14F"
-item = "TASK-0199"
+step = "15F"
+item = "TASK-0207"
 
 [[queue]]
-user = "14G"
-title = "Crates.io security/yank lockfile bump + arboard wayland-data-control + push & green CI verification (supersedes [USER] 13BF; BUG-0064, BUG-0065, BUG-0079, TASK-0067, TASK-0171, RUSTSEC-2026-0620, RUSTSEC-2026-0662, RUSTSEC-2026-0649/0650/0659, yanked serde + pin-project-lite)"
-
-[[queue]]
-user = "14H"
-title = "Live COSMIC Wayland verification (folds [USER] 13BG / 13G / 12F): interactive viewer input/exit chord (BUG-0070), follow-seat --codec av1 native-res 30 FPS (BUG-0071, TASK-0103), bidirectional Wayland clipboard sync (FEAT-0006, BUG-0079), and CLI↔GUI shared profile + reconnect check (FEAT-0005, BUG-0073)"
+user = "15G"
+title = "Push Phase 15 commits to origin/main and confirm green GitHub Actions CI (Security & Dependency Audit, Code Quality & Clippy, Build & Test across Linux/Windows/macOS) (BUG-0064, BUG-0065, TASK-0067, TASK-0171)"

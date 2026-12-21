@@ -14,3 +14,31 @@ title = "Fix .cargo/audit.toml (RUSTSEC-2026-0543) and harden .github/workflows/
 status = "closed"
 severity = "medium"
 created_at = "2026-12-20T20:51:30Z"
+
+[[items.tasks]]
+id = "TASK-0202"
+title = "Migrate simply-transfer-snapshots → crates/perigee-snapshots and simply-transfer-link → crates/perigee-link, delete vendor/ST_Rust_Age/ (incl. unused simply-transfer-crypto), rewire perigee-net, and drop ST_Rust_Age ties from Cargo.toml, Cargo.lock, deny.toml, .gitignore, and skills"
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T01:30:02Z"
+
+[[items.tasks]]
+id = "TASK-0203"
+title = 'Delete crates/perigee-ui, vendor/libcosmic/, [patch."https://github.com/pop-os/libcosmic"], UI-only workspace deps, and .agents/skills/perigee-cosmic-iced-ui/; update Cargo.toml, Cargo.lock, deny.toml, and perigee-quality-gate skill (retires FEAT-0004, BUG-0057, BUG-0073, BUG-0074, BUG-0088, BUG-0089, BUG-0092, BUG-0094)'
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T01:30:02Z"
+
+[[items.tasks]]
+id = "TASK-0205"
+title = "Realign .rocket/ component & sub-component hierarchy (perigee_core contains 6 core crates; perigee_cli contains planned perigee_tui; drop perigee_ui, libcosmic, simply_transfer_link) with zero rktb audit --strict errors or HierarchyDrift warnings"
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T01:30:02Z"
+
+[[items.tasks]]
+id = "TASK-0206"
+title = "Fix Phase 14 shared perigee-common (ProfileStore save/upsert friendly_name uniqueness & trimming, import_json favorite_ids preservation & ImportParse variant) and perigee-client (connect_mtls bounded by handshake_timeout, mid-handshake cancel bridge.disconnect) defects (BUG-0090, BUG-0091, BUG-0093, BUG-0095)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T01:30:02Z"

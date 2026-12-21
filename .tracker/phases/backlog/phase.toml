@@ -40,5 +40,5 @@ type = "cli_crate"
 path = "domains/perigee_cli"
 
 [summary]
-total_items = 10
+total_items = 7
 completed_items = 0
