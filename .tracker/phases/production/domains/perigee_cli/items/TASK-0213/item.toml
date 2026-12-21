@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0213"
 type = "task"
 title = "Harden perigee-client wgpu + winit viewport (window.rs: zero-size/minimized guard, ScaleFactorChanged, live-size Lost/Outdated recovery, Focused(false) modifier reset, ViewerTelemetry, ViewerConnectionState title feedback, headless state tests) and wire reconnect status in perigee-cli + multi-attempt retry loopback test (BUG-0070, TASK-0201, advances FEAT-0005)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_cli"
 created_at = "2026-12-21T03:30:51Z"
-updated_at = "2026-12-21T03:30:51Z"
+updated_at = "2026-12-21T03:59:44Z"
 source_ref = "STEP 16E"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0213@2026-12-21T03:55:08Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "adb1638"
+summary = "STEP 16E: Harden `perigee-client` `wgpu` + `winit` viewport and exercise multi-attempt host-restart reconnect (phased check PASS)"

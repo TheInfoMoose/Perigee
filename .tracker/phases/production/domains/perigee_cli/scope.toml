@@ -46,6 +46,6 @@ created_at = "2026-12-20T23:53:15Z"
 [[items.tasks]]
 id = "TASK-0213"
 title = "Harden perigee-client wgpu + winit viewport (window.rs: zero-size/minimized guard, ScaleFactorChanged, live-size Lost/Outdated recovery, Focused(false) modifier reset, ViewerTelemetry, ViewerConnectionState title feedback, headless state tests) and wire reconnect status in perigee-cli + multi-attempt retry loopback test (BUG-0070, TASK-0201, advances FEAT-0005)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-21T03:30:51Z"
