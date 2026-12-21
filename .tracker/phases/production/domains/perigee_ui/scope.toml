@@ -18,49 +18,49 @@ tracked_files = [
 [[items.bugs]]
 id = "BUG-0073"
 title = "Production perigee-ui never attaches persistence_config (losing all saved profiles on exit) and boots with hardcoded demo cards"
-status = "open"
+status = "closed"
 severity = "high"
 created_at = "2026-12-03T02:42:20Z"
 
 [[items.bugs]]
 id = "BUG-0074"
 title = "perigee-ui audio checkboxes dispatch no-op tab select, dropdowns/Sort are dead, active cards lack Disconnect, and 10/11 drawers are empty"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-03T02:42:21Z"
 
 [[items.bugs]]
 id = "BUG-0088"
 title = "Prevent PerigeeApp from silently overwriting corrupt or future-schema profiles.json on next mutation"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-12-20T23:52:58Z"
 
 [[items.bugs]]
 id = "BUG-0089"
 title = "Validate non-empty host_address in SaveConnectionProfile so empty modal saves do not wedge ProfileStore persistence"
-status = "pending"
+status = "closed"
 severity = "high"
 created_at = "2026-12-20T23:52:58Z"
 
 [[items.bugs]]
 id = "BUG-0092"
 title = "Fix PERIGEE_CONFIG_DIR isolation in PerigeeApp::init legacy migration, init_in_config_dir session_controller binding, and UI tests"
-status = "pending"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-20T23:52:58Z"
 
 [[items.bugs]]
 id = "BUG-0094"
 title = "Wrap or elide long friendly_name in CLASS_CONNECTION_CARD and assert text containment in narrow-viewport UI layout tests"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-20T23:53:15Z"
 
 [[items.features]]
 id = "FEAT-0004"
 title = "Rebuild perigee-ui on upstream System76 libcosmic with live remote desktop wgpu viewport, input forwarding, and SSH pairing UI (R10)"
-status = "open"
+status = "closed"
 severity = "high"
 created_at = "2026-12-03T02:43:52Z"
 

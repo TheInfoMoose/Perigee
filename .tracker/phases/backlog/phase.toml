@@ -39,6 +39,21 @@ id = "perigee_cli"
 type = "cli_crate"
 path = "domains/perigee_cli"
 
+[[scopes.manifest]]
+id = "perigee_link"
+type = "rust_crate"
+path = "domains/perigee_link"
+
+[[scopes.manifest]]
+id = "perigee_snapshots"
+type = "rust_crate"
+path = "domains/perigee_snapshots"
+
+[[scopes.manifest]]
+id = "packaging"
+type = "rust_crate"
+path = "domains/packaging"
+
 [summary]
-total_items = 7
+total_items = 10
 completed_items = 0

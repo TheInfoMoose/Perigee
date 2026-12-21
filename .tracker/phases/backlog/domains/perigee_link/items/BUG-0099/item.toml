@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0099"
+type = "bug"
+title = "perigee-link DataPlane::bind leaks UDP socket and accept-loop task when LinkServer::serve_on is dropped"
+status = "pending"
+severity = "medium"
+scope_ref = "perigee_link"
+created_at = "2026-12-21T02:56:46Z"
+updated_at = "2026-12-21T02:58:23Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

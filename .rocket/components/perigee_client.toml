@@ -49,7 +49,12 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0090"
 title = "Cleanly disconnect QuicSessionBridge if connect_with_reconnect_using is cancelled mid-handshake"
-status = "pending"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0095"
+title = "Bound QUIC transport connect with handshake_timeout so dead-host dials and reconnect unit tests do not stall 20s"
+status = "complete"
 
 [[external_tasks]]
 external_id = "TASK-0181"

@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0096"
+type = "bug"
+title = "ProfileStore::set_favorite(id, false) fails to unfavorite whitespace-padded profile IDs loaded from disk"
+status = "pending"
+severity = "medium"
+scope_ref = "perigee_common"
+created_at = "2026-12-21T02:56:29Z"
+updated_at = "2026-12-21T02:58:21Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

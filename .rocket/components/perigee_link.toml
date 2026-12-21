@@ -29,6 +29,7 @@ files = [
     "crates/perigee-link/src/trust.rs",
 ]
 flags = []
+external_tasks = []
 
 [position]
 col = 4
@@ -39,8 +40,3 @@ id = "bidirectional_file_transfer"
 title = "Verified bidirectional file transfer over perigee-link in CLI and TUI (R5, R11)"
 pushed = true
 external_id = "FEAT-0007"
-
-[[external_tasks]]
-external_id = "FEAT-0007"
-title = "Verified bidirectional file transfer over perigee-link in CLI and TUI (R5, R11)"
-status = "pending"

@@ -45,4 +45,4 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0079"
 title = "Enable wayland-data-control feature on arboard in Cargo.toml for pure Wayland clipboard sync"
-status = "pending"
+status = "complete"

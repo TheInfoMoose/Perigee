@@ -26,7 +26,7 @@ path = "domains/libcosmic"
 
 [[scopes.manifest]]
 id = "packaging"
-type = "build_scripts"
+type = "rust_crate"
 path = "domains/packaging"
 
 [[scopes.manifest]]
@@ -93,6 +93,16 @@ path = "domains/perigee_cli"
 id = "simply_transfer_link"
 type = "rust_crate"
 path = "domains/simply_transfer_link"
+
+[[scopes.manifest]]
+id = "perigee_link"
+type = "rust_crate"
+path = "domains/perigee_link"
+
+[[scopes.manifest]]
+id = "perigee_snapshots"
+type = "rust_crate"
+path = "domains/perigee_snapshots"
 
 [summary]
 total_items = 1

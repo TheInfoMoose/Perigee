@@ -27,14 +27,14 @@ created_at = "2026-12-03T02:42:17Z"
 [[items.bugs]]
 id = "BUG-0090"
 title = "Cleanly disconnect QuicSessionBridge if connect_with_reconnect_using is cancelled mid-handshake"
-status = "pending"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-20T23:52:58Z"
 
 [[items.bugs]]
 id = "BUG-0095"
 title = "Bound QUIC transport connect with handshake_timeout so dead-host dials and reconnect unit tests do not stall 20s"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-20T23:53:15Z"
 

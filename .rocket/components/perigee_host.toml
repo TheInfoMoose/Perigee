@@ -118,6 +118,16 @@ title = "follow-seat capture-worker subsamples 1080p/4K frames to <=4 MiB and ca
 status = "pending"
 
 [[external_tasks]]
+external_id = "BUG-0097"
+title = "Windows CI build fails: IDXGIOutput::GetDesc missing Win32_Graphics_Gdi feature in root Cargo.toml"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0098"
+title = "macOS CI build fails: objc2_metal::MTLPixelFormat and objc2_quartz_core::CAMetalLayer features missing in root Cargo.toml"
+status = "pending"
+
+[[external_tasks]]
 external_id = "TASK-0103"
 title = "Investigate low frame rate and slow first frame under follow-seat"
 status = "pending"

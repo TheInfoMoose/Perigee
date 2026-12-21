@@ -67,7 +67,7 @@ external_id = "FEAT-0011"
 
 [[external_tasks]]
 external_id = "STEPS-packaging"
-title = "Completed 13 implementation steps"
+title = "Completed 14 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -78,12 +78,12 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0064"
 title = "CI security-audit job fails every run on RUSTSEC-2026-0543 (chrono 0.4.45 unmaintained via russh)"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0065"
 title = "Missing GStreamer headers, SDKs, and runtime plugins break Linux, Windows, and macOS builds in ci.yml and release.yml"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0075"
@@ -98,9 +98,4 @@ status = "pending"
 [[external_tasks]]
 external_id = "TASK-0067"
 title = "Run workspace tests in release.yml and ship the perigee CLI in installers"
-status = "pending"
-
-[[external_tasks]]
-external_id = "TASK-0171"
-title = "Harden ci.yml and release.yml with job timeout-minutes, Node 24 actions, and accurate apt dependency lists"
 status = "pending"

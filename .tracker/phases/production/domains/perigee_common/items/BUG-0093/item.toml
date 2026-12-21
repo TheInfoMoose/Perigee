@@ -2,11 +2,11 @@
 id = "BUG-0093"
 type = "bug"
 title = "Preserve favorite_ids in ProfileStore::import_json and distinguish import parse error path from local store path"
-status = "pending"
+status = "closed"
 severity = "low"
 scope_ref = "perigee_common"
 created_at = "2026-12-20T23:53:15Z"
-updated_at = "2026-12-21T01:30:01Z"
+updated_at = "2026-12-21T02:58:52Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "409f26f"
+summary = "Phase 15 STEP 15E: ProfileStore::import_json preserves remapped favorite_ids and returns ProfileStoreError::ImportParse for malformed import JSON"

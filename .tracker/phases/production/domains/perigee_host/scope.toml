@@ -26,6 +26,20 @@ status = "open"
 severity = "high"
 created_at = "2026-12-03T02:42:18Z"
 
+[[items.bugs]]
+id = "BUG-0097"
+title = "Windows CI build fails: IDXGIOutput::GetDesc missing Win32_Graphics_Gdi feature in root Cargo.toml"
+status = "pending"
+severity = "critical"
+created_at = "2026-12-21T02:56:44Z"
+
+[[items.bugs]]
+id = "BUG-0098"
+title = "macOS CI build fails: objc2_metal::MTLPixelFormat and objc2_quartz_core::CAMetalLayer features missing in root Cargo.toml"
+status = "pending"
+severity = "critical"
+created_at = "2026-12-21T02:56:45Z"
+
 [[items.features]]
 id = "FEAT-0008"
 title = "Headless virtual display provisioning and client-native dynamic resolution scaling via TopologyMessage::ResizeRequest (R6)"

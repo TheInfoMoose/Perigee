@@ -2,11 +2,11 @@
 id = "BUG-0095"
 type = "bug"
 title = "Bound QUIC transport connect with handshake_timeout so dead-host dials and reconnect unit tests do not stall 20s"
-status = "pending"
+status = "closed"
 severity = "low"
 scope_ref = "perigee_client"
 created_at = "2026-12-20T23:53:15Z"
-updated_at = "2026-12-21T01:30:01Z"
+updated_at = "2026-12-21T02:58:53Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "409f26f"
+summary = "Phase 15 STEP 15E: connect_with_channel_manager bounds both QUIC connect_mtls and handshake wait under a single handshake_timeout deadline"

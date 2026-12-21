@@ -1,0 +1,8 @@
+[scope]
+id = "perigee_snapshots"
+target = "crates/perigee_snapshots"
+tech_stack = []
+
+[items]
+bugs = []
+features = []

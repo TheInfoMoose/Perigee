@@ -15,16 +15,23 @@ tracked_files = [
 [[items.bugs]]
 id = "BUG-0091"
 title = "Align ProfileStore save/upsert friendly_name uniqueness, ID trimming, and perigee-ui duplicate-name mutations"
-status = "pending"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-20T23:52:58Z"
 
 [[items.bugs]]
 id = "BUG-0093"
 title = "Preserve favorite_ids in ProfileStore::import_json and distinguish import parse error path from local store path"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-20T23:53:15Z"
+
+[[items.bugs]]
+id = "BUG-0096"
+title = "ProfileStore::set_favorite(id, false) fails to unfavorite whitespace-padded profile IDs loaded from disk"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-21T02:56:29Z"
 
 [[items.features]]
 id = "FEAT-0005"

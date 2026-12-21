@@ -33,14 +33,14 @@ tracked_files = [
 [[items.bugs]]
 id = "BUG-0064"
 title = "CI security-audit job fails every run on RUSTSEC-2026-0543 (chrono 0.4.45 unmaintained via russh)"
-status = "open"
+status = "closed"
 severity = "critical"
 created_at = "2026-12-03T02:42:13Z"
 
 [[items.bugs]]
 id = "BUG-0065"
 title = "Missing GStreamer headers, SDKs, and runtime plugins break Linux, Windows, and macOS builds in ci.yml and release.yml"
-status = "open"
+status = "closed"
 severity = "critical"
 created_at = "2026-12-03T02:42:14Z"
 
@@ -75,7 +75,7 @@ created_at = "2026-11-20T23:07:03Z"
 [[items.tasks]]
 id = "TASK-0171"
 title = "Harden ci.yml and release.yml with job timeout-minutes, Node 24 actions, and accurate apt dependency lists"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-03T02:43:59Z"
 

@@ -46,4 +46,14 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0091"
 title = "Align ProfileStore save/upsert friendly_name uniqueness, ID trimming, and perigee-ui duplicate-name mutations"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0093"
+title = "Preserve favorite_ids in ProfileStore::import_json and distinguish import parse error path from local store path"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0096"
+title = "ProfileStore::set_favorite(id, false) fails to unfavorite whitespace-padded profile IDs loaded from disk"
 status = "pending"

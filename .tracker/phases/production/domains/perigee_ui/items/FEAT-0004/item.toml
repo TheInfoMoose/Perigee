@@ -2,11 +2,11 @@
 id = "FEAT-0004"
 type = "feature"
 title = "Rebuild perigee-ui on upstream System76 libcosmic with live remote desktop wgpu viewport, input forwarding, and SSH pairing UI (R10)"
-status = "open"
+status = "closed"
 severity = "high"
 scope_ref = "perigee_ui"
 created_at = "2026-12-03T02:43:52Z"
-updated_at = "2026-12-20T20:02:14Z"
+updated_at = "2026-12-21T02:59:22Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "0749f30"
+summary = "Retired in Phase 15 STEP 15B per directional decision D3: crates/perigee-ui and vendor/libcosmic deleted; replaced by Phase 18 crates/perigee-tui"

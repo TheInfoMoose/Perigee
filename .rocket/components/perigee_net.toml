@@ -45,10 +45,10 @@ external_id = "FEAT-0001"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_net"
-title = "Completed 10 implementation steps"
+title = "Completed 11 implementation steps"
 status = "complete"
 
 [[external_tasks]]
 external_id = "FEAT-0001"
-title = "Pair nodes over SSH via perigee-link"
+title = "Pair nodes over SSH via simply-transfer-link"
 status = "complete"
