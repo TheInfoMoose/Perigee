@@ -21,6 +21,6 @@ features = []
 [[items.tasks]]
 id = "TASK-0207"
 title = "Execute full agent-side dependency & lockfile update (russh >= 0.65, arboard wayland-data-control, RustSec CVE/yank fixes, ratatui + crossterm TUI prep), clean .cargo/audit.toml & deny.toml, and pass cargo audit --deny warnings, cargo deny check, and --locked workspace gates (BUG-0064, BUG-0079)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-21T01:30:02Z"
