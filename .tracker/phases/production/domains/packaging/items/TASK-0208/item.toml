@@ -1,0 +1,19 @@
+schema_version = 2
+
+[item]
+id = "TASK-0208"
+type = "task"
+title = "Amend STEP 15C POST_GATE grep to use word boundary for perigee-ui"
+status = "pending"
+severity = "high"
+scope_ref = "packaging"
+created_at = "2026-12-21T01:45:13Z"
+updated_at = "2026-12-21T01:45:16Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
