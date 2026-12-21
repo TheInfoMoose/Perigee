@@ -1,31 +1,31 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "15"
+phase = "16"
 
 [[queue]]
-step = "15A"
-item = "TASK-0202"
+step = "16A"
+item = "TASK-0209"
 
 [[queue]]
-step = "15B"
-item = "TASK-0203"
+step = "16B"
+item = "TASK-0210"
 
 [[queue]]
-step = "15C"
-item = "TASK-0204"
+step = "16C"
+item = "TASK-0211"
 
 [[queue]]
-step = "15D"
-item = "TASK-0205"
+step = "16D"
+item = "TASK-0212"
 
 [[queue]]
-step = "15E"
-item = "TASK-0206"
+step = "16E"
+item = "TASK-0213"
 
 [[queue]]
-step = "15F"
-item = "TASK-0207"
+step = "16F"
+item = "TASK-0214"
 
 [[queue]]
-user = "15G"
-title = "Push Phase 15 commits to origin/main and confirm green GitHub Actions CI (Security & Dependency Audit, Code Quality & Clippy, Build & Test across Linux/Windows/macOS) (BUG-0064, BUG-0065, TASK-0067, TASK-0171)"
+user = "16G"
+title = "Push Phase 16 commits to origin/main, confirm green GitHub Actions CI across Linux/Windows/macOS (BUG-0097, BUG-0098, TASK-0067), and verify live on Wayland (COSMIC test ground only: follow-seat AV1 VA-API/SW at 30+ FPS [BUG-0071, TASK-0103], interactive wgpu viewport + Ctrl+Alt+Shift+Q [BUG-0070], pure-Wayland clipboard [FEAT-0006], auto-reconnect [FEAT-0005])"

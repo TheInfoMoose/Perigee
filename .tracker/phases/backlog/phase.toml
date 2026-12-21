@@ -55,5 +55,5 @@ type = "rust_crate"
 path = "domains/packaging"
 
 [summary]
-total_items = 10
+total_items = 9
 completed_items = 0

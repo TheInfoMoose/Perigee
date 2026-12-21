@@ -81,3 +81,24 @@ title = "Implement zero-copy DMA-BUF capture-to-VAAPI encode and multi-planar NV
 status = "open"
 severity = "medium"
 created_at = "2026-12-03T02:44:00Z"
+
+[[items.tasks]]
+id = "TASK-0211"
+title = "Retire dead stand-in linux_capture.rs & linux_input.rs (perigee-host), relocate FrameCapturer + DRM_FORMAT_* to backends/mod.rs and pure-Rust evdev helpers to backends/evdev.rs, remove wayland-protocols-wlr/x11rb/xkbcommon from manifests + Cargo.lock, and sync .rocket/components/perigee_host.toml (TASK-0173)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T03:30:51Z"
+
+[[items.tasks]]
+id = "TASK-0212"
+title = "Make Linux compressed AV1 the mandatory default for live and follow-seat sessions, retire RawVideoEncoder from live/follow-seat host, worker, and broker paths while keeping MediaMode::StandIn cross-platform raw fixture, and update CLI codec help (BUG-0071, TASK-0103)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T03:30:51Z"
+
+[[items.tasks]]
+id = "TASK-0214"
+title = "Refresh stale README.md (status table, Linux build/runtime deps, split capture-broker service docs, remove perigee-ui/libcosmic/simply-transfer-link) and stale crate/module docstrings across perigee-host and perigee-client (TASK-0174)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T03:30:51Z"

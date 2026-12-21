@@ -46,3 +46,10 @@ title = "Implement frontend-agnostic atomic ProfileStore (profiles.json, 0600 te
 status = "closed"
 severity = "medium"
 created_at = "2026-12-20T20:51:30Z"
+
+[[items.tasks]]
+id = "TASK-0209"
+title = "Normalize trimmed profile IDs in ProfileStore::set_favorite and ProfileStore::remove so legacy whitespace-padded IDs loaded from disk unfavorite and clean up reliably (BUG-0096, advances FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T03:30:51Z"

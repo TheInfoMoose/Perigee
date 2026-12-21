@@ -42,3 +42,10 @@ title = "Fix Phase 14 shared perigee-common (ProfileStore save/upsert friendly_n
 status = "closed"
 severity = "medium"
 created_at = "2026-12-21T01:30:02Z"
+
+[[items.tasks]]
+id = "TASK-0210"
+title = "Add missing Windows (Win32_Graphics_Gdi) and macOS (objc2-*) features in Cargo.toml to restore Windows/macOS CI (BUG-0097, BUG-0098, advances TASK-0067) and prune 19 unused external [workspace.dependencies] while keeping tempfile, ratatui, and crossterm (advances TASK-0173)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-21T03:30:51Z"
