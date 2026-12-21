@@ -32,7 +32,7 @@ created_at = "2026-12-21T01:30:02Z"
 [[items.tasks]]
 id = "TASK-0205"
 title = "Realign .rocket/ component & sub-component hierarchy (perigee_core contains 6 core crates; perigee_cli contains planned perigee_tui; drop perigee_ui, libcosmic, simply_transfer_link) with zero rktb audit --strict errors or HierarchyDrift warnings"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-21T01:30:02Z"
 
