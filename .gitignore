@@ -19,7 +19,6 @@ Thumbs.db
 *.key
 *.enc
 .perigee-vault/
-.simply-transfer/
 
 # Hybrid workflow plan (local, not tracked)
 STEPPED_IMPLEMENTATION_PLAN.md

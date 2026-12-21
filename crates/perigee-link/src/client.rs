@@ -162,9 +162,11 @@ impl LinkClient {
             .await
             .map_err(|e| LinkError::Protocol(format!("failed to open session channel: {e}")))?;
         channel
-            .request_subsystem(true, "st-control/1")
+            .request_subsystem(true, "perigee-control/1")
             .await
-            .map_err(|e| LinkError::Protocol(format!("failed to request st-control/1: {e}")))?;
+            .map_err(|e| {
+                LinkError::Protocol(format!("failed to request perigee-control/1: {e}"))
+            })?;
 
         Ok(Self {
             _handle: handle,
@@ -219,9 +221,11 @@ impl LinkClient {
             .await
             .map_err(|e| LinkError::Protocol(format!("failed to open session channel: {e}")))?;
         channel
-            .request_subsystem(true, "st-control/1")
+            .request_subsystem(true, "perigee-control/1")
             .await
-            .map_err(|e| LinkError::Protocol(format!("failed to request st-control/1: {e}")))?;
+            .map_err(|e| {
+                LinkError::Protocol(format!("failed to request perigee-control/1: {e}"))
+            })?;
 
         let mut stream = channel.into_stream();
         let client_pubkey = identity
@@ -399,7 +403,7 @@ impl LinkClient {
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
-        client_crypto.alpn_protocols = vec![b"simply-transfer".to_vec()];
+        client_crypto.alpn_protocols = vec![b"perigee-link".to_vec()];
 
         let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
             .map_err(|e| {

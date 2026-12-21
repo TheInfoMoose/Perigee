@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/perigee-common",
     "crates/perigee-protocol",
+    "crates/perigee-snapshots",
+    "crates/perigee-link",
     "crates/perigee-net",
     "crates/perigee-channels",
     "crates/perigee-client",
@@ -11,7 +13,6 @@ members = [
     "crates/perigee-cli",
 ]
 exclude = [
-    "vendor/ST_Rust_Age",
     "vendor/libcosmic",
 ]
 
@@ -27,16 +28,14 @@ repository = "https://github.com/TheInfoMoose/Perigee"
 # Internal Workspace Crates
 perigee-common = { path = "crates/perigee-common", version = "0.1.0" }
 perigee-protocol = { path = "crates/perigee-protocol", version = "0.1.0" }
+perigee-snapshots = { path = "crates/perigee-snapshots", version = "0.1.0" }
+perigee-link = { path = "crates/perigee-link", version = "0.1.0" }
 perigee-net = { path = "crates/perigee-net", version = "0.1.0" }
 perigee-channels = { path = "crates/perigee-channels", version = "0.1.0" }
 perigee-client = { path = "crates/perigee-client", version = "0.1.0" }
 perigee-host = { path = "crates/perigee-host", version = "0.1.0" }
 perigee-ui = { path = "crates/perigee-ui", version = "0.1.0" }
 perigee-cli = { path = "crates/perigee-cli", version = "0.1.0" }
-
-# Simply Transfer v2 Integration (ST_Rust_Age)
-simply-transfer-snapshots = { path = "vendor/ST_Rust_Age/simply-transfer-snapshots", version = "0.1.0" }
-simply-transfer-link = { path = "vendor/ST_Rust_Age/simply-transfer-link", version = "0.1.0" }
 
 # Graphical UI & Rendering Engine (COSMIC Native + Linux, macOS, Windows)
 libcosmic = { path = "vendor/libcosmic", version = "1.0.0", features = ["tokio", "wgpu", "winit", "multi-window"] }

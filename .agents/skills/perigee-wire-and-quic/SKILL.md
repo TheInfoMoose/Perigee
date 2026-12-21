@@ -2,14 +2,14 @@
 name: perigee-wire-and-quic
 description: >-
   Procedures and invariants for implementing and modifying perigee-common,
-  perigee-protocol, and perigee-net (Ed25519 mTLS node identities,
-  SSH pairing via simply-transfer-link, postcard wire framing, if-addrs VPN
+  perigee-protocol, perigee-net, perigee-link, and perigee-snapshots (Ed25519 mTLS
+  node identities, SSH pairing via perigee-link, postcard wire framing, if-addrs VPN
   discovery, socket2 adapter binding, and quinn QUIC streams).
 ---
 
 # Perigee Wire Protocol & QUIC Transport Skill
 
-Activate this skill when working on `perigee-common`, `perigee-protocol`, or `perigee-net`.
+Activate this skill when working on `perigee-common`, `perigee-protocol`, `perigee-net`, `perigee-link`, or `perigee-snapshots`.
 
 ## 1. `perigee-common` Invariants (`crates/perigee-common`)
 
@@ -39,7 +39,7 @@ Activate this skill when working on `perigee-common`, `perigee-protocol`, or `pe
 - **Trust Store (`TrustedKeys`)**:
   - Use `TrustedKeys::add` for `trusted_clients` and `TrustedKeys::pin` / `TrustedKeys::remove_label` for `known_hosts` with canonical targets via `perigee_client::canonical_target`.
 - **SSH Pairing (`pairing.rs`)**:
-  - Run one-client SSH pairing over `simply-transfer-link` via `PairingWindow` (host) and `pair_with_host` (client), reusing the node's Ed25519 key as the SSH key. Never log a pairing secret.
+  - Run one-client SSH pairing over Perigee-owned `perigee-link` (backed by `perigee-snapshots` for volume queries) via `PairingWindow` (host) and `pair_with_host` (client), reusing the node's Ed25519 key as the SSH key. Never log a pairing secret.
 
 ## 4. Verification
 After any change to `perigee-common`, `perigee-protocol`, or `perigee-net`, run:

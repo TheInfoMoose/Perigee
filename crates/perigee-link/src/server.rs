@@ -259,7 +259,7 @@ pub fn handle_request(ctx: &RequestContext, req: Request) -> Response {
                 Err(e) => io_error_response(e),
             }
         }
-        Request::Volumes => match simply_transfer_snapshots::list_local_volumes() {
+        Request::Volumes => match perigee_snapshots::list_local_volumes() {
             Ok(vols) => {
                 let volumes = vols
                     .into_iter()
@@ -423,8 +423,8 @@ fn disk_free_for_path(path: &Path) -> Option<u64> {
         }
         cur = cur.parent()?;
     };
-    let vols = simply_transfer_snapshots::list_local_volumes().ok()?;
-    let mount_point = simply_transfer_snapshots::resolve_owning_volume(dir, &vols)?;
+    let vols = perigee_snapshots::list_local_volumes().ok()?;
+    let mount_point = perigee_snapshots::resolve_owning_volume(dir, &vols)?;
     vols.into_iter()
         .find(|v| v.mount_point == mount_point)
         .map(|v| v.available_bytes)
@@ -524,7 +524,7 @@ impl Handler for ClientSessionHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if name != "st-control/1" {
+        if name != "perigee-control/1" {
             self.channels.remove(&channel);
             let _ = session.channel_failure(channel);
             let _ = session.close(channel);
@@ -763,5 +763,102 @@ mod tests {
             },
         );
         assert!(matches!(bad_resp, Response::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_perigee_link_control_subsystem_and_alpn() {
+        use crate::client::{Control, HostPin, LinkClient};
+        use tokio::sync::watch;
+
+        let share_dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let payload = b"perigee-link subsystem and alpn integration payload";
+        let src_file = src_dir.path().join("sample.bin");
+        fs::write(&src_file, payload).unwrap();
+
+        let host_key = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+            .expect("generate host key");
+        let host_pin = HostPin::of(host_key.public_key());
+        let client_key = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+            .expect("generate client key");
+        let client_fp = client_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+
+        let trust = Arc::new(MemoryTrustStore::new());
+        let secret = trust.issue_pair_secret();
+
+        let mut policy = SharePolicy::new();
+        policy.grant(
+            &client_fp,
+            ShareRoot {
+                id: "share".to_string(),
+                path: share_dir.path().to_path_buf(),
+                read: true,
+                write: true,
+            },
+        );
+        let shares = Arc::new(RwLock::new(policy));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn({
+            let trust = Arc::clone(&trust);
+            let shares = Arc::clone(&shares);
+            async move {
+                LinkServer::builder()
+                    .host_key(host_key)
+                    .trust(trust)
+                    .shares(shares)
+                    .bind("127.0.0.1:0".parse().unwrap())
+                    .serve_on(listener)
+                    .await
+            }
+        });
+
+        // 1. Pair over SSH "perigee-control/1" subsystem.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            LinkClient::pair(addr, host_pin, &secret, &client_key, "testuser-link"),
+        )
+        .await
+        .expect("pair timed out")
+        .expect("pair should succeed over perigee-control/1");
+        assert!(trust.is_trusted(client_key.public_key()));
+
+        // 2. Connect over SSH "perigee-control/1" and upload over QUIC b"perigee-link" ALPN.
+        let client = tokio::time::timeout(
+            Duration::from_secs(10),
+            LinkClient::connect(addr, host_pin, client_key),
+        )
+        .await
+        .expect("connect timed out")
+        .expect("connect should succeed over perigee-control/1");
+
+        let roots = client.roots().await.expect("roots should succeed");
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id, "share");
+
+        let (_cancel_tx, cancel_rx) = watch::channel(Control::Run);
+        let ack = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.upload(&src_file, "share", "uploaded.bin", 0, None, cancel_rx),
+        )
+        .await
+        .expect("upload timed out")
+        .expect("upload should succeed over b\"perigee-link\" ALPN");
+
+        assert_eq!(ack.bytes_written, payload.len() as u64);
+        let uploaded_bytes = fs::read(share_dir.path().join("uploaded.bin")).unwrap();
+        assert_eq!(uploaded_bytes, payload);
+        let remote_hash = client
+            .hash("share", "uploaded.bin")
+            .await
+            .expect("hash should succeed");
+        assert_eq!(ack.sha256, remote_hash);
+
+        server_task.abort();
     }
 }

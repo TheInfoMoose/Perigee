@@ -1,4 +1,4 @@
-//! SSH pairing through `simply-transfer-link`.
+//! SSH pairing through `perigee-link`.
 //!
 //! A host opens a short pairing window with [`PairingWindow`]: an SSH listener that accepts one
 //! one-time secret and nothing else. A client that knows the host's node key and the secret runs
@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use perigee_link::LinkError;
+use perigee_link::client::{HostPin, LinkClient};
+use perigee_link::server::LinkServer;
+use perigee_link::trust::TrustStore;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::ssh_key::public::Ed25519PublicKey;
 use russh::keys::{PrivateKey, PublicKey};
-use simply_transfer_link::LinkError;
-use simply_transfer_link::client::{HostPin, LinkClient};
-use simply_transfer_link::server::LinkServer;
-use simply_transfer_link::trust::TrustStore;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -54,7 +54,7 @@ pub fn ssh_public_key(node_key: &[u8; NODE_KEY_LEN]) -> PublicKey {
     PublicKey::from(Ed25519PublicKey(*node_key))
 }
 
-/// The `simply-transfer-link` host pin (SHA-256 of the SSH public key) for a host node key.
+/// The `perigee-link` host pin (SHA-256 of the SSH public key) for a host node key.
 pub fn host_pin(node_key: &[u8; NODE_KEY_LEN]) -> HostPin {
     HostPin::of(&ssh_public_key(node_key))
 }

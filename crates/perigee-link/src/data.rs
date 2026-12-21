@@ -61,7 +61,7 @@ impl DataPlane {
             .with_no_client_auth()
             .with_single_cert(cert_chain, key)
             .map_err(|e| LinkError::Protocol(format!("failed to build QUIC server crypto: {e}")))?;
-        server_crypto.alpn_protocols = vec![b"simply-transfer".to_vec()];
+        server_crypto.alpn_protocols = vec![b"perigee-link".to_vec()];
 
         let quic_server_config = quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
             .map_err(|e| {

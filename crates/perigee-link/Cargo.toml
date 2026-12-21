@@ -1,0 +1,28 @@
+[package]
+name = "perigee-link"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "SSH control and QUIC data transfer link for Perigee pairing and file transfer"
+
+[dependencies]
+perigee-snapshots.workspace = true
+quinn = { workspace = true, features = ["bloom"] }
+rand.workspace = true
+rcgen.workspace = true
+russh.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

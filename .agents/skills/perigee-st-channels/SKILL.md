@@ -3,8 +3,8 @@ name: perigee-st-channels
 description: >-
   Procedures and invariants for implementing and modifying perigee-channels
   (arboard cross-platform clipboard with loopback echo suppression; legacy OOB SSH,
-  snapshot transfer, elevation, and passthrough removed in Phase 2 to be replaced
-  by simply-transfer-link).
+  snapshot transfer, elevation, and passthrough removed in Phase 2 and replaced
+  by Perigee-owned perigee-link and perigee-snapshots).
 ---
 
 # Perigee Virtual Channels Skill (`perigee-channels`)
@@ -23,8 +23,8 @@ Activate this skill when working on `crates/perigee-channels`.
 
 ## 2. Subsystems Removed in Phase 2
 
-- **Snapshot File Transfers (`snapshot_transfer.rs`)**: Removed in Phase 2; replaced by `simply-transfer-link` in Phase 6.
-- **Embedded `russh` P2P OOB Key Ingestion (`oob_ssh.rs`)**: Removed in Phase 2; replaced by `simply-transfer-link` in Phase 4.
+- **Snapshot File Transfers (`snapshot_transfer.rs`)**: Removed in Phase 2; replaced by Perigee-owned `perigee-link` / `perigee-snapshots`.
+- **Embedded `russh` P2P OOB Key Ingestion (`oob_ssh.rs`)**: Removed in Phase 2; replaced by Perigee-owned `perigee-link` in Phase 4.
 - **Session Elevation (`elevation.rs`) & Device Passthrough (`passthrough.rs`)**: Removed in Phase 2 until in scope.
 
 ## 3. Verification

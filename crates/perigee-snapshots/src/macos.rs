@@ -41,7 +41,7 @@ impl SnapshotDriver for ApfsSnapshotDriver {
         let output_str = String::from_utf8_lossy(&output.stdout);
         let id = output_str
             .split_whitespace()
-            .last()
+            .next_back()
             .unwrap_or("unknown")
             .to_string();
 

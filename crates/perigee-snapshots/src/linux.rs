@@ -58,7 +58,7 @@ impl SnapshotDriver for LinuxSnapshotDriver {
 
         // Mount the snapshot (assuming the vg name can be extracted, we'll try a generic mount by finding the newly created block device)
         // Note: In a production app, the volume group parsing requires more complex logic.
-        let dev_path = format!("/dev/mapper/*-{}", snap_id.replace("_", "--"));
+        let dev_path = format!("/dev/mapper/*-{}", snap_id.replace('_', "--"));
 
         let mount_output = Command::new("sh")
             .args([
@@ -109,7 +109,7 @@ impl SnapshotDriver for LinuxSnapshotDriver {
         }
 
         // Remove snapshot volume (using wildcards via sh)
-        let dev_path = format!("/dev/mapper/*-{}", snapshot.id.replace("_", "--"));
+        let dev_path = format!("/dev/mapper/*-{}", snapshot.id.replace('_', "--"));
         let rm_output = Command::new("sh")
             .args(["-c", &format!("lvremove -f {}", dev_path)])
             .output()

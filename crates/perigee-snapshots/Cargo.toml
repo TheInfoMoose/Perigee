@@ -1,0 +1,13 @@
+[package]
+name = "perigee-snapshots"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Cross-platform OS volume enumeration and snapshot drivers for Perigee"
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true

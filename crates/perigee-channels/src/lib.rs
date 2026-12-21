@@ -1,4 +1,4 @@
-//! Virtual channel clipboard synchronization for Perigee sessions; file transfer will come from `simply-transfer-link`.
+//! Virtual channel clipboard synchronization for Perigee sessions; file transfer is provided by `perigee-link`.
 
 pub mod clipboard;
 
