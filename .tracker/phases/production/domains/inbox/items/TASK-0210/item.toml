@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0210"
 type = "task"
 title = "Add missing Windows (Win32_Graphics_Gdi) and macOS (objc2-*) features in Cargo.toml to restore Windows/macOS CI (BUG-0097, BUG-0098, advances TASK-0067) and prune 19 unused external [workspace.dependencies] while keeping tempfile, ratatui, and crossterm (advances TASK-0173)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-21T03:30:51Z"
-updated_at = "2026-12-21T03:30:51Z"
+updated_at = "2026-12-21T03:45:16Z"
 source_ref = "STEP 16B"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 2
 iteration_count = 1
+last_timer_session = "TASK-0210@2026-12-21T03:43:06Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "bf162b3"
+summary = "STEP 16B: Restore missing Windows/macOS CI crate features and prune 19 unused workspace dependencies (phased check PASS)"
