@@ -257,7 +257,8 @@ impl ProfileStore {
         let index = find_profile_index(&catalog.profiles, trimmed)
             .ok_or_else(|| ProfileStoreError::NotFound(trimmed.to_string()))?;
         let removed = catalog.profiles.remove(index);
-        catalog.favorite_ids.retain(|fav| fav != &removed.id);
+        let removed_id = removed.id.trim();
+        catalog.favorite_ids.retain(|fav| fav.trim() != removed_id);
         self.save(&catalog)?;
         Ok(removed)
     }
@@ -265,20 +266,29 @@ impl ProfileStore {
     /// Marks or unmarks an existing profile ID as a favorite and persists atomically.
     pub fn set_favorite(&self, id: &str, is_favorite: bool) -> Result<bool, ProfileStoreError> {
         let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(ProfileStoreError::NotFound(id.to_string()));
+        }
         let mut catalog = self.load()?;
         let canonical_id = catalog
             .profiles
             .iter()
             .find(|profile| profile.id.trim() == trimmed)
-            .map(|profile| profile.id.clone())
+            .map(|profile| profile.id.trim().to_string())
             .ok_or_else(|| ProfileStoreError::NotFound(id.to_string()))?;
 
         if is_favorite {
-            if !catalog.favorite_ids.contains(&canonical_id) {
+            if !catalog
+                .favorite_ids
+                .iter()
+                .any(|fav| fav.trim() == canonical_id)
+            {
                 catalog.favorite_ids.push(canonical_id);
             }
         } else {
-            catalog.favorite_ids.retain(|fav| fav != &canonical_id);
+            catalog
+                .favorite_ids
+                .retain(|fav| fav.trim() != canonical_id);
         }
 
         self.save(&catalog)?;
@@ -913,5 +923,78 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn test_set_favorite_unfavorites_legacy_whitespace_padded_profile_id() {
+        let dir = temp_dir("legacy-padded-favorite");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let store = ProfileStore::in_config_dir(&dir);
+
+        let raw_catalog = serde_json::json!({
+            "version": PROFILE_STORE_SCHEMA_VERSION,
+            "profiles": [sample_profile("  prof-legacy  ", "Legacy Host", "192.0.2.60:7845")],
+            "favorite_ids": ["  prof-legacy  "]
+        });
+        fs::write(
+            store.path(),
+            serde_json::to_string_pretty(&raw_catalog).expect("serialize raw catalog"),
+        )
+        .expect("write raw profiles.json");
+
+        let loaded = store.load().expect("load legacy catalog");
+        assert_eq!(loaded.favorite_ids, vec!["prof-legacy".to_string()]);
+
+        let unfavorited = store
+            .set_favorite("prof-legacy", false)
+            .expect("unfavorite legacy padded profile");
+        assert!(!unfavorited);
+        assert!(
+            store
+                .load()
+                .expect("reload after unfavorite")
+                .favorite_ids
+                .is_empty()
+        );
+
+        let refavorited = store
+            .set_favorite("  prof-legacy  ", true)
+            .expect("re-favorite with padded id");
+        assert!(refavorited);
+        assert_eq!(
+            store.load().expect("reload after re-favorite").favorite_ids,
+            vec!["prof-legacy".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_clears_favorite_for_legacy_whitespace_padded_profile_id() {
+        let dir = temp_dir("legacy-padded-remove");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let store = ProfileStore::in_config_dir(&dir);
+
+        let raw_catalog = serde_json::json!({
+            "version": PROFILE_STORE_SCHEMA_VERSION,
+            "profiles": [sample_profile("  prof-del  ", "Delete Host", "192.0.2.61:7845")],
+            "favorite_ids": ["prof-del"]
+        });
+        fs::write(
+            store.path(),
+            serde_json::to_string_pretty(&raw_catalog).expect("serialize raw catalog"),
+        )
+        .expect("write raw profiles.json");
+
+        let removed = store
+            .remove("prof-del")
+            .expect("remove legacy padded profile");
+        assert_eq!(removed.id.trim(), "prof-del");
+
+        let reloaded = store.load().expect("reload after remove");
+        assert!(reloaded.profiles.is_empty());
+        assert!(reloaded.favorite_ids.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
