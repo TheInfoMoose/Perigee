@@ -4,18 +4,22 @@ schema_version = 2
 id = "TASK-0204"
 type = "task"
 title = "Remove retired perigee-ui from .github/workflows/release.yml and Linux/macOS/Windows packaging (AppRun, .desktop, metainfo.xml, package-linux.sh, Info.plist, package-macos.sh, package-windows.ps1, perigee.wxs), switching entrypoints and smoke checks to perigee + perigee-host (BUG-0065, TASK-0067)"
-status = "pending"
+status = "closed"
 severity = "medium"
 scope_ref = "packaging"
 created_at = "2026-12-21T01:30:02Z"
-updated_at = "2026-12-21T01:46:55Z"
+updated_at = "2026-12-21T02:34:58Z"
 source_ref = "STEP 15C"
 
 [effort]
-logged_time_minutes = 4
+logged_time_minutes = 6
 iteration_count = 1
-last_timer_session = "TASK-0204@2026-12-21T01:42:55Z"
+last_timer_session = "TASK-0204@2026-12-21T02:32:33Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "8391acf"
+summary = "STEP 15C: Remove `perigee-ui` from `.github/workflows/release.yml` and OS packaging scripts (phased check PASS)"
