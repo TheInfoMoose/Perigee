@@ -1,11 +1,11 @@
 //! Real Linux input injection through `/dev/uinput`.
 //!
-//! Status: real (Phase 5a). Creates two kernel virtual devices, "Perigee virtual keyboard" and
-//! "Perigee virtual pointer" (absolute X/Y 0..=65535, five buttons, vertical and horizontal
-//! wheel). Compositors and the greeter read them like hardware, so no consent dialog is
-//! involved. cosmic-comp maps absolute motion onto the active output only; multi-monitor is
-//! Phase 5b. Needs write access to `/dev/uinput` (root, or the `perigee` group through the
-//! packaged udev rule).
+//! Creates two kernel virtual devices: `"Perigee virtual keyboard"` and `"Perigee virtual
+//! pointer"` (absolute X/Y `0..=65535`, relative `EV_REL` motion, five buttons, and vertical and
+//! horizontal scroll wheels). Compositors and the greeter read them like hardware with no consent
+//! dialog. Supports multi-monitor virtual-desktop `EV_ABS` mapping across output layouts (via
+//! `set_output_layout`) alongside `EV_REL` relative pointer motion. Requires write access to
+//! `/dev/uinput` (root, or the `perigee` group through the packaged udev rule).
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;

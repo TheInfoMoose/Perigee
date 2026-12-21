@@ -4,7 +4,25 @@
   <img src="packaging/icons/perigee.png" alt="Perigee Logo" width="160" height="160" />
 </p>
 
-**Perigee** is a direct point-to-point remote desktop application written in Rust over QUIC (`quinn` + `rustls`). It is designed for VPN-only reach with fail-closed interface binding, a CLI-first and headless-first architecture targeting Linux (Wayland / COSMIC, including unattended access across `cosmic-greeter` and user sessions), macOS, and Windows, and a planned COSMIC-native (`libcosmic`) graphical frontend.
+**Perigee** is a direct point-to-point remote desktop application written in Rust over QUIC (`quinn` + `rustls`). It is designed for VPN-only reach with fail-closed interface binding and a CLI-first, headless-first architecture targeting Linux Wayland (tested on COSMIC as a Wayland test ground, including unattended access across the greeter and user sessions), Windows, and macOS, with an interactive `wgpu` + `winit` viewport and a planned cross-platform terminal launcher (`perigee-tui` in Phase 18).
+
+---
+
+## Workspace Crates
+
+Perigee is organized as a 9-crate Rust workspace (`edition = "2024"`, `resolver = "3"`):
+
+| Crate | Role |
+| :--- | :--- |
+| `perigee-common` | Shared configuration types, atomic `ProfileStore` (`profiles.json`), and OS path/permission helpers. |
+| `perigee-protocol` | `postcard` wire framing (`MAX_WIRE_FRAME_BYTES` = 16 MiB), control/input/video/clipboard message schemas. |
+| `perigee-snapshots` | Perigee-owned snapshot diffing and integrity metadata primitives for future file transfer. |
+| `perigee-link` | Perigee-owned SSH transport and one-time pairing primitives (`russh`). |
+| `perigee-net` | Ed25519 `NodeIdentity`, mutual TLS 1.3 (`quinn` + `rustls`), `TrustedKeys`, and fail-closed `VpnSocketFactory`. |
+| `perigee-channels` | Bidirectional clipboard channel (`arboard` with `wayland-data-control`) and echo suppression. |
+| `perigee-client` | Session demuxing, auto-reconnect backoff, GStreamer AV1 decode, and interactive `wgpu` + `winit` viewer. |
+| `perigee-host` | Linux Wayland DMA-BUF/SHM capture, GStreamer AV1 encode, `/dev/uinput` injection, `capture-broker`, and host daemon. |
+| `perigee-cli` | `perigee` CLI entrypoint (`connect`, `host`, `pair`, `trust`, `identity`, `profile`). |
 
 ---
 
@@ -13,22 +31,44 @@
 | Capability | Status | Current Implementation |
 | :--- | :---: | :--- |
 | **Transport** | **Works** | `perigee-net` runs QUIC streams and datagrams over `quinn`, `VpnSocketFactory` binds to a named VPN interface or specific IP and fails closed if missing, and the host accept loop skips failed handshakes and shuts down cleanly on `SIGINT`/`SIGTERM`. |
-| **CLI** | **Works** | `perigee-host` takes `--bind` / `--interface` / `--name`; `perigee connect <host[:port]>` opens a session, prints status and frame counts, and disconnects cleanly; `perigee host` runs an embedded host; a loopback test runs the real host against the real client. |
-| **Auth** | **Works** | Every session uses mutual TLS 1.3 over QUIC. Each node has a persistent Ed25519 key (`identity.key`, mode 0600); the client pins the host's key (`known_hosts`) and the host admits only client keys listed in `trusted_clients`, so an untrusted peer fails the TLS handshake. Keys can be exchanged by hand or paired in one step over SSH via `simply-transfer-link` (`perigee-host pair` / `perigee pair`). |
-| **Capture** | **Works (Linux)** | With `--media live` or `--media follow-seat`, `perigee-host` captures a real Wayland output through `ext-image-copy-capture-v1` (shared memory, output 0, no consent dialog on COSMIC), including the greeter under `follow-seat`. The default `--media standin` and the Windows/macOS capturers still return constant-filled buffers. DMA-BUF, multi-monitor and headless virtual outputs are planned for Phase 5b. |
-| **Encode / Decode** | **Stand-in** | Host video encoders slice raw frame bytes to 1–2 KiB without running a codec, and the client forwards the received payload into DecodedFrameSurface undecoded (crates/perigee-client/src/session.rs:218-224); real video encoding and decoding are planned for Phase 5. Live media sends raw frames (`RawBgra`, at most 4 MiB, 10 fps) as a stand-in until Phase 5b's codec. |
-| **Input** | **Works (Linux)** | Input events travel over QUIC datagrams. With `--media live` or `follow-seat`, Linux injects them through `/dev/uinput` (virtual keyboard and absolute pointer; one monitor). Under `standin` the Linux injectors only log; Windows `SendInput` and macOS `CGEventPost` call OS APIs with partial key maps. |
-| **Clipboard** | **Stand-in** | `perigee-channels` implements `arboard` text and RGBA image read/write helpers with echo suppression, but the clipboard monitor loop is not yet wired into live sessions and file-list clipboard sync is not implemented. |
-| **File transfer** | **Planned** | Legacy snapshot-transfer and OOB SSH stubs were removed in Phase 2; verified bidirectional file transfer over `simply-transfer-link` is planned for Phase 6. |
-| **Audio** | **Stand-in** | The host audio capturer emits synthetic zero-filled 192-byte chunks every 20 ms and the client buffers them in memory without OS audio capture, Opus encoding, or playback; real audio is deferred until after video and input. |
-| **GUI** | **Stand-in** | `perigee-ui` renders the launcher grid and modals using an in-repo software rasterizer (`vendor/libcosmic`) with no remote desktop viewport; extraction of client/profile logic and a rebuild on upstream System76 `libcosmic` are planned for Phases 3 and 9. |
-| **Packaging** | **Stand-in** | Linux, macOS, and Windows packaging scripts build combined archives/installers containing both `perigee-ui` and `perigee-host`; splitting into the full app and a lightweight `perigee-host` destination package with hardened non-root service units is planned for Phase 7. |
+| **CLI & Profiles** | **Works** | `perigee-host` takes `--bind` / `--interface` / `--name` / `--media` / `--codec` / `--output` / `--capture-mode`; `perigee` manages saved connection profiles (`ProfileStore` in `profiles.json`), opens sessions with `perigee connect <profile-or-host> --window --reconnect`, and supports bounded exponential-backoff auto-reconnect. |
+| **Auth & Pairing** | **Works** | Every session uses mutual TLS 1.3 over QUIC. Each node has a persistent Ed25519 key (`identity.key`, mode 0600); the client pins the host's key (`known_hosts`) and the host admits only client keys listed in `trusted_clients`, so an untrusted peer fails the TLS handshake. Keys can be exchanged by hand or paired in one step over SSH via `perigee-link` (`perigee-host pair` / `perigee pair`). |
+| **Capture** | **Works (Linux)** | With `--media live` or `--media follow-seat`, `perigee-host` captures Wayland outputs via `ext-image-copy-capture-v1` using DMA-BUF (`zwp_linux_dmabuf_v1` + `gbm`) with automatic `wl_shm` fallback, multi-output `xdg-output-unstable-v1` geometry (`perigee-host outputs`, `--output <INDEX>`), and greeter/session following via the privilege-separated `capture-broker`. `MediaMode::StandIn` provides an offline test fixture; real Windows DXGI and macOS capture are planned for Phase 17+. |
+| **Encode / Decode** | **Works (Linux)** | Live and follow-seat sessions default to compressed AV1 via GStreamer (`vaav1enc` hardware VA-API with automatic `av1enc` software fallback on host; `vaav1dec` / `av1dec` on client) and reject `--codec raw`. `RawVideoEncoder` is restricted to offline `MediaMode::StandIn` test fixtures. |
+| **Input** | **Works (Linux)** | Input events travel over QUIC datagrams. With `--media live` or `follow-seat`, Linux injects them through `/dev/uinput` with virtual keyboard, five-button mouse, scroll wheel, relative motion (`EV_REL`), and multi-monitor virtual-desktop absolute pointer mapping (`EV_ABS`). Windows `SendInput` and macOS `CGEventPost` translations are in place for Phase 17+. |
+| **Viewer** | **Works** | `perigee connect --window` launches an interactive `wgpu` + `winit` viewport supporting keyboard/pointer/scroll forwarding, `Ctrl+Alt+Shift+Q` clean local exit, resize/minimize/DPI surface recovery, focus-loss modifier reset, and `[Reconnecting #N]` / `[Disconnected]` window title status. |
+| **Clipboard** | **Works** | Bidirectional clipboard sync (text and RGBA images) runs over QUIC bi-streams via `perigee-channels` (`arboard` with `wayland-data-control`) with loopback echo suppression and size limits. File-list clipboard sync is not yet implemented. |
+| **File transfer** | **Planned** | Built on Perigee-owned `perigee-link` and `perigee-snapshots`; end-to-end verified file transfer is planned after the Windows and TUI milestones. |
+| **Audio** | **Stand-in** | Host audio stand-in emission is disabled during live sessions and the client audio buffer remains an in-memory stand-in; real OS audio capture, Opus encoding, and playback are deferred until after video and input. |
+| **TUI** | **Planned** | Phase 18 adds `crates/perigee-tui` (`ratatui` + `crossterm`, standard arrow/Tab/Enter/Esc navigation) for managing saved/new connections and launching the `wgpu` + `winit` viewer. |
+| **Packaging** | **Works** | Linux (`.deb`, `.rpm`, AppImage), macOS (`launchd`), and Windows (WiX + SCM service) packaging ships `perigee` and `perigee-host` with hardened non-root service units (`perigee-host.service` + `perigee-capture-broker.{service,socket}` on Linux). |
 
 ---
 
 ## Build and test
 
-Requires Rust `1.93+` (`edition = "2024"`). On Linux, ensure `pkg-config` and `libxkbcommon-dev` (or your distribution's equivalent) are installed.
+Requires Rust `1.93+` (`edition = "2024"`).
+
+On Linux (Debian/Ubuntu), install the build headers and runtime GStreamer / Wayland packages matching `.github/workflows/ci.yml`:
+
+```bash
+# Build dependencies
+sudo apt-get install -y \
+  pkg-config \
+  libwayland-dev \
+  libdrm-dev \
+  libgbm-dev \
+  libxkbcommon-dev \
+  libgstreamer1.0-dev \
+  libgstreamer-plugins-base1.0-dev
+
+# Runtime dependencies (GStreamer AV1 plugins + winit keyboard support)
+sudo apt-get install -y \
+  gstreamer1.0-plugins-base \
+  gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad \
+  libxkbcommon0
+```
 
 Run the workspace verification gates against the locked dependency graph:
 
@@ -48,10 +88,11 @@ By default, `perigee-host` binds only to loopback (`127.0.0.1:4433`). Configure 
 
 * `PERIGEE_BIND_ADDR`: Socket address and port to bind (default: `127.0.0.1:4433`).
 * `PERIGEE_BIND_INTERFACE`: Optional network/VPN interface name (e.g., `wg0`, `tailscale0`, `utun3`). If set, `perigee-host` binds strictly to that interface and exits with an error if the interface cannot be found or has no matching address.
-* `PERIGEE_CONFIG_DIR`: Directory holding `identity.key`, `trusted_clients` and `known_hosts` (default: `$XDG_CONFIG_HOME/perigee`, else `~/.config/perigee`; `%APPDATA%\Perigee` on Windows).
+* `PERIGEE_CONFIG_DIR`: Directory holding `identity.key`, `trusted_clients`, `known_hosts`, and `profiles.json` (default: `$XDG_CONFIG_HOME/perigee`, else `~/.config/perigee`; `%APPDATA%\Perigee` on Windows).
+* `PERIGEE_BROKER_SOCKET`: Unix socket path for the privilege-separated capture broker (default in systemd unit: `/run/perigee/capture-broker.sock`).
 
 ```bash
-# Run on loopback (default 127.0.0.1:4433)
+# Run offline stand-in host on loopback (default 127.0.0.1:4433)
 cargo run -p perigee-host --locked
 
 # Bind to a specific VPN interface via CLI flag or env vars (fails closed if wg0 is absent)
@@ -75,25 +116,33 @@ cargo run -p perigee-cli --locked -- identity
 cargo run -p perigee-host --locked -- trust add <CLIENT_KEY> laptop
 ```
 
-### Live capture and input (Linux)
+### Live capture, AV1 streaming, and input (Linux)
 
-Live media is opt-in. Inside a Wayland session (COSMIC, or any compositor with `ext-image-copy-capture-v1`):
+Live media is opt-in (`--media live` or `--media follow-seat`) and defaults to compressed AV1 (`vaav1enc` hardware VA-API with automatic `av1enc` software fallback; `--codec raw` is rejected for live and follow-seat sessions). Inside a Wayland session (such as COSMIC or any compositor exposing `ext-image-copy-capture-v1`):
 
 ```bash
-# one frame of output 0 to a file, and a pointer/keyboard check (needs write access to /dev/uinput)
+# Inspect outputs, capture one snapshot, and test /dev/uinput access
+perigee-host outputs
 perigee-host snapshot --out /tmp/frame.ppm
 perigee-host input-test
-# serve this session, then pull one frame from a client
+
+# Serve this session with compressed AV1 (default for live/follow-seat)
 perigee-host --media live --bind 192.0.2.10:4433
-perigee connect 192.0.2.10 --dump-frame /tmp/remote.ppm --for 5
+
+# Connect from a client with the interactive wgpu viewer and automatic reconnect
+# (press Ctrl+Alt+Shift+Q to exit the viewer cleanly)
+perigee connect 192.0.2.10 --window --reconnect
 ```
 
-Frames are raw for now (about 40 MB/s at 10 fps), so use loopback or a LAN.
+### Packaged systemd services (Linux)
 
-The packaged service (`perigee-host.service`) runs `perigee-host --media follow-seat` as the `perigee` user with only `CAP_SETUID`, `CAP_SETGID` and `CAP_NET_RAW`. It follows logind's active session on seat0, starting a capture worker as that session's user, so it works at the COSMIC greeter and keeps the remote session open across login and logout. Its keys and trust file live in `/var/lib/perigee`:
+The packaged Linux host uses two privilege-separated systemd units running as the unprivileged `perigee` user:
+
+* **`perigee-host.service`**: runs `/usr/bin/perigee-host --media follow-seat --codec av1` with `PERIGEE_CONFIG_DIR=/var/lib/perigee`, `PERIGEE_BROKER_SOCKET=/run/perigee/capture-broker.sock`, and only `CAP_NET_RAW` (for `SO_BINDTODEVICE` VPN interface binding). It has direct `/dev/uinput` and DRM device access (`DevicePolicy=closed`) and never holds `CAP_SETUID`, `CAP_SETGID`, or `CAP_KILL`.
+* **`perigee-capture-broker.socket` & `perigee-capture-broker.service`**: listens on `/run/perigee/capture-broker.sock` (`0660`, `perigee:perigee`) and runs `/usr/bin/perigee-host capture-broker --socket /run/perigee/capture-broker.sock` with `PrivateNetwork=yes` and only `CAP_SETUID`, `CAP_SETGID`, and `CAP_KILL` to spawn and reap per-session `capture-worker` processes as the active non-root `seat0` user (including the Wayland greeter and across login/logout).
 
 ```bash
-sudo systemctl enable --now perigee-host
+sudo systemctl enable --now perigee-capture-broker.socket perigee-host.service
 sudo -u perigee perigee-host identity --config-dir /var/lib/perigee
 sudo -u perigee perigee-host trust add <CLIENT_KEY> laptop --config-dir /var/lib/perigee
 # or pair once
@@ -102,7 +151,7 @@ sudo -u perigee perigee-host pair --bind 192.0.2.10:4434 --config-dir /var/lib/p
 
 ### Pairing (one copy)
 
-Instead of copying keys both ways, the host can open a one-client pairing window. It listens on TCP only while the window is open (default `127.0.0.1:4434`, 10 minutes); bind it to the address the client can reach, such as a VPN IP.
+Instead of copying keys both ways, the host can open a one-client pairing window over `perigee-link` (SSH). It listens on TCP only while the window is open (default `127.0.0.1:4434`, 10 minutes); bind it to the address the client can reach, such as a VPN IP.
 
 ```bash
 # on the host
@@ -110,7 +159,7 @@ perigee-host pair --bind 192.0.2.10:4434
 # prints the host key and a one-time secret
 # on the client
 perigee pair 192.0.2.10 <HOST_KEY> <SECRET> --label laptop
-perigee connect 192.0.2.10
+perigee connect 192.0.2.10 --window
 ```
 
 `perigee pair` checks that the host proves it holds `HOST_KEY` before sending the secret, adds this machine to the host's `trusted_clients` as `laptop`, and pins the host in `known_hosts` for `192.0.2.10:4433`. Pins are stored per target, trimmed and lowercased with the default port added, so `host.example.com` and `192.0.2.10` are pinned separately. If the host fails to save the new trust entry, only the host's output shows it; run `perigee-host trust list` to check.
@@ -119,16 +168,17 @@ perigee connect 192.0.2.10
 
 ## Roadmap
 
-From the Phase 1 audit and evaluation (`docs/audit/13-evaluation.md`):
-
-1. **Phase 2 — Hygiene & Stand-in Cleanup (Complete)**: Delete stale root files, dead OOB/snapshot/elevation/passthrough code, and unused dependencies; enforce fail-closed VPN socket binding, loopback default bind, resilient accept loop, signal handling, and session reaper; label remaining stand-ins and rename the workspace to Perigee.
-2. **Phase 3 — CLI Client & Session Lifecycle (Complete)**: Extract connect logic out of `perigee-ui` into `perigee-client`; provide `perigee` and `perigee-host` CLI entrypoints, a complete session state machine, bounded peer data handling, clean teardown, and a real host-to-client loopback integration test.
-3. **Phase 4 / 4b — Authenticated Sessions and SSH Pairing (Complete)**: Persistent Ed25519 node identities, mutual TLS with pinned host keys and a host trust file on Perigee's single QUIC endpoint, removal of the in-band auth handshake, and one-step SSH pairing via `simply-transfer-link` (`perigee-host pair` / `perigee pair`) that fills the same trust files.
-4. **Phase 5 — Linux / COSMIC Media & Input Pipeline**: Implement real headless virtual-output and login-screen (`cosmic-greeter`) capture, video encoding, client decoding, `wgpu` surface presentation, dynamic client-native output scaling, and Wayland input injection on Linux.
-5. **Phase 6 — Clipboard & File Transfer**: Wire bidirectional clipboard synchronization (text, images, files) and verified file transfers over `simply-transfer-link`.
-6. **Phase 7 — Two-App Packaging & Hardened Services**: Split packaging into the full Perigee suite and the lightweight `perigee-host` destination package with least-privilege, VPN-bound service definitions across Linux, macOS, and Windows.
-7. **Phase 8 — macOS & Windows Media Backends**: Implement real capture, hardware/software encoding, and input injection on macOS and Windows.
-8. **Phase 9 — COSMIC-Native GUI**: Rebuild `perigee-ui` as a thin frontend on upstream System76 `libcosmic` and `cosmic-config`.
+1. **Phases 2–15 — Core Transport, Linux Media, Security & Workspace Ownership (Complete)**:
+   - Fail-closed VPN QUIC transport (`perigee-net`), Ed25519 mutual TLS, and one-step SSH pairing via Perigee-owned `perigee-link`.
+   - Wayland `ext-image-copy-capture-v1` DMA-BUF + SHM multi-output capture, GStreamer VA-API/SW AV1 encode/decode, multi-monitor `/dev/uinput`, and privilege-separated `capture-broker` systemd units.
+   - Interactive `wgpu` + `winit` viewer (`perigee connect --window`), bidirectional `arboard` clipboard sync, atomic `ProfileStore`, and automatic session reconnect.
+   - Packaging for Linux (`.deb`, `.rpm`, AppImage), macOS (`launchd`), and Windows (WiX + SCM service).
+2. **Phase 16 — Linux AV1 Default, Viewport Hardening & Cross-Platform CI (In Progress)**:
+   - Make compressed AV1 mandatory for live/follow-seat Linux sessions (retiring `RawVideoEncoder` from live paths), prune unused workspace dependencies and retired stand-in Linux capture/input modules, harden the `wgpu` + `winit` viewport and reconnect tests, and verify green Linux/Windows/macOS CI.
+3. **Phase 17 — Windows Host & Client Media Path (Planned)**:
+   - Implement live Windows DXGI Desktop Duplication capture, hardware/software compressed video encode/decode (Windows Media Foundation / AV1), and full Win32 `SendInput` parity for Windows hosts and clients.
+4. **Phase 18 — Cross-Platform Terminal UI (`perigee-tui`) (Planned)**:
+   - Add `crates/perigee-tui` (`ratatui` + `crossterm`, standard arrow/Tab/Enter/Esc bindings) for managing saved/new connection profiles and launching the `wgpu` + `winit` remote desktop viewport.
 
 ---
 

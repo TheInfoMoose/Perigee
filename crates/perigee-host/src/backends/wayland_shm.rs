@@ -1,10 +1,11 @@
 //! Real Wayland frame capture over `ext-image-copy-capture-v1` into a `wl_shm` buffer.
 //!
-//! Status: real (Phase 5a). Captures one output of the compositor this process can reach
-//! (`WAYLAND_DISPLAY`, or an explicit socket path) with no consent dialog; cosmic-comp offers
-//! these protocols to every unsandboxed client, the greeter included. Shared memory only: the
-//! buffer is a file created and unlinked in `shm_dir` and read back with `read_exact_at`.
-//! DMA-BUF and multi-output capture are Phase 5b.
+//! Captures any selected Wayland output (`--output <INDEX>`, enumerated with logical geometry via
+//! `xdg-output-unstable-v1`) on the compositor this process can reach (`WAYLAND_DISPLAY`, or an
+//! explicit socket path) with no consent dialog; unsandboxed Wayland clients (including greeter
+//! sessions) can bind these protocols directly. Uses a file created and unlinked in `shm_dir` and
+//! read back with `read_exact_at`. For zero-copy GPU capture with automatic fallback to this
+//! module, see the sibling [`super::wayland_dmabuf`] backend.
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};

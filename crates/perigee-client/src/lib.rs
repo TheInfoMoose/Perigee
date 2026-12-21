@@ -1,10 +1,12 @@
 //! `perigee-client`: Remote Viewer Session Pipeline Crate.
 //!
-//! Status: stand-in. Video decoding, `wgpu` rendering, and audio device playback are stand-ins (wire payloads are forwarded undecoded, `render` only computes texture layouts, and `audio` only buffers frames in memory); Phase 5 replaces them.
-//!
-//! Coordinates frontend-agnostic connection establishment (`connect`), QUIC stream demuxing
-//! (`bridge`, `session`), texture plane layout validation (`render`), in-memory audio frame
-//! buffering (`audio`), input event forwarding, and sequence-loss feedback (`LossReport`, `FrameAck`).
+//! Coordinates frontend-agnostic connection establishment and bounded exponential-backoff
+//! auto-reconnect (`connect`), QUIC stream demuxing and bidirectional clipboard forwarding
+//! (`bridge`, `session`), GStreamer AV1 video decoding (`decode`, `vaav1dec` hardware VA-API with
+//! `av1dec` software fallback on Linux), interactive `wgpu` + `winit` viewport presentation
+//! (`window`), shared WGSL/texture layout helpers (`render`), input event forwarding, and
+//! sequence-loss feedback (`LossReport`, `FrameAck`). Audio playback (`audio`) remains an
+//! in-memory stand-in pending OS audio output support.
 
 pub mod audio;
 pub mod bridge;

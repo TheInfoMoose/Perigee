@@ -1,10 +1,10 @@
-//! `wgpu` (`30.0.1`) texture layout calculator and WGSL video surface shader validator.
+//! Shared `wgpu` (`30.0.1`) surface frame types, WGSL shaders, and texture layout helpers.
 //!
-//! Status: stand-in. `WgpuRenderPipeline` validates WGSL source and computes CPU-side texture layouts; no `wgpu` device, surface, or draw call exists outside tests, and Phase 5 replaces it.
-//!
-//! Provides cross-platform texture plane layout calculations (`NV12`, `YUV420P`, `YUV444P`, `Rgba8`,
-//! `Bgra8`), `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` (`256`-byte) row stride padding, buffer bounds
-//! verification, and `VIDEO_SURFACE_SHADER_WGSL` validation for Metal, Vulkan, and DirectX 12.
+//! Live GPU device/surface presentation and interactive event handling live in [`crate::window`].
+//! This module provides [`DecodedFrameSurface`], cross-platform texture plane layout calculations
+//! (`NV12`, `YUV420P`, `YUV444P`, `Rgba8`, `Bgra8`), `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`
+//! (`256`-byte) row stride padding, buffer bounds verification, and `VIDEO_SURFACE_SHADER_WGSL`
+//! validation for Metal, Vulkan, and DirectX 12.
 
 use std::borrow::Cow;
 

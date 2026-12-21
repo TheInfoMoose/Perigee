@@ -1,8 +1,12 @@
-//! [`FrameCapturer`] that follows logind's active session on seat0 by running
-//! `capture-worker` as that session's user and reading raw frames from its stdout.
+//! [`FrameCapturer`] that follows logind's active session on `seat0` by spawning
+//! `capture-worker` as that session's user and reading 64 MiB-bounded binary pipe AV1 frames
+//! (and `DisplayLayout` updates) from its stdout.
 //!
-//! The parent keeps `CAP_SETUID`/`CAP_SETGID` only to start the worker; the worker gets the
-//! session's uid and gid, no supplementary groups and no ambient capabilities.
+//! Under the packaged systemd setup, spawning is delegated over `PERIGEE_BROKER_SOCKET` to the
+//! privilege-separated `perigee-capture-broker` service (which holds `CAP_SETUID`, `CAP_SETGID`,
+//! and `CAP_KILL` under `PrivateNetwork=yes`), while `perigee-host` retains only `CAP_NET_RAW`.
+//! Each spawned worker runs with the active session's uid/gid, no supplementary groups, and no
+//! ambient capabilities.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Write};

@@ -1,9 +1,18 @@
 //! `perigee-host`: Remote Host Capture, Encoding, Input & Daemon Crate.
 //!
-//! Status: stand-in. Frame capture, video encoding, audio capture, and Linux input injection are stand-ins that emit synthetic buffers or log events; Phase 5 replaces them with real media and input backends.
+//! On Linux Wayland, live and follow-seat sessions capture outputs via `ext-image-copy-capture-v1`
+//! (DMA-BUF via `zwp_linux_dmabuf_v1` + `gbm` with automatic `wl_shm` fallback), encode compressed
+//! AV1 via GStreamer (`encoder_gst`, `vaav1enc` hardware VA-API with `av1enc` software fallback),
+//! inject multi-output input through `/dev/uinput`, and follow the active `seat0` session across
+//! greeter and user sessions via the privilege-separated `capture-broker`.
 //!
-//! Coordinates host session management (`daemon`, `host`), platform capture and input traits
-//! (`backends`), video frame packaging (`encoder`), and periodic audio frame emission (`audio`).
+//! Offline `MediaMode::StandIn` sessions retain deterministic synthetic frame capture and
+//! `RawVideoEncoder` for cross-platform unit and loopback tests; Windows/macOS live capture and
+//! audio capture remain stand-ins pending later phases.
+//!
+//! Coordinates host session management (`daemon`, `host`), platform capture and input backends
+//! (`backends`), video encoding (`encoder`, `encoder_gst`), headless DRM probing (`headless`),
+//! seat discovery (`seat`), Windows SCM integration (`windows_service`), and audio stubs (`audio`).
 
 use anyhow::Result;
 
