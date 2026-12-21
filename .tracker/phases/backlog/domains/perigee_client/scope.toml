@@ -12,3 +12,10 @@ title = "Move seed_local_clipboard() off inline handshake/session startup path i
 status = "pending"
 severity = "low"
 created_at = "2026-12-06T03:03:20Z"
+
+[[items.bugs]]
+id = "BUG-0102"
+title = "Defer ViewerViewportState::last_frame_size and window title updates until upload_frame validates format and layout"
+status = "pending"
+severity = "low"
+created_at = "2026-12-21T04:17:47Z"

@@ -27,10 +27,5 @@ row = 3
 
 [[external_tasks]]
 external_id = "STEPS-perigee_cli"
-title = "Completed 8 implementation steps"
+title = "Completed 9 implementation steps"
 status = "complete"
-
-[[external_tasks]]
-external_id = "TASK-0201"
-title = "Exercise multi-attempt retry recovery in loopback host-restart auto-reconnect test"
-status = "pending"

@@ -13,6 +13,13 @@ status = "pending"
 severity = "low"
 created_at = "2026-12-06T03:03:21Z"
 
+[[items.bugs]]
+id = "BUG-0103"
+title = "Validate live/follow-seat non-raw codec upfront in bind_host"
+status = "pending"
+severity = "low"
+created_at = "2026-12-21T04:17:58Z"
+
 [[items.tasks]]
 id = "TASK-0188"
 title = "Proxy host clipboard read/write through per-seat capture-worker/capture-broker under MediaMode::FollowSeat (FEAT-0006)"

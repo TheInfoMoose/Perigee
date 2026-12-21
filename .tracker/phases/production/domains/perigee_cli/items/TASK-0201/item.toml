@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0201"
 type = "task"
 title = "Exercise multi-attempt retry recovery in loopback host-restart auto-reconnect test"
-status = "pending"
+status = "closed"
 severity = "low"
 scope_ref = "perigee_cli"
 created_at = "2026-12-20T23:53:15Z"
-updated_at = "2026-12-21T03:30:51Z"
+updated_at = "2026-12-21T04:20:06Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "adb1638"
+summary = "STEP 16E: Updated loopback host-restart auto-reconnect test to wait for attempt >= 2 across real port downtime before binding restarted host"

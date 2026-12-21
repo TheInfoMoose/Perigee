@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0173"
 type = "task"
 title = "Prune 31 unused workspace dependencies in Cargo.toml and retire dead stand-in Linux capture/input modules"
-status = "open"
+status = "closed"
 severity = "low"
 scope_ref = "docs"
 created_at = "2026-12-03T02:44:01Z"
-updated_at = "2026-12-20T20:02:14Z"
+updated_at = "2026-12-21T04:19:17Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "6638d59"
+summary = "STEPS 16B+16C: Pruned 22 unused workspace/stand-in deps, deleted dead linux_capture.rs and linux_input.rs, relocated FrameCapturer/DRM_FORMAT_* and pure-Rust evdev helpers, synced .rocket/components/perigee_host.toml"

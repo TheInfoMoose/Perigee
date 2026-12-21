@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0103"
+type = "bug"
+title = "Validate live/follow-seat non-raw codec upfront in bind_host"
+status = "pending"
+severity = "low"
+scope_ref = "perigee_host"
+created_at = "2026-12-21T04:17:58Z"
+updated_at = "2026-12-21T04:18:44Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

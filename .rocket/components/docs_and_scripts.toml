@@ -51,13 +51,3 @@ row = 3
 external_id = "STEPS-docs_and_scripts"
 title = "Completed 16 implementation steps"
 status = "complete"
-
-[[external_tasks]]
-external_id = "TASK-0173"
-title = "Prune 31 unused workspace dependencies in Cargo.toml and retire dead stand-in Linux capture/input modules"
-status = "pending"
-
-[[external_tasks]]
-external_id = "TASK-0174"
-title = "Update stale README.md status table, Linux build prerequisites, capture-broker service docs, and crate docstrings"
-status = "pending"
