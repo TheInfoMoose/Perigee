@@ -3,16 +3,12 @@
 
 [advisories]
 version = 2
-db-path = "~/.cargo/advisory-db"
+db-path = "~/.cargo/advisory-dbs"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "workspace"
 unsound = "all"
-ignore = [
-    # russh 0.64.1 (via perigee-link): agent-server confirm bypass. Perigee never runs
-    # russh::keys::agent::server. Removed when russh moves to >= 0.65.0 in STEP 15F.
-    { id = "RUSTSEC-2026-0495", reason = "russh agent server is not used; awaiting russh >= 0.65 upgrade" },
-]
+ignore = []
 
 [licenses]
 version = 2

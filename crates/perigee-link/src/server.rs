@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use russh::keys::{HashAlg, PrivateKey, PublicKey};
-use russh::server::{Auth, ChannelOpenHandle, Config, Handler, Msg, Session};
+use russh::keys::{HashAlg, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Config, Handler, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, Pty};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -445,8 +445,9 @@ impl Handler for ClientSessionHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        public_key: &PublicKey,
+        public_key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        let public_key = public_key.public_key;
         if self.trust.is_trusted(public_key) {
             let fp = public_key.fingerprint(HashAlg::Sha256).to_string();
             self.peer_fp = Some(fp);
