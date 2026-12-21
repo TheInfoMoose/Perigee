@@ -1,6 +1,7 @@
 id = "perigee_net"
 name = "perigee-net"
 kind = "data_stream"
+parent_id = "perigee_core"
 description = "Fail-closed VPN adapter socket binding (socket2/if-addrs), persistent Ed25519 mTLS QUIC endpoints (quinn/rustls), and SSH pairing."
 relative_path = "crates/perigee-net"
 tags = [
@@ -33,12 +34,12 @@ files = [
 flags = []
 
 [position]
-col = 4
+col = 5
 row = 0
 
 [[features]]
 id = "ssh_node_pairing"
-title = "Pair nodes over SSH via simply-transfer-link"
+title = "Pair nodes over SSH via perigee-link"
 pushed = true
 external_id = "FEAT-0001"
 
@@ -49,5 +50,5 @@ status = "complete"
 
 [[external_tasks]]
 external_id = "FEAT-0001"
-title = "Pair nodes over SSH via simply-transfer-link"
+title = "Pair nodes over SSH via perigee-link"
 status = "complete"

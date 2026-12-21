@@ -56,8 +56,8 @@ files = [
 flags = []
 
 [position]
-col = 3
-row = 2
+col = 4
+row = 3
 
 [[features]]
 id = "two_app_split_packaging"

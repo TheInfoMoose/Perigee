@@ -1,0 +1,46 @@
+id = "perigee_link"
+name = "perigee-link"
+kind = "integration"
+parent_id = "perigee_core"
+description = "Perigee-owned SSH perigee-control/1 pairing, traversal-safe SharePolicy, and cert-pinned QUIC bulk file transfer."
+relative_path = "crates/perigee-link"
+tags = [
+    "ssh",
+    "quic",
+    "pairing",
+    "file-transfer",
+    "r5",
+    "r11",
+]
+tech_stack = [
+    "rust",
+    "russh",
+    "quinn",
+    "rustls",
+]
+files = [
+    "crates/perigee-link/Cargo.toml",
+    "crates/perigee-link/src/client.rs",
+    "crates/perigee-link/src/data.rs",
+    "crates/perigee-link/src/lib.rs",
+    "crates/perigee-link/src/paths.rs",
+    "crates/perigee-link/src/protocol.rs",
+    "crates/perigee-link/src/server.rs",
+    "crates/perigee-link/src/trust.rs",
+]
+flags = []
+
+[position]
+col = 4
+row = 0
+
+[[features]]
+id = "bidirectional_file_transfer"
+title = "Verified bidirectional file transfer over perigee-link in CLI and TUI (R5, R11)"
+pushed = true
+external_id = "FEAT-0007"
+
+[[external_tasks]]
+external_id = "FEAT-0007"
+title = "Verified bidirectional file transfer over perigee-link in CLI and TUI (R5, R11)"
+status = "pending"

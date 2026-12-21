@@ -1,6 +1,7 @@
 id = "perigee_channels"
 name = "perigee-channels"
 kind = "integration"
+parent_id = "perigee_core"
 description = "Cross-platform clipboard synchronization (text, RGBA/PNG images, files) and session virtual channel routing."
 relative_path = "crates/perigee-channels"
 tags = [
@@ -22,8 +23,8 @@ files = [
 flags = []
 
 [position]
-col = 0
-row = 1
+col = 6
+row = 0
 
 [[features]]
 id = "bidirectional_clipboard_sync"

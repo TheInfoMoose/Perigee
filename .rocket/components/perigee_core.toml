@@ -1,0 +1,27 @@
+id = "perigee_core"
+name = "perigee-core (workspace libraries)"
+kind = "concept"
+description = "Umbrella container for Perigee's six owned core library crates (common, protocol, snapshots, link, net, channels)."
+relative_path = "crates"
+tags = [
+    "core",
+    "workspace",
+    "libraries",
+]
+tech_stack = [
+    "rust",
+]
+files = [
+    "Cargo.toml",
+]
+flags = []
+external_tasks = []
+
+[position]
+col = 0
+row = 0
+
+[[features]]
+id = "core_workspace_libraries"
+title = "Owned Perigee core library crates (common, protocol, snapshots, link, net, channels)"
+pushed = false

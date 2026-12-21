@@ -1,0 +1,34 @@
+id = "perigee_snapshots"
+name = "perigee-snapshots"
+kind = "integration"
+parent_id = "perigee_core"
+description = "Perigee-owned local volume enumeration and native copy-on-write snapshot drivers (Linux, macOS APFS, Windows VSS) with fallback."
+relative_path = "crates/perigee-snapshots"
+tags = [
+    "snapshots",
+    "volumes",
+    "file-transfer",
+]
+tech_stack = [
+    "rust",
+    "thiserror",
+    "tracing",
+]
+files = [
+    "crates/perigee-snapshots/Cargo.toml",
+    "crates/perigee-snapshots/src/lib.rs",
+    "crates/perigee-snapshots/src/linux.rs",
+    "crates/perigee-snapshots/src/macos.rs",
+    "crates/perigee-snapshots/src/windows.rs",
+]
+flags = []
+external_tasks = []
+
+[position]
+col = 3
+row = 0
+
+[[features]]
+id = "volume_snapshot_drivers"
+title = "Perigee-owned local volume enumeration and native snapshot drivers across Linux, macOS, and Windows"
+pushed = false

@@ -1,7 +1,7 @@
 # perigee-common
 
 ## Data
-- Defines `ConnectionProfile` (`src/models.rs`) and `RuntimeEnvironment` / `PlatformDistribution` (`src/env.rs`).
+- Defines `ConnectionProfile` (`src/models.rs`), atomic `ProfileStore` persistence (`src/store.rs`), and `RuntimeEnvironment` / `PlatformDistribution` (`src/env.rs`).
 
 ## Current Gaps & Tracked Work
-- **`FEAT-0005` (High):** Profile persistence (`load_connection_profiles` / `save_connection_profiles`) is trapped inside `perigee-ui` (`cosmic-config`), leaving `perigee-cli` unable to list/add/connect saved profiles and leaving `ConnectionProfile::auto_reconnect` (`SessionState::Reconnecting`) unimplemented.
+- **`FEAT-0005` / `BUG-0091` / `BUG-0093`:** Frontend-agnostic `ProfileStore` (`profiles.json`) is shared across CLI and planned TUI; remaining Phase 15 polish aligns `save`/`upsert` `friendly_name` uniqueness, ID trimming, and `import_json` favorite remapping.

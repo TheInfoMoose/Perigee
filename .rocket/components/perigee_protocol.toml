@@ -1,6 +1,7 @@
 id = "perigee_protocol"
 name = "perigee-protocol"
 kind = "data_stream"
+parent_id = "perigee_core"
 description = "Postcard binary wire envelope, 16 MiB length-prefixed frame bounds, and media/input/topology/control/channel schemas."
 relative_path = "crates/perigee-protocol"
 tags = [
@@ -22,7 +23,7 @@ flags = []
 features = []
 
 [position]
-col = 1
+col = 2
 row = 0
 
 [[external_tasks]]

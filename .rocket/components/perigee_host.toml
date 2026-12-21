@@ -50,7 +50,7 @@ flags = ["binary"]
 
 [position]
 col = 1
-row = 1
+row = 2
 
 [[features]]
 id = "host_rate_limiting"

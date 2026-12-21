@@ -1,11 +1,51 @@
 name = "Perigee"
-description = "Direct point-to-point QUIC remote desktop over VPN with Ed25519 mTLS, unattended COSMIC/Wayland/macOS/Windows host & COSMIC-native GUI"
+description = "Direct point-to-point QUIC remote desktop over VPN with Ed25519 mTLS, unattended Wayland/Linux/macOS/Windows host, wgpu viewport & cross-platform CLI/TUI"
 theme = "crt_amber"
 active_adapters = ["nebulous"]
 
 [grid]
 cols = 8
 rows = 6
+
+[[connections]]
+from = "perigee_core"
+to = "perigee_common"
+kind = "contains"
+
+[[connections]]
+from = "perigee_core"
+to = "perigee_protocol"
+kind = "contains"
+
+[[connections]]
+from = "perigee_core"
+to = "perigee_snapshots"
+kind = "contains"
+
+[[connections]]
+from = "perigee_core"
+to = "perigee_link"
+kind = "contains"
+
+[[connections]]
+from = "perigee_core"
+to = "perigee_net"
+kind = "contains"
+
+[[connections]]
+from = "perigee_core"
+to = "perigee_channels"
+kind = "contains"
+
+[[connections]]
+from = "perigee_cli"
+to = "perigee_tui"
+kind = "contains"
+
+[[connections]]
+from = "perigee_link"
+to = "perigee_snapshots"
+kind = "depends_on"
 
 [[connections]]
 from = "perigee_net"
@@ -15,7 +55,7 @@ label = "postcard frames"
 
 [[connections]]
 from = "perigee_net"
-to = "simply_transfer_link"
+to = "perigee_link"
 kind = "depends_on"
 label = "SSH pair & transfer"
 
@@ -27,7 +67,7 @@ label = "ClipboardPayload"
 
 [[connections]]
 from = "perigee_channels"
-to = "simply_transfer_link"
+to = "perigee_link"
 kind = "data_flow"
 label = "file sync (FEAT-0007)"
 
@@ -86,22 +126,22 @@ kind = "depends_on"
 label = "profiles (FEAT-0005)"
 
 [[connections]]
-from = "perigee_ui"
+from = "perigee_tui"
 to = "perigee_client"
 kind = "renders"
-label = "remote viewport"
+label = "wgpu viewport"
 
 [[connections]]
-from = "perigee_ui"
+from = "perigee_tui"
 to = "perigee_common"
 kind = "depends_on"
-label = "ConnectionProfile"
+label = "ProfileStore"
 
 [[connections]]
-from = "perigee_ui"
-to = "libcosmic"
-kind = "renders"
-label = "GUI toolkit (FEAT-0004)"
+from = "perigee_tui"
+to = "perigee_net"
+kind = "depends_on"
+label = "trust & pairing"
 
 [[connections]]
 from = "packaging"
@@ -114,9 +154,3 @@ from = "packaging"
 to = "perigee_cli"
 kind = "invokes"
 label = "CLI distribution"
-
-[[connections]]
-from = "packaging"
-to = "perigee_ui"
-kind = "invokes"
-label = "GUI suite package"

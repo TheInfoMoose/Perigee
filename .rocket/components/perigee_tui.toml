@@ -1,0 +1,31 @@
+id = "perigee_tui"
+name = "perigee-tui"
+kind = "concept"
+parent_id = "perigee_cli"
+description = "Planned cross-platform ratatui + crossterm terminal UI for managing saved connection profiles, pairing/trust, and launching the wgpu remote viewport."
+relative_path = "crates/perigee-tui"
+tags = [
+    "tui",
+    "ratatui",
+    "crossterm",
+    "profiles",
+    "r2",
+    "r7",
+]
+tech_stack = [
+    "rust",
+    "ratatui",
+    "crossterm",
+]
+files = []
+flags = ["planned"]
+external_tasks = []
+
+[position]
+col = 1
+row = 3
+
+[[features]]
+id = "cross_platform_tui"
+title = "Cross-platform ratatui/crossterm TUI for saved profiles, pairing, and launching the wgpu viewer"
+pushed = false
