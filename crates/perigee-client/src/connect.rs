@@ -23,6 +23,9 @@ pub const DEFAULT_PERIGEE_PORT: u16 = 4433;
 /// Default maximum time to wait for a session handshake response after QUIC connects.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Bounded timeout for tearing down a spawned bridge after handshake failure, timeout, or cancel.
+const DISCONNECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// Default initial backoff delay before the first automatic reconnect attempt.
 pub const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
@@ -237,27 +240,77 @@ pub async fn connect(options: ConnectOptions) -> Result<ClientSession> {
     connect_with_channel_manager(options, channel_manager).await
 }
 
-/// Like [`connect`], but injects an explicit [`VirtualChannelManager`] into the session bridge.
-pub async fn connect_with_channel_manager(
+enum ConnectAttemptOutcome {
+    Connected(ClientSession),
+    Cancelled,
+    Failed(anyhow::Error),
+}
+
+async fn wait_for_optional_cancel(cancel_rx: Option<&mut watch::Receiver<bool>>) {
+    match cancel_rx {
+        Some(rx) => wait_for_cancel(rx).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn connect_with_channel_manager_cancellable(
     options: ConnectOptions,
     channel_manager: Arc<VirtualChannelManager>,
-) -> Result<ClientSession> {
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+) -> ConnectAttemptOutcome {
+    if let Some(rx) = cancel_rx.as_deref_mut()
+        && *rx.borrow_and_update()
+    {
+        return ConnectAttemptOutcome::Cancelled;
+    }
+
     let target_label = options.target.clone();
-    let target_addr = resolve_host_addr(&options.target)
-        .with_context(|| format!("Failed to resolve target '{target_label}'"))?;
+    let target_addr = match resolve_host_addr(&options.target)
+        .with_context(|| format!("Failed to resolve target '{target_label}'"))
+    {
+        Ok(addr) => addr,
+        Err(err) => return ConnectAttemptOutcome::Failed(err),
+    };
     let interface_binding = parse_interface_binding(options.interface.as_deref());
     let transport_config = QuicTransportConfig {
         interface_binding: interface_binding.clone(),
         ..Default::default()
     };
 
+    let timeout = options.handshake_timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
     let transport = QuicClientTransport::new(transport_config);
-    let conn = transport
-        .connect_mtls(target_addr, options.auth.clone())
-        .await
-        .with_context(|| {
-            format!("Failed to establish QUIC connection to '{target_label}' ({target_addr})")
-        })?;
+
+    let conn = tokio::select! {
+        biased;
+        () = wait_for_optional_cancel(cancel_rx.as_deref_mut()) => {
+            return ConnectAttemptOutcome::Cancelled;
+        }
+        dial_res = tokio::time::timeout_at(
+            deadline,
+            transport.connect_mtls(target_addr, options.auth.clone()),
+        ) => match dial_res {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                return ConnectAttemptOutcome::Failed(err.context(format!(
+                    "Failed to establish QUIC connection to '{target_label}' ({target_addr})"
+                )));
+            }
+            Err(_) => {
+                return ConnectAttemptOutcome::Failed(
+                    anyhow!("QUIC connect to {target_addr} timed out after {timeout:?}")
+                        .context(format!("Handshake with '{target_label}' timed out")),
+                );
+            }
+        }
+    };
+
+    if let Some(rx) = cancel_rx.as_deref_mut()
+        && *rx.borrow_and_update()
+    {
+        conn.connection.close(0u32.into(), b"reconnect cancelled");
+        return ConnectAttemptOutcome::Cancelled;
+    }
 
     let (bridge, mut state_rx, video_rx, input_tx) = QuicSessionBridge::spawn_with_channel_manager(
         options.session,
@@ -266,46 +319,90 @@ pub async fn connect_with_channel_manager(
     );
     let bridge = Arc::new(bridge);
 
-    let timeout = options.handshake_timeout;
-    let wait_result = tokio::time::timeout(timeout, async {
-        loop {
-            let current = state_rx.borrow_and_update().clone();
-            match current {
-                SessionState::Active => return Ok(()),
-                SessionState::Terminated { reason } => {
-                    return Err(anyhow!("host rejected the session: {reason}"));
+    let wait_outcome = tokio::select! {
+        biased;
+        () = wait_for_optional_cancel(cancel_rx.as_deref_mut()) => None,
+        wait_res = tokio::time::timeout_at(deadline, async {
+            loop {
+                let current = state_rx.borrow_and_update().clone();
+                match current {
+                    SessionState::Active => return Ok(()),
+                    SessionState::Terminated { reason } => {
+                        return Err(anyhow!("host rejected the session: {reason}"));
+                    }
+                    _ => {}
                 }
-                _ => {}
+                if state_rx.changed().await.is_err() {
+                    return Err(anyhow!(
+                        "session pipeline closed before completing handshake"
+                    ));
+                }
             }
-            if state_rx.changed().await.is_err() {
-                return Err(anyhow!(
-                    "session pipeline closed before completing handshake"
-                ));
-            }
-        }
-    })
-    .await;
+        }) => Some(wait_res),
+    };
 
-    match wait_result {
-        Ok(Ok(())) => Ok(ClientSession {
-            target_addr,
-            interface_binding,
-            bridge,
-            state_rx,
-            input_tx,
-            video_rx: Some(video_rx),
-        }),
-        Ok(Err(err)) => {
-            bridge.disconnect("handshake failed").await;
-            Err(err).with_context(|| format!("Handshake with '{target_label}' failed"))
+    match wait_outcome {
+        None => {
+            let _ = tokio::time::timeout(
+                DISCONNECT_CLEANUP_TIMEOUT,
+                bridge.disconnect("reconnect cancelled"),
+            )
+            .await;
+            ConnectAttemptOutcome::Cancelled
         }
-        Err(_) => {
-            bridge.disconnect("handshake failed").await;
-            Err(anyhow!(
-                "no handshake response from {target_addr} within {timeout:?}"
-            ))
-            .with_context(|| format!("Handshake with '{target_label}' timed out"))
+        Some(Ok(Ok(()))) => {
+            if let Some(rx) = cancel_rx
+                && *rx.borrow_and_update()
+            {
+                let _ = tokio::time::timeout(
+                    DISCONNECT_CLEANUP_TIMEOUT,
+                    bridge.disconnect("reconnect cancelled"),
+                )
+                .await;
+                return ConnectAttemptOutcome::Cancelled;
+            }
+            ConnectAttemptOutcome::Connected(ClientSession {
+                target_addr,
+                interface_binding,
+                bridge,
+                state_rx,
+                input_tx,
+                video_rx: Some(video_rx),
+            })
         }
+        Some(Ok(Err(err))) => {
+            let _ = tokio::time::timeout(
+                DISCONNECT_CLEANUP_TIMEOUT,
+                bridge.disconnect("handshake failed"),
+            )
+            .await;
+            ConnectAttemptOutcome::Failed(
+                err.context(format!("Handshake with '{target_label}' failed")),
+            )
+        }
+        Some(Err(_)) => {
+            let _ = tokio::time::timeout(
+                DISCONNECT_CLEANUP_TIMEOUT,
+                bridge.disconnect("handshake failed"),
+            )
+            .await;
+            ConnectAttemptOutcome::Failed(
+                anyhow!("no handshake response from {target_addr} within {timeout:?}")
+                    .context(format!("Handshake with '{target_label}' timed out")),
+            )
+        }
+    }
+}
+
+/// Like [`connect`], but injects an explicit [`VirtualChannelManager`] into the session bridge.
+pub async fn connect_with_channel_manager(
+    options: ConnectOptions,
+    channel_manager: Arc<VirtualChannelManager>,
+) -> Result<ClientSession> {
+    match connect_with_channel_manager_cancellable(options, channel_manager, None).await {
+        ConnectAttemptOutcome::Connected(session) => Ok(session),
+        ConnectAttemptOutcome::Failed(err) => Err(err),
+        ConnectAttemptOutcome::Cancelled => Err(anyhow!("connect cancelled")),
     }
 }
 
@@ -407,9 +504,20 @@ where
             () = tokio::time::sleep(backoff) => {}
         }
 
-        let attempt_result = tokio::select! {
-            biased;
-            () = wait_for_cancel(&mut cancel_rx) => {
+        match connect_with_channel_manager_cancellable(
+            options.clone(),
+            make_channel_manager(),
+            Some(&mut cancel_rx),
+        )
+        .await
+        {
+            ConnectAttemptOutcome::Connected(session) => {
+                if let Some(tx) = status_tx {
+                    let _ = tx.send(SessionState::Active);
+                }
+                return Ok(session);
+            }
+            ConnectAttemptOutcome::Cancelled => {
                 if let Some(tx) = status_tx {
                     let _ = tx.send(SessionState::Terminated {
                         reason: String::from("reconnect cancelled"),
@@ -417,26 +525,7 @@ where
                 }
                 return Err(anyhow!("reconnect cancelled"));
             }
-            res = connect_with_channel_manager(options.clone(), make_channel_manager()) => res,
-        };
-
-        match attempt_result {
-            Ok(session) => {
-                if *cancel_rx.borrow_and_update() {
-                    session.disconnect("reconnect cancelled").await;
-                    if let Some(tx) = status_tx {
-                        let _ = tx.send(SessionState::Terminated {
-                            reason: String::from("reconnect cancelled"),
-                        });
-                    }
-                    return Err(anyhow!("reconnect cancelled"));
-                }
-                if let Some(tx) = status_tx {
-                    let _ = tx.send(SessionState::Active);
-                }
-                return Ok(session);
-            }
-            Err(err) => {
+            ConnectAttemptOutcome::Failed(err) => {
                 last_reason = format!("{err:#}");
                 attempt = attempt.saturating_add(1);
             }
@@ -968,8 +1057,9 @@ mod tests {
             max_attempts: Some(2),
         };
 
+        let attempt_start = std::time::Instant::now();
         let result = tokio::time::timeout(
-            Duration::from_secs(30),
+            Duration::from_secs(3),
             connect_with_reconnect_using(
                 options,
                 policy,
@@ -980,7 +1070,12 @@ mod tests {
             ),
         )
         .await
-        .expect("max_attempts reconnect should finish within timeout");
+        .expect("max_attempts reconnect should finish within 3s");
+        assert!(
+            attempt_start.elapsed() < Duration::from_secs(3),
+            "expected bounded dead-host reconnect well under 5s, took {:?}",
+            attempt_start.elapsed()
+        );
         let Err(err) = result else {
             panic!("expected reconnect to fail after exhausting max_attempts");
         };
@@ -1039,5 +1134,125 @@ mod tests {
             *cancel_status_rx.borrow()
         );
         let _ = cancel_trigger.await;
+    }
+
+    #[tokio::test]
+    async fn test_connect_mtls_bounded_by_handshake_timeout() {
+        let peers = LoopbackPeers::generate().unwrap();
+        let probe_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let unused_addr = probe_socket.local_addr().unwrap();
+        drop(probe_socket);
+
+        let mut options = ConnectOptions::new(unused_addr.to_string(), peers.client_auth());
+        options.handshake_timeout = Duration::from_millis(150);
+
+        let start = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_with_channel_manager(options, Arc::new(VirtualChannelManager::new_in_memory())),
+        )
+        .await
+        .expect("connect_mtls must respect handshake_timeout and fail well under 2s");
+        let elapsed = start.elapsed();
+
+        let Err(err) = result else {
+            panic!("expected connect to unreachable UDP port to fail");
+        };
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected connect_mtls timeout well under 2s, took {elapsed:?}"
+        );
+        let err_text = format!("{err:#}").to_lowercase();
+        assert!(
+            err_text.contains("timed out"),
+            "expected timeout error, got: {err_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_cancel_mid_handshake_disconnects_bridge() {
+        let peers = LoopbackPeers::generate().unwrap();
+        let listener = QuicServerListener::bind_mtls(
+            "127.0.0.1:0".parse().unwrap(),
+            QuicTransportConfig::default(),
+            peers.server_auth(),
+        )
+        .expect("Failed to bind QUIC listener");
+        let server_addr = listener.local_addr().unwrap();
+
+        let (handshake_started_tx, handshake_started_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let server_conn = with_timeout("server accept", listener.accept())
+                .await
+                .expect("Server failed to accept");
+            let hello = with_timeout("server recv ClientHello", server_conn.recv_uni_message())
+                .await
+                .expect("Failed to read ClientHello");
+            assert!(matches!(
+                hello,
+                WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
+            ));
+            let _ = handshake_started_tx.send(());
+            // Intentionally withhold AuthResponse so the client stays mid-handshake until cancelled.
+            let _ = with_timeout(
+                "server observe bridge disconnect close",
+                server_conn.connection.closed(),
+            )
+            .await;
+            (listener, server_conn)
+        });
+
+        let (status_tx, status_rx) = watch::channel(SessionState::Connecting);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_trigger = tokio::spawn(async move {
+            let _ = handshake_started_rx.await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let mut options = ConnectOptions::new(server_addr.to_string(), peers.client_auth());
+        options.handshake_timeout = Duration::from_secs(10);
+        let policy = ReconnectPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            max_attempts: Some(3),
+        };
+
+        let start = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_with_reconnect_using(
+                options,
+                policy,
+                "connection lost",
+                cancel_rx,
+                Some(&status_tx),
+                || Arc::new(VirtualChannelManager::new_in_memory()),
+            ),
+        )
+        .await
+        .expect("mid-handshake reconnect cancellation must return promptly");
+        let elapsed = start.elapsed();
+
+        let Err(err) = result else {
+            panic!("expected cancelled reconnect to return Err");
+        };
+        let err_text = format!("{err:#}");
+        assert!(
+            err_text.contains("reconnect cancelled"),
+            "expected 'reconnect cancelled' error, got: {err_text}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected prompt mid-handshake cancel, took {elapsed:?}"
+        );
+        assert_eq!(
+            *status_rx.borrow(),
+            SessionState::Terminated {
+                reason: String::from("reconnect cancelled"),
+            }
+        );
+
+        let _ = with_timeout("cancel trigger", cancel_trigger).await;
+        let _ = with_timeout("server task", server_task).await.unwrap();
     }
 }

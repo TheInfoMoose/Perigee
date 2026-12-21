@@ -1,6 +1,6 @@
 //! Frontend-agnostic atomic persistence for [`ConnectionProfile`] catalogs (`profiles.json`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 #[cfg(unix)]
@@ -32,6 +32,11 @@ pub enum ProfileStoreError {
     #[error("failed to parse profile store at {}: {source}", path.display())]
     Parse {
         path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("failed to parse imported profile JSON: {source}")]
+    ImportParse {
         #[source]
         source: serde_json::Error,
     },
@@ -152,20 +157,30 @@ impl ProfileStore {
     /// Validates and atomically persists `catalog` as pretty JSON with mode `0o600` on Unix.
     pub fn save(&self, catalog: &ProfileCatalog) -> Result<(), ProfileStoreError> {
         let mut seen_ids = HashSet::with_capacity(catalog.profiles.len());
+        let mut seen_names = HashSet::with_capacity(catalog.profiles.len());
+        let mut normalized_profiles = Vec::with_capacity(catalog.profiles.len());
         for profile in &catalog.profiles {
-            validate_profile(profile)?;
-            let id = profile.id.trim();
-            if !seen_ids.insert(id) {
+            let profile = normalize_profile(profile.clone())?;
+            if !seen_ids.insert(profile.id.clone()) {
                 return Err(ProfileStoreError::DuplicateProfile(format!(
-                    "duplicate profile id '{id}'"
+                    "duplicate profile id '{}'",
+                    profile.id
                 )));
             }
+            if !seen_names.insert(profile.friendly_name.to_lowercase()) {
+                return Err(ProfileStoreError::DuplicateProfile(format!(
+                    "duplicate profile friendly_name '{}'",
+                    profile.friendly_name
+                )));
+            }
+            normalized_profiles.push(profile);
         }
 
+        let favorite_ids = normalize_favorite_ids(&normalized_profiles, &catalog.favorite_ids);
         let normalized = ProfileCatalog {
             version: PROFILE_STORE_SCHEMA_VERSION,
-            profiles: catalog.profiles.clone(),
-            favorite_ids: normalize_favorite_ids(&catalog.profiles, &catalog.favorite_ids),
+            profiles: normalized_profiles,
+            favorite_ids,
         };
 
         let bytes = serde_json::to_vec_pretty(&normalized).map_err(ProfileStoreError::Serialize)?;
@@ -194,17 +209,17 @@ impl ProfileStore {
 
     /// Inserts a new profile or replaces an existing profile with the same `id` in place.
     ///
-    /// Rejects invalid fields and case-insensitive `friendly_name` collisions belonging to a
-    /// different `id`.
+    /// Trims `id`, `friendly_name`, and `host_address`, and rejects invalid fields and
+    /// case-insensitive `friendly_name` collisions belonging to a different `id`.
     pub fn upsert(
         &self,
         profile: ConnectionProfile,
     ) -> Result<ConnectionProfile, ProfileStoreError> {
-        validate_profile(&profile)?;
+        let profile = normalize_profile(profile)?;
         let mut catalog = self.load()?;
 
-        let target_id = profile.id.trim();
-        let target_name_lower = profile.friendly_name.trim().to_lowercase();
+        let target_id = profile.id.as_str();
+        let target_name_lower = profile.friendly_name.to_lowercase();
 
         if catalog.profiles.iter().any(|existing| {
             existing.id.trim() != target_id
@@ -212,7 +227,7 @@ impl ProfileStore {
         }) {
             return Err(ProfileStoreError::DuplicateProfile(format!(
                 "profile with friendly_name '{}' already exists",
-                profile.friendly_name.trim()
+                profile.friendly_name
             )));
         }
 
@@ -277,44 +292,35 @@ impl ProfileStore {
     }
 
     /// Imports profiles from either a [`ProfileCatalog`] JSON object or a bare JSON array of
-    /// [`ConnectionProfile`] values, disambiguating colliding IDs and names, and persists
-    /// atomically.
+    /// [`ConnectionProfile`] values, disambiguating colliding IDs and names, preserving remapped
+    /// `favorite_ids`, and persisting atomically.
     pub fn import_json(&self, json: &str) -> Result<Vec<ConnectionProfile>, ProfileStoreError> {
-        let value: serde_json::Value =
-            serde_json::from_str(json).map_err(|source| ProfileStoreError::Parse {
-                path: self.path.clone(),
-                source,
-            })?;
+        let value: serde_json::Value = serde_json::from_str(json)
+            .map_err(|source| ProfileStoreError::ImportParse { source })?;
 
-        let incoming: Vec<ConnectionProfile> = match value {
+        let (incoming, imported_favorites): (Vec<ConnectionProfile>, Vec<String>) = match value {
             serde_json::Value::Array(_) => {
-                serde_json::from_value(value).map_err(|source| ProfileStoreError::Parse {
-                    path: self.path.clone(),
-                    source,
-                })?
+                let profiles = serde_json::from_value(value)
+                    .map_err(|source| ProfileStoreError::ImportParse { source })?;
+                (profiles, Vec::new())
             }
             serde_json::Value::Object(_) => {
-                let imported_catalog: ProfileCatalog =
-                    serde_json::from_value(value).map_err(|source| ProfileStoreError::Parse {
-                        path: self.path.clone(),
-                        source,
-                    })?;
+                let imported_catalog: ProfileCatalog = serde_json::from_value(value)
+                    .map_err(|source| ProfileStoreError::ImportParse { source })?;
                 validate_schema_version(imported_catalog.version)?;
-                imported_catalog.profiles
+                (imported_catalog.profiles, imported_catalog.favorite_ids)
             }
             _ => {
                 let err = serde_json::from_str::<ProfileCatalog>(json)
                     .expect_err("non-object/non-array JSON cannot deserialize as ProfileCatalog");
-                return Err(ProfileStoreError::Parse {
-                    path: self.path.clone(),
-                    source: err,
-                });
+                return Err(ProfileStoreError::ImportParse { source: err });
             }
         };
 
-        for profile in &incoming {
-            validate_profile(profile)?;
-        }
+        let incoming: Vec<ConnectionProfile> = incoming
+            .into_iter()
+            .map(normalize_profile)
+            .collect::<Result<Vec<_>, _>>()?;
 
         let mut catalog = self.load()?;
         let mut existing_ids: HashSet<String> = catalog
@@ -328,18 +334,21 @@ impl ProfileStore {
             .map(|profile| profile.friendly_name.trim().to_lowercase())
             .collect();
 
+        let mut id_remap: HashMap<String, String> = HashMap::with_capacity(incoming.len());
         let mut imported = Vec::with_capacity(incoming.len());
         for mut profile in incoming {
-            if existing_ids.contains(profile.id.trim()) {
+            let old_id = profile.id.clone();
+            if existing_ids.contains(&profile.id) {
                 let mut fresh_id = uuid::Uuid::new_v4().to_string();
                 while existing_ids.contains(&fresh_id) {
                     fresh_id = uuid::Uuid::new_v4().to_string();
                 }
                 profile.id = fresh_id;
             }
-            existing_ids.insert(profile.id.trim().to_string());
+            existing_ids.insert(profile.id.clone());
+            id_remap.entry(old_id).or_insert_with(|| profile.id.clone());
 
-            let base_name = profile.friendly_name.trim().to_string();
+            let base_name = profile.friendly_name.clone();
             if existing_names.contains(&base_name.to_lowercase()) {
                 let mut candidate = format!("{base_name} (Imported)");
                 let mut counter: u32 = 2;
@@ -349,10 +358,23 @@ impl ProfileStore {
                 }
                 profile.friendly_name = candidate;
             }
-            existing_names.insert(profile.friendly_name.trim().to_lowercase());
+            existing_names.insert(profile.friendly_name.to_lowercase());
 
             catalog.profiles.push(profile.clone());
             imported.push(profile);
+        }
+
+        let mut existing_favorites: HashSet<String> = catalog
+            .favorite_ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .collect();
+        for fav_id in imported_favorites {
+            if let Some(mapped_id) = id_remap.get(fav_id.trim())
+                && existing_favorites.insert(mapped_id.clone())
+            {
+                catalog.favorite_ids.push(mapped_id.clone());
+            }
         }
 
         self.save(&catalog)?;
@@ -367,32 +389,41 @@ fn validate_schema_version(version: u32) -> Result<(), ProfileStoreError> {
     Ok(())
 }
 
-fn validate_profile(profile: &ConnectionProfile) -> Result<(), ProfileStoreError> {
-    if profile.id.trim().is_empty() {
+fn normalize_profile(
+    mut profile: ConnectionProfile,
+) -> Result<ConnectionProfile, ProfileStoreError> {
+    let id = profile.id.trim().to_string();
+    if id.is_empty() {
         return Err(ProfileStoreError::InvalidProfile(
             "profile id must not be empty".to_string(),
         ));
     }
-    if profile.friendly_name.trim().is_empty() {
+    let friendly_name = profile.friendly_name.trim().to_string();
+    if friendly_name.is_empty() {
         return Err(ProfileStoreError::InvalidProfile(
             "profile friendly_name must not be empty".to_string(),
         ));
     }
-    if profile.host_address.trim().is_empty() {
+    let host_address = profile.host_address.trim().to_string();
+    if host_address.is_empty() {
         return Err(ProfileStoreError::InvalidProfile(
             "profile host_address must not be empty".to_string(),
         ));
     }
-    Ok(())
+    profile.id = id;
+    profile.friendly_name = friendly_name;
+    profile.host_address = host_address;
+    Ok(profile)
 }
 
 fn normalize_favorite_ids(profiles: &[ConnectionProfile], favorite_ids: &[String]) -> Vec<String> {
-    let valid_ids: HashSet<&str> = profiles.iter().map(|profile| profile.id.as_str()).collect();
+    let valid_ids: HashSet<&str> = profiles.iter().map(|profile| profile.id.trim()).collect();
     let mut seen = HashSet::new();
     let mut normalized = Vec::new();
     for id in favorite_ids {
-        if valid_ids.contains(id.as_str()) && seen.insert(id.clone()) {
-            normalized.push(id.clone());
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && valid_ids.contains(trimmed) && seen.insert(trimmed.to_string()) {
+            normalized.push(trimmed.to_string());
         }
     }
     normalized
@@ -752,6 +783,131 @@ mod tests {
                         .join(".config")
                         .join("perigee")
                 )
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn test_save_rejects_duplicate_friendly_name_and_trims_fields() {
+        let dir = temp_dir("save-trim-uniq");
+        let store = ProfileStore::in_config_dir(&dir);
+
+        let dup_catalog = ProfileCatalog {
+            version: PROFILE_STORE_SCHEMA_VERSION,
+            profiles: vec![
+                sample_profile("prof-1", "Lab Host", "192.0.2.10:7845"),
+                sample_profile("prof-2", "  lab host  ", "192.0.2.11:7845"),
+            ],
+            favorite_ids: Vec::new(),
+        };
+        assert!(matches!(
+            store.save(&dup_catalog),
+            Err(ProfileStoreError::DuplicateProfile(_))
+        ));
+
+        let padded_catalog = ProfileCatalog {
+            version: PROFILE_STORE_SCHEMA_VERSION,
+            profiles: vec![sample_profile(
+                "  prof-1  ",
+                "  Lab Host  ",
+                "  192.0.2.10:7845  ",
+            )],
+            favorite_ids: vec!["  prof-1  ".to_string()],
+        };
+        store
+            .save(&padded_catalog)
+            .expect("save should normalize padded fields");
+        let loaded = store.load().expect("load normalized catalog");
+        assert_eq!(loaded.profiles[0].id, "prof-1");
+        assert_eq!(loaded.profiles[0].friendly_name, "Lab Host");
+        assert_eq!(loaded.profiles[0].host_address, "192.0.2.10:7845");
+        assert_eq!(loaded.favorite_ids, vec!["prof-1".to_string()]);
+
+        let updated = store
+            .upsert(sample_profile(
+                "  prof-1  ",
+                "  Lab Host Renamed  ",
+                "  192.0.2.10:7845  ",
+            ))
+            .expect("upsert should trim fields and keep favorite");
+        assert_eq!(updated.id, "prof-1");
+        assert_eq!(updated.friendly_name, "Lab Host Renamed");
+        assert_eq!(updated.host_address, "192.0.2.10:7845");
+
+        let reloaded = store.load().expect("reload after padded upsert");
+        assert_eq!(reloaded.profiles.len(), 1);
+        assert_eq!(reloaded.profiles[0], updated);
+        assert_eq!(reloaded.favorite_ids, vec!["prof-1".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_import_json_preserves_remapped_favorites_and_reports_import_parse_error() {
+        let dir_a = temp_dir("import-fav-a");
+        let dir_b = temp_dir("import-fav-b");
+        let store_a = ProfileStore::in_config_dir(&dir_a);
+        let store_b = ProfileStore::in_config_dir(&dir_b);
+
+        let p1 = sample_profile("prof-1", "Alpha Node", "192.0.2.10:7845");
+        let p2 = sample_profile("prof-2", "Beta Node", "192.0.2.20:7845");
+        store_a.upsert(p1.clone()).expect("upsert p1 in store_a");
+        store_a.upsert(p2.clone()).expect("upsert p2 in store_a");
+        store_a
+            .set_favorite("prof-1", true)
+            .expect("favorite p1 in store_a");
+
+        // Pre-populate store_b with a colliding profile id ("prof-1") so import must reassign UUID.
+        let existing = sample_profile("prof-1", "Existing Local", "192.0.2.99:7845");
+        store_b
+            .upsert(existing.clone())
+            .expect("upsert colliding profile in store_b");
+
+        let exported = store_a.export_json().expect("export store_a");
+        let imported = store_b
+            .import_json(&exported)
+            .expect("import into store_b with colliding id");
+        assert_eq!(imported.len(), 2);
+        let remapped_p1_id = imported[0].id.clone();
+        assert_ne!(remapped_p1_id, "prof-1");
+        assert_eq!(imported[1].id, "prof-2");
+
+        let catalog_b = store_b.load().expect("load store_b after import");
+        assert_eq!(catalog_b.favorite_ids, vec![remapped_p1_id]);
+
+        // Dangling favorite IDs in an imported catalog are ignored without failing.
+        let payload_with_dangling = serde_json::json!({
+            "version": PROFILE_STORE_SCHEMA_VERSION,
+            "profiles": [sample_profile("  prof-3  ", "  Gamma Node  ", "  192.0.2.30:7845  ")],
+            "favorite_ids": ["  prof-3  ", "nonexistent-id", "prof-3"]
+        })
+        .to_string();
+        let imported_dangling = store_b
+            .import_json(&payload_with_dangling)
+            .expect("import with dangling favorite");
+        assert_eq!(imported_dangling[0].id, "prof-3");
+        assert_eq!(imported_dangling[0].friendly_name, "Gamma Node");
+        assert_eq!(imported_dangling[0].host_address, "192.0.2.30:7845");
+        let catalog_b = store_b.load().expect("load store_b after second import");
+        assert_eq!(catalog_b.favorite_ids.len(), 2);
+        assert_eq!(catalog_b.favorite_ids[1], "prof-3");
+
+        // Malformed JSON must return ImportParse, not Parse referencing self.path.
+        for bad_json in ["{ not valid json", "[{\"bad\": true}]", "42"] {
+            let err = store_b
+                .import_json(bad_json)
+                .expect_err("malformed import JSON must fail");
+            assert!(
+                matches!(err, ProfileStoreError::ImportParse { .. }),
+                "expected ImportParse for {bad_json:?}, got {err:?}"
+            );
+            assert!(
+                !err.to_string()
+                    .contains(&store_b.path().display().to_string()),
+                "ImportParse error must not attribute failure to store path: {err}"
             );
         }
 
