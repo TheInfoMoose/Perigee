@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0214"
 type = "task"
 title = "Refresh stale README.md (status table, Linux build/runtime deps, split capture-broker service docs, remove perigee-ui/libcosmic/simply-transfer-link) and stale crate/module docstrings across perigee-host and perigee-client (TASK-0174)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-21T03:30:51Z"
-updated_at = "2026-12-21T03:30:51Z"
+updated_at = "2026-12-21T04:03:05Z"
 source_ref = "STEP 16F"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0214@2026-12-21T03:59:44Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-21"
+commit = "0f4caa2"
+summary = "STEP 16F: Refresh stale `README.md` and crate/module docstrings across `perigee-host` and `perigee-client` (phased check PASS)"

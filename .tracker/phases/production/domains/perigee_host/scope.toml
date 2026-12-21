@@ -99,6 +99,6 @@ created_at = "2026-12-21T03:30:51Z"
 [[items.tasks]]
 id = "TASK-0214"
 title = "Refresh stale README.md (status table, Linux build/runtime deps, split capture-broker service docs, remove perigee-ui/libcosmic/simply-transfer-link) and stale crate/module docstrings across perigee-host and perigee-client (TASK-0174)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-21T03:30:51Z"
