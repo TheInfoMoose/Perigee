@@ -12,7 +12,8 @@ use perigee_cli::{
 };
 use perigee_client::{
     ClientSession, ConnectOptions, DecodedFrameSurface, ReconnectPolicy, SessionState,
-    ViewerWindowConfig, connect, connect_with_reconnect, run_viewer_window,
+    ViewerConnectionState, ViewerWindowConfig, connect, connect_with_reconnect,
+    run_viewer_window_with_status,
 };
 use perigee_host::{
     HOST_USAGE, HostCommand, bind_host, run_host, run_host_admin, run_host_pair, run_host_tool,
@@ -345,6 +346,8 @@ async fn run_connect_window(
     });
 
     let (window_shutdown_tx, mut window_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (viewer_status_tx, viewer_status_rx) =
+        tokio::sync::watch::channel(ViewerConnectionState::Connected);
 
     let lifecycle_task = tokio::spawn(async move {
         let shutdown = shutdown_signal();
@@ -473,8 +476,10 @@ async fn run_connect_window(
                     changed = status_rx.changed() => {
                         if changed.is_ok() {
                             let state = status_rx.borrow_and_update().clone();
-                            if matches!(state, SessionState::Reconnecting { .. }) {
+                            if let SessionState::Reconnecting { attempt, .. } = state {
                                 println!("state={state:?}");
+                                let _ = viewer_status_tx
+                                    .send(ViewerConnectionState::Reconnecting { attempt });
                             }
                         }
                     }
@@ -498,6 +503,7 @@ async fn run_connect_window(
                     video_forwarder =
                         spawn_window_video_forwarder(new_video_rx, window_video_tx.clone());
                     let _ = active_input_tx_sender.send(Some(new_session.input_tx.clone()));
+                    let _ = viewer_status_tx.send(ViewerConnectionState::Connected);
                     println!("reconnected to {}", new_session.target_addr);
                     session = new_session;
                 }
@@ -509,6 +515,10 @@ async fn run_connect_window(
             }
         };
 
+        let disconnect_reason = result.clone().unwrap_or_else(|| String::from("user exit"));
+        let _ = viewer_status_tx.send(ViewerConnectionState::Disconnected {
+            reason: disconnect_reason,
+        });
         input_forwarder.abort();
         drop(window_video_tx);
         result
@@ -519,11 +529,12 @@ async fn run_connect_window(
         ..Default::default()
     };
     let window_result = tokio::task::block_in_place(|| {
-        run_viewer_window(
+        run_viewer_window_with_status(
             viewer_config,
             window_video_rx,
             window_input_tx,
             window_shutdown_tx,
+            Some(viewer_status_rx),
         )
     });
     let host_terminated = lifecycle_task.await?;

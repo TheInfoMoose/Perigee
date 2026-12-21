@@ -38,6 +38,46 @@ const MAX_TITLE_BASE_CHARS: usize = 120;
 /// Frame-polling cadence while the window is idle with no OS events.
 const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
+/// Interval between periodic viewer telemetry debug summaries while streaming.
+const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Connection lifecycle state displayed in the viewer window title bar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ViewerConnectionState {
+    /// Session is connected and streaming normally.
+    #[default]
+    Connected,
+    /// Session disconnected and is actively attempting to reconnect.
+    Reconnecting {
+        /// 1-based reconnect attempt number.
+        attempt: u32,
+    },
+    /// Session disconnected permanently or cleanly closed.
+    Disconnected {
+        /// Human-readable disconnect reason.
+        reason: String,
+    },
+}
+
+/// Runtime frame, surface-recovery, and input forwarding telemetry for the viewer window.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ViewerTelemetry {
+    /// Total decoded frames drained from `frame_rx`.
+    pub frames_received: u64,
+    /// Total frames successfully presented to the `wgpu` surface.
+    pub frames_presented: u64,
+    /// Queued frames superseded by a newer frame before presentation.
+    pub frames_dropped_in_queue: u64,
+    /// Number of `Lost`/`Outdated` surface reconfigurations performed.
+    pub surface_recoveries: u64,
+    /// Total input events accepted by `input_tx.try_send`.
+    pub input_events_sent: u64,
+    /// Total input events dropped because `input_tx` was full or closed.
+    pub input_events_dropped: u64,
+    /// Most recent 1-second rolling presentation FPS estimate.
+    pub last_fps: f32,
+}
+
 /// Configuration for the bare `wgpu` + `winit` viewer window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerWindowConfig {
@@ -412,6 +452,240 @@ pub fn format_window_title(base: &str, frame_size: Option<(u32, u32)>) -> String
     }
 }
 
+/// Formats the viewer window title including connection status suffixes (`[Reconnecting #N]` or
+/// `[Disconnected]`) while preserving [`format_window_title`] output for
+/// [`ViewerConnectionState::Connected`].
+pub fn format_window_title_with_state(
+    base_title: &str,
+    frame_size: Option<(u32, u32)>,
+    state: &ViewerConnectionState,
+) -> String {
+    let base = format_window_title(base_title, frame_size);
+    match state {
+        ViewerConnectionState::Connected => base,
+        ViewerConnectionState::Reconnecting { attempt } => {
+            format!("{base} [Reconnecting #{attempt}]")
+        }
+        ViewerConnectionState::Disconnected { .. } => format!("{base} [Disconnected]"),
+    }
+}
+
+/// Action required on the `wgpu` surface after a resize, DPI change, or surface loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceResizeAction {
+    /// Window is minimized or zero-sized; skip `surface.configure` and rendering.
+    Minimized,
+    /// Reconfigure the surface to the live physical pixel dimensions and request a redraw.
+    Reconfigure { width: u32, height: u32 },
+}
+
+/// Outcome of draining queued frames from `frame_rx`.
+struct FrameDrainOutcome {
+    latest: Option<DecodedFrameSurface>,
+    disconnected: bool,
+    title_changed: bool,
+}
+
+/// Pure non-GPU viewport state machine exercised by both [`ViewerApp`] and headless unit tests.
+struct ViewerViewportState {
+    base_title: String,
+    surface_size: (u32, u32),
+    is_minimized: bool,
+    last_frame_size: Option<(u32, u32)>,
+    last_pointer_pos: Option<(f64, f64)>,
+    modifiers: ModifiersState,
+    connection_state: ViewerConnectionState,
+    telemetry: ViewerTelemetry,
+    fps_window_start: Instant,
+    fps_window_frames: u64,
+    last_telemetry_log: Instant,
+}
+
+impl ViewerViewportState {
+    fn new(base_title: String, initial_surface_size: (u32, u32)) -> Self {
+        let now = Instant::now();
+        let is_minimized = initial_surface_size.0 == 0 || initial_surface_size.1 == 0;
+        Self {
+            base_title,
+            surface_size: if is_minimized {
+                (0, 0)
+            } else {
+                initial_surface_size
+            },
+            is_minimized,
+            last_frame_size: None,
+            last_pointer_pos: None,
+            modifiers: ModifiersState::empty(),
+            connection_state: ViewerConnectionState::Connected,
+            telemetry: ViewerTelemetry::default(),
+            fps_window_start: now,
+            fps_window_frames: 0,
+            last_telemetry_log: now,
+        }
+    }
+
+    fn handle_resize(&mut self, width: u32, height: u32) -> SurfaceResizeAction {
+        if width == 0 || height == 0 {
+            self.is_minimized = true;
+            self.surface_size = (0, 0);
+            SurfaceResizeAction::Minimized
+        } else {
+            self.is_minimized = false;
+            self.surface_size = (width, height);
+            SurfaceResizeAction::Reconfigure { width, height }
+        }
+    }
+
+    fn handle_scale_factor_changed(&mut self, width: u32, height: u32) -> SurfaceResizeAction {
+        self.handle_resize(width, height)
+    }
+
+    fn handle_surface_lost_or_outdated(
+        &mut self,
+        live_width: u32,
+        live_height: u32,
+    ) -> SurfaceResizeAction {
+        self.telemetry.surface_recoveries += 1;
+        self.handle_resize(live_width, live_height)
+    }
+
+    fn can_render(&self) -> bool {
+        !self.is_minimized && self.surface_size.0 > 0 && self.surface_size.1 > 0
+    }
+
+    fn handle_modifiers_changed(&mut self, modifiers: ModifiersState) {
+        self.modifiers = modifiers;
+    }
+
+    fn handle_focus_change(&mut self, focused: bool) {
+        if !focused {
+            self.modifiers = ModifiersState::empty();
+        }
+    }
+
+    fn is_exit_chord(
+        &self,
+        physical_key: PhysicalKey,
+        logical_key: &Key,
+        state: ElementState,
+    ) -> bool {
+        is_viewer_exit_chord(physical_key, logical_key, self.modifiers, state)
+    }
+
+    fn drain_latest_frame(
+        &mut self,
+        frame_rx: &mut tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+    ) -> FrameDrainOutcome {
+        let mut latest: Option<DecodedFrameSurface> = None;
+        let mut disconnected = false;
+        loop {
+            match frame_rx.try_recv() {
+                Ok(frame) => {
+                    self.telemetry.frames_received += 1;
+                    if latest.is_some() {
+                        self.telemetry.frames_dropped_in_queue += 1;
+                    }
+                    latest = Some(frame);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        let mut title_changed = false;
+        if let Some(ref frame) = latest {
+            let new_size = Some((frame.width, frame.height));
+            if self.last_frame_size != new_size {
+                self.last_frame_size = new_size;
+                title_changed = true;
+            }
+        }
+
+        FrameDrainOutcome {
+            latest,
+            disconnected,
+            title_changed,
+        }
+    }
+
+    fn send_input(
+        &mut self,
+        input_tx: &tokio::sync::mpsc::Sender<InputEvent>,
+        event: InputEvent,
+    ) -> bool {
+        match input_tx.try_send(event) {
+            Ok(()) => {
+                self.telemetry.input_events_sent += 1;
+                true
+            }
+            Err(_) => {
+                self.telemetry.input_events_dropped += 1;
+                false
+            }
+        }
+    }
+
+    fn record_frame_presented(&mut self, now: Instant) -> bool {
+        self.telemetry.frames_presented += 1;
+        self.fps_window_frames += 1;
+
+        let elapsed = now.duration_since(self.fps_window_start);
+        if elapsed >= Duration::from_secs(1) {
+            self.telemetry.last_fps = self.fps_window_frames as f32 / elapsed.as_secs_f32();
+            self.fps_window_frames = 0;
+            self.fps_window_start = now;
+        }
+
+        if now.duration_since(self.last_telemetry_log) >= TELEMETRY_LOG_INTERVAL {
+            self.last_telemetry_log = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn poll_connection_state(
+        &mut self,
+        status_rx: Option<&mut tokio::sync::watch::Receiver<ViewerConnectionState>>,
+    ) -> bool {
+        let Some(rx) = status_rx else {
+            return false;
+        };
+        let next = rx.borrow_and_update().clone();
+        if next != self.connection_state {
+            self.connection_state = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn current_title(&self) -> String {
+        format_window_title_with_state(
+            &self.base_title,
+            self.last_frame_size,
+            &self.connection_state,
+        )
+    }
+
+    fn log_telemetry_summary(&self, reason: &str) {
+        debug!(
+            reason,
+            frames_received = self.telemetry.frames_received,
+            frames_presented = self.telemetry.frames_presented,
+            frames_dropped_in_queue = self.telemetry.frames_dropped_in_queue,
+            surface_recoveries = self.telemetry.surface_recoveries,
+            input_events_sent = self.telemetry.input_events_sent,
+            input_events_dropped = self.telemetry.input_events_dropped,
+            last_fps = format_args!("{:.1}", self.telemetry.last_fps),
+            "Viewer telemetry summary"
+        );
+    }
+}
+
 /// Recovery policy for non-presentable `wgpu` surface acquisition outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SurfaceRecoveryAction {
@@ -478,6 +752,7 @@ struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
+    is_minimized: bool,
     render_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -510,6 +785,7 @@ impl GpuState {
         .context("Failed to create wgpu device for viewer window")?;
 
         let size = window.inner_size();
+        let is_minimized = size.width == 0 || size.height == 0;
         let width = size.width.max(1);
         let height = size.height.max(1);
 
@@ -541,7 +817,9 @@ impl GpuState {
         surface_config.present_mode = present_mode;
         surface_config.desired_maximum_frame_latency = 2;
         surface_config.alpha_mode = alpha_mode;
-        surface.configure(&device, &surface_config);
+        if !is_minimized {
+            surface.configure(&device, &surface_config);
+        }
 
         let shader_desc = WgpuRenderPipeline::validate_default_shader()
             .context("Built-in VIDEO_SURFACE_SHADER_WGSL validation failed")?;
@@ -630,6 +908,7 @@ impl GpuState {
             device,
             queue,
             surface_config,
+            is_minimized,
             render_pipeline,
             bind_group_layout,
             sampler,
@@ -639,14 +918,16 @@ impl GpuState {
 
     fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
+            self.is_minimized = true;
             return;
         }
+        self.is_minimized = false;
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface.configure(&self.device, &self.surface_config);
     }
 
-    fn upload_frame(&mut self, frame: &DecodedFrameSurface, base_title: &str) -> Result<()> {
+    fn upload_frame(&mut self, frame: &DecodedFrameSurface) -> Result<()> {
         if !matches!(frame.format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
             warn!(
                 format = ?frame.format,
@@ -695,10 +976,6 @@ impl GpuState {
                 height: frame.height,
                 format: frame.format,
             });
-            self.window.set_title(&format_window_title(
-                base_title,
-                Some((frame.width, frame.height)),
-            ));
         }
 
         if let Some(ref uploaded) = self.frame_texture {
@@ -718,9 +995,13 @@ impl GpuState {
         Ok(())
     }
 
-    fn render(&mut self) -> Result<()> {
-        if self.surface_config.width == 0 || self.surface_config.height == 0 {
-            return Ok(());
+    fn render(&mut self, state: &mut ViewerViewportState) -> Result<bool> {
+        if self.is_minimized
+            || !state.can_render()
+            || self.surface_config.width == 0
+            || self.surface_config.height == 0
+        {
+            return Ok(false);
         }
 
         let output = match self.surface.get_current_texture() {
@@ -728,12 +1009,20 @@ impl GpuState {
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             other => match classify_surface_recovery(&other) {
                 SurfaceRecoveryAction::ReconfigureAndRedraw => {
-                    self.surface.configure(&self.device, &self.surface_config);
-                    self.window.request_redraw();
-                    return Ok(());
+                    let live_size = self.window.inner_size();
+                    match state.handle_surface_lost_or_outdated(live_size.width, live_size.height) {
+                        SurfaceResizeAction::Minimized => {
+                            self.is_minimized = true;
+                        }
+                        SurfaceResizeAction::Reconfigure { width, height } => {
+                            self.resize(width, height);
+                            self.window.request_redraw();
+                        }
+                    }
+                    return Ok(false);
                 }
                 SurfaceRecoveryAction::Skip => {
-                    return Ok(());
+                    return Ok(false);
                 }
                 SurfaceRecoveryAction::Error => {
                     return Err(anyhow!(
@@ -789,7 +1078,7 @@ impl GpuState {
         self.queue.submit(std::iter::once(encoder.finish()));
         self.window.pre_present_notify();
         self.queue.present(output);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -798,11 +1087,10 @@ struct ViewerApp {
     frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
     input_tx: tokio::sync::mpsc::Sender<InputEvent>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
+    status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
     gpu: Option<GpuState>,
     pending_frame: Option<DecodedFrameSurface>,
-    last_frame_size: Option<(u32, u32)>,
-    last_pointer_pos: Option<(f64, f64)>,
-    modifiers: ModifiersState,
+    state: ViewerViewportState,
     disconnected: bool,
     fatal_error: Option<anyhow::Error>,
 }
@@ -813,29 +1101,29 @@ impl ViewerApp {
         event_loop.exit();
     }
 
+    fn sync_status_title(&mut self) {
+        if self.state.poll_connection_state(self.status_rx.as_mut())
+            && let Some(ref gpu) = self.gpu
+        {
+            gpu.window.set_title(&self.state.current_title());
+        }
+    }
+
     fn drain_latest_frame(&mut self) -> bool {
-        let mut latest: Option<DecodedFrameSurface> = None;
-        loop {
-            match self.frame_rx.try_recv() {
-                Ok(frame) => {
-                    latest = Some(frame);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.disconnected = true;
-                    break;
-                }
-            }
+        let outcome = self.state.drain_latest_frame(&mut self.frame_rx);
+        if outcome.disconnected {
+            self.disconnected = true;
         }
 
-        let Some(frame) = latest else {
+        let Some(frame) = outcome.latest else {
             return false;
         };
 
-        self.last_frame_size = Some((frame.width, frame.height));
-
         if let Some(ref mut gpu) = self.gpu {
-            if let Err(err) = gpu.upload_frame(&frame, &self.config.title) {
+            if outcome.title_changed {
+                gpu.window.set_title(&self.state.current_title());
+            }
+            if let Err(err) = gpu.upload_frame(&frame) {
                 warn!(error = %err, "Failed to upload decoded frame to viewer texture");
                 return false;
             }
@@ -853,10 +1141,12 @@ impl ApplicationHandler for ViewerApp {
             return;
         }
 
+        let _ = self.state.poll_connection_state(self.status_rx.as_mut());
+
         let initial_w = self.config.initial_width.max(MIN_VIEWER_WIDTH);
         let initial_h = self.config.initial_height.max(MIN_VIEWER_HEIGHT);
         let attrs = Window::default_attributes()
-            .with_title(format_window_title(&self.config.title, None))
+            .with_title(self.state.current_title())
             .with_inner_size(LogicalSize::new(initial_w, initial_h))
             .with_min_inner_size(LogicalSize::new(MIN_VIEWER_WIDTH, MIN_VIEWER_HEIGHT));
 
@@ -871,13 +1161,20 @@ impl ApplicationHandler for ViewerApp {
 
         match GpuState::new(Arc::clone(&window)) {
             Ok(mut gpu) => {
+                let inner_size = gpu.window.inner_size();
+                let _ = self
+                    .state
+                    .handle_resize(inner_size.width, inner_size.height);
                 if let Some(frame) = self.pending_frame.take() {
-                    self.last_frame_size = Some((frame.width, frame.height));
-                    if let Err(err) = gpu.upload_frame(&frame, &self.config.title) {
+                    self.state.last_frame_size = Some((frame.width, frame.height));
+                    gpu.window.set_title(&self.state.current_title());
+                    if let Err(err) = gpu.upload_frame(&frame) {
                         warn!(error = %err, "Failed to upload initial pending frame");
                     }
                 }
-                gpu.window.request_redraw();
+                if !gpu.is_minimized {
+                    gpu.window.request_redraw();
+                }
                 self.gpu = Some(gpu);
             }
             Err(err) => {
@@ -899,20 +1196,47 @@ impl ApplicationHandler for ViewerApp {
                 self.signal_shutdown_and_exit(event_loop);
             }
             WindowEvent::Resized(new_size) => {
-                if new_size.width == 0 || new_size.height == 0 {
-                    return;
-                }
-                if let Some(ref mut gpu) = self.gpu {
-                    gpu.resize(new_size.width, new_size.height);
-                    gpu.window.request_redraw();
+                match self.state.handle_resize(new_size.width, new_size.height) {
+                    SurfaceResizeAction::Minimized => {
+                        if let Some(ref mut gpu) = self.gpu {
+                            gpu.resize(0, 0);
+                        }
+                    }
+                    SurfaceResizeAction::Reconfigure { width, height } => {
+                        if let Some(ref mut gpu) = self.gpu {
+                            gpu.resize(width, height);
+                            gpu.window.request_redraw();
+                        }
+                    }
                 }
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(ref mut gpu) = self.gpu {
+                    let size = gpu.window.inner_size();
+                    match self
+                        .state
+                        .handle_scale_factor_changed(size.width, size.height)
+                    {
+                        SurfaceResizeAction::Minimized => {
+                            gpu.resize(0, 0);
+                        }
+                        SurfaceResizeAction::Reconfigure { width, height } => {
+                            gpu.resize(width, height);
+                            gpu.window.request_redraw();
+                        }
+                    }
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.state.handle_focus_change(focused);
+            }
             WindowEvent::ModifiersChanged(new_mods) => {
-                self.modifiers = new_mods.state();
+                self.state.handle_modifiers_changed(new_mods.state());
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let (Some(gpu), Some((frame_w, frame_h))) =
-                    (self.gpu.as_ref(), self.last_frame_size)
+                    (self.gpu.as_ref(), self.state.last_frame_size)
+                    && !gpu.is_minimized
                     && let Some((fx, fy)) = map_surface_point_to_frame(
                         position.x,
                         position.y,
@@ -922,36 +1246,41 @@ impl ApplicationHandler for ViewerApp {
                         frame_h,
                     )
                 {
-                    self.last_pointer_pos = Some((fx, fy));
-                    let _ = self.input_tx.try_send(InputEvent::MouseMove {
-                        monitor_id: 0,
-                        x: fx,
-                        y: fy,
-                        is_absolute: true,
-                    });
+                    self.state.last_pointer_pos = Some((fx, fy));
+                    self.state.send_input(
+                        &self.input_tx,
+                        InputEvent::MouseMove {
+                            monitor_id: 0,
+                            x: fx,
+                            y: fy,
+                            is_absolute: true,
+                        },
+                    );
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let (x, y) = self.last_pointer_pos.unwrap_or((0.0, 0.0));
-                let _ = self.input_tx.try_send(InputEvent::MouseButton {
-                    button: map_winit_mouse_button(button),
-                    state: map_winit_element_state(state),
-                    x,
-                    y,
-                });
+                let (x, y) = self.state.last_pointer_pos.unwrap_or((0.0, 0.0));
+                self.state.send_input(
+                    &self.input_tx,
+                    InputEvent::MouseButton {
+                        button: map_winit_mouse_button(button),
+                        state: map_winit_element_state(state),
+                        x,
+                        y,
+                    },
+                );
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(ev) = map_winit_mouse_wheel(delta) {
-                    let _ = self.input_tx.try_send(ev);
+                    self.state.send_input(&self.input_tx, ev);
                 }
             }
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
-                if is_viewer_exit_chord(
+                if self.state.is_exit_chord(
                     key_event.physical_key,
                     &key_event.logical_key,
-                    self.modifiers,
                     key_event.state,
                 ) {
                     debug!("Viewer window exit shortcut triggered");
@@ -960,23 +1289,32 @@ impl ApplicationHandler for ViewerApp {
                     key_event.physical_key,
                     &key_event.logical_key,
                     key_event.state,
-                    self.modifiers,
+                    self.state.modifiers,
                 ) {
-                    let _ = self.input_tx.try_send(ev);
+                    self.state.send_input(&self.input_tx, ev);
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.sync_status_title();
                 let _ = self.drain_latest_frame();
                 if self.disconnected {
                     debug!("Viewer frame channel disconnected; closing window");
                     self.signal_shutdown_and_exit(event_loop);
                     return;
                 }
-                if let Some(ref mut gpu) = self.gpu
-                    && let Err(err) = gpu.render()
-                {
-                    self.fatal_error = Some(err);
-                    self.signal_shutdown_and_exit(event_loop);
+                if let Some(ref mut gpu) = self.gpu {
+                    match gpu.render(&mut self.state) {
+                        Ok(true) => {
+                            if self.state.record_frame_presented(Instant::now()) {
+                                self.state.log_telemetry_summary("periodic");
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.fatal_error = Some(err);
+                            self.signal_shutdown_and_exit(event_loop);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -984,13 +1322,17 @@ impl ApplicationHandler for ViewerApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_status_title();
         let got_frame = self.drain_latest_frame();
         if self.disconnected {
             debug!("Viewer frame channel disconnected; closing window");
             self.signal_shutdown_and_exit(event_loop);
             return;
         }
-        if got_frame && let Some(ref gpu) = self.gpu {
+        if got_frame
+            && !self.state.is_minimized
+            && let Some(ref gpu) = self.gpu
+        {
             gpu.window.request_redraw();
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL));
@@ -1005,19 +1347,36 @@ pub fn run_viewer_window(
     input_tx: tokio::sync::mpsc::Sender<InputEvent>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
+    run_viewer_window_with_status(config, frame_rx, input_tx, shutdown_tx, None)
+}
+
+/// Runs the bare `wgpu` + `winit` viewer window on the calling thread with optional live
+/// [`ViewerConnectionState`] title updates until the user closes it, presses
+/// `Ctrl+Alt+Shift+Q`, or `frame_rx` disconnects.
+pub fn run_viewer_window_with_status(
+    config: ViewerWindowConfig,
+    frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+    input_tx: tokio::sync::mpsc::Sender<InputEvent>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
+) -> Result<()> {
     let event_loop = EventLoop::new().context("Failed to create winit event loop")?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL));
 
+    let base_title = config.title.clone();
+    let initial_surface_size = (
+        config.initial_width.max(MIN_VIEWER_WIDTH),
+        config.initial_height.max(MIN_VIEWER_HEIGHT),
+    );
     let mut app = ViewerApp {
         config,
         frame_rx,
         input_tx,
         shutdown_tx: shutdown_tx.clone(),
+        status_rx,
         gpu: None,
         pending_frame: None,
-        last_frame_size: None,
-        last_pointer_pos: None,
-        modifiers: ModifiersState::empty(),
+        state: ViewerViewportState::new(base_title, initial_surface_size),
         disconnected: false,
         fatal_error: None,
     };
@@ -1025,6 +1384,7 @@ pub fn run_viewer_window(
     let run_result = event_loop
         .run_app(&mut app)
         .context("winit event loop exited with error");
+    app.state.log_telemetry_summary("exit");
     let _ = shutdown_tx.send(true);
 
     if let Some(err) = app.fatal_error {
@@ -1439,5 +1799,182 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn test_format_window_title_with_connection_states() {
+        assert_eq!(
+            format_window_title_with_state(
+                "Perigee - example.com",
+                None,
+                &ViewerConnectionState::Connected,
+            ),
+            "Perigee - example.com"
+        );
+        assert_eq!(
+            format_window_title_with_state(
+                "Perigee - example.com",
+                Some((1920, 1080)),
+                &ViewerConnectionState::Connected,
+            ),
+            "Perigee - example.com (1920x1080)"
+        );
+
+        assert_eq!(
+            format_window_title_with_state(
+                "Perigee - example.com",
+                None,
+                &ViewerConnectionState::Reconnecting { attempt: 2 },
+            ),
+            "Perigee - example.com [Reconnecting #2]"
+        );
+        assert_eq!(
+            format_window_title_with_state(
+                "Perigee - example.com",
+                Some((1920, 1080)),
+                &ViewerConnectionState::Reconnecting { attempt: 2 },
+            ),
+            "Perigee - example.com (1920x1080) [Reconnecting #2]"
+        );
+
+        assert_eq!(
+            format_window_title_with_state(
+                "Perigee - example.com",
+                None,
+                &ViewerConnectionState::Disconnected {
+                    reason: "host closed".to_string(),
+                },
+            ),
+            "Perigee - example.com [Disconnected]"
+        );
+        assert_eq!(
+            format_window_title_with_state(
+                "Perigee - example.com",
+                Some((1920, 1080)),
+                &ViewerConnectionState::Disconnected {
+                    reason: "host closed".to_string(),
+                },
+            ),
+            "Perigee - example.com (1920x1080) [Disconnected]"
+        );
+    }
+
+    #[test]
+    fn test_viewer_state_minimize_scale_focus_and_telemetry() {
+        let mut state = ViewerViewportState::new("Perigee - example.com".to_string(), (1280, 720));
+        assert!(state.can_render());
+        assert!(!state.is_minimized);
+
+        // Zero-size resize marks minimized and skips rendering.
+        assert_eq!(state.handle_resize(0, 720), SurfaceResizeAction::Minimized);
+        assert!(state.is_minimized);
+        assert!(!state.can_render());
+        assert_eq!(state.handle_resize(1280, 0), SurfaceResizeAction::Minimized);
+        assert!(state.is_minimized);
+        assert!(!state.can_render());
+
+        // Non-zero resize restores rendering.
+        assert_eq!(
+            state.handle_resize(1600, 900),
+            SurfaceResizeAction::Reconfigure {
+                width: 1600,
+                height: 900,
+            }
+        );
+        assert!(!state.is_minimized);
+        assert!(state.can_render());
+
+        // Scale-factor change syncs physical size and reconfigures.
+        assert_eq!(
+            state.handle_scale_factor_changed(2560, 1440),
+            SurfaceResizeAction::Reconfigure {
+                width: 2560,
+                height: 1440,
+            }
+        );
+        assert_eq!(state.surface_size, (2560, 1440));
+        assert!(state.can_render());
+
+        // Lost/Outdated recovery increments telemetry and syncs live physical size.
+        assert_eq!(
+            state.handle_surface_lost_or_outdated(1920, 1080),
+            SurfaceResizeAction::Reconfigure {
+                width: 1920,
+                height: 1080,
+            }
+        );
+        assert_eq!(state.telemetry.surface_recoveries, 1);
+        assert_eq!(state.surface_size, (1920, 1080));
+
+        // Focus loss clears active Ctrl+Alt+Shift modifiers so subsequent Q is not exit chord.
+        let exit_mods = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+        state.handle_modifiers_changed(exit_mods);
+        assert!(state.is_exit_chord(
+            PhysicalKey::Code(KeyCode::KeyQ),
+            &Key::Character("Q".into()),
+            ElementState::Pressed,
+        ));
+        state.handle_focus_change(false);
+        assert_eq!(state.modifiers, ModifiersState::empty());
+        assert!(!state.is_exit_chord(
+            PhysicalKey::Code(KeyCode::KeyQ),
+            &Key::Character("Q".into()),
+            ElementState::Pressed,
+        ));
+
+        // Draining 3 queued frames counts 3 received and 2 dropped in queue.
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<DecodedFrameSurface>(8);
+        for frame_index in 1..=3u64 {
+            frame_tx
+                .try_send(DecodedFrameSurface {
+                    frame_index,
+                    width: 640,
+                    height: 360,
+                    format: PixelFormat::Rgba8,
+                    data: vec![0u8; 640 * 360 * 4],
+                    timestamp_us: frame_index * 16_666,
+                })
+                .expect("queue frame");
+        }
+        let outcome = state.drain_latest_frame(&mut frame_rx);
+        assert!(!outcome.disconnected);
+        assert!(outcome.title_changed);
+        assert_eq!(outcome.latest.expect("latest frame").frame_index, 3);
+        assert_eq!(state.telemetry.frames_received, 3);
+        assert_eq!(state.telemetry.frames_dropped_in_queue, 2);
+        assert_eq!(state.current_title(), "Perigee - example.com (640x360)");
+
+        // Connection status watch updates title cleanly.
+        let (status_tx, mut status_rx) =
+            tokio::sync::watch::channel(ViewerConnectionState::Connected);
+        assert!(!state.poll_connection_state(Some(&mut status_rx)));
+        status_tx
+            .send(ViewerConnectionState::Reconnecting { attempt: 2 })
+            .expect("send reconnecting");
+        assert!(state.poll_connection_state(Some(&mut status_rx)));
+        assert_eq!(
+            state.current_title(),
+            "Perigee - example.com (640x360) [Reconnecting #2]"
+        );
+
+        // Full input_tx accounts for sent vs dropped input events.
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<InputEvent>(1);
+        let sample_event = InputEvent::MouseMove {
+            monitor_id: 0,
+            x: 10.0,
+            y: 20.0,
+            is_absolute: true,
+        };
+        assert!(state.send_input(&input_tx, sample_event.clone()));
+        assert!(!state.send_input(&input_tx, sample_event));
+        assert_eq!(state.telemetry.input_events_sent, 1);
+        assert_eq!(state.telemetry.input_events_dropped, 1);
+
+        // Frame presentation updates rolling FPS after 1s window.
+        let start = state.fps_window_start;
+        assert!(!state.record_frame_presented(start + Duration::from_millis(500)));
+        assert!(!state.record_frame_presented(start + Duration::from_secs(1)));
+        assert_eq!(state.telemetry.frames_presented, 2);
+        assert!((state.telemetry.last_fps - 2.0).abs() < 0.01);
     }
 }

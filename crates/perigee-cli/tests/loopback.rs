@@ -695,7 +695,56 @@ async fn test_real_host_restart_auto_reconnect_resumes_video() {
     .expect("session1 disconnect timed out");
     assert!(session1.bridge.tasks_finished());
 
-    // 4. Start a second host instance bound to the exact same SocketAddr with the same NodeIdentity.
+    // 4. Start connect_with_reconnect_using while addr is still unbound/down and wait for
+    // attempt >= 2 to prove attempt 1 failed and backoff retried across real host downtime.
+    let mut reconnect_opts = opts;
+    reconnect_opts.handshake_timeout = Duration::from_millis(250);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let (status_tx, mut status_rx) = watch::channel(SessionState::Terminated {
+        reason: terminated_reason.clone(),
+    });
+    let policy = ReconnectPolicy {
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(150),
+        max_attempts: Some(15),
+    };
+    let reconnect_reason = terminated_reason.clone();
+    let reconnect_task = tokio::spawn(async move {
+        connect_with_reconnect_using(
+            reconnect_opts,
+            policy,
+            reconnect_reason,
+            cancel_rx,
+            Some(&status_tx),
+            || Arc::new(VirtualChannelManager::new_in_memory()),
+        )
+        .await
+    });
+
+    let max_reconnect_attempt = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut max_attempt = 0u32;
+        loop {
+            if let SessionState::Reconnecting { attempt, .. } =
+                status_rx.borrow_and_update().clone()
+            {
+                max_attempt = max_attempt.max(attempt);
+                if max_attempt >= 2 {
+                    return max_attempt;
+                }
+            }
+            if status_rx.changed().await.is_err() {
+                return max_attempt;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for reconnect attempt >= 2 while host port was unbound");
+    assert!(
+        max_reconnect_attempt >= 2,
+        "expected SessionState::Reconnecting attempt >= 2 while host was down, got {max_reconnect_attempt}"
+    );
+
+    // 5. Bind and spawn the second host instance on the exact same SocketAddr with the same NodeIdentity.
     let host_opts_2 = HostOptions {
         bind_addr: addr,
         config_dir: Some(config_dir.clone()),
@@ -718,56 +767,11 @@ async fn test_real_host_restart_auto_reconnect_resumes_video() {
         .await
     });
 
-    // 5. Reconnect using connect_with_reconnect_using and assert Reconnecting -> Active + resumed video.
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let (status_tx, mut status_rx) = watch::channel(SessionState::Terminated {
-        reason: terminated_reason.clone(),
-    });
-    let status_observer = tokio::spawn(async move {
-        let mut saw_reconnecting = false;
-        loop {
-            if matches!(
-                *status_rx.borrow_and_update(),
-                SessionState::Reconnecting { .. }
-            ) {
-                saw_reconnecting = true;
-            }
-            if status_rx.changed().await.is_err() {
-                break;
-            }
-        }
-        saw_reconnecting
-    });
-
-    let policy = ReconnectPolicy {
-        initial_backoff: Duration::from_millis(50),
-        max_backoff: Duration::from_millis(200),
-        max_attempts: Some(10),
-    };
-    let mut session2 = tokio::time::timeout(
-        Duration::from_secs(5),
-        connect_with_reconnect_using(
-            opts,
-            policy,
-            terminated_reason,
-            cancel_rx,
-            Some(&status_tx),
-            || Arc::new(VirtualChannelManager::new_in_memory()),
-        ),
-    )
-    .await
-    .expect("reconnect timed out")
-    .expect("reconnect should succeed after host restart");
-
-    drop(status_tx);
-    let saw_reconnecting = tokio::time::timeout(Duration::from_secs(5), status_observer)
+    let mut session2 = tokio::time::timeout(Duration::from_secs(10), reconnect_task)
         .await
-        .expect("status observer timed out")
-        .expect("status observer panicked");
-    assert!(
-        saw_reconnecting,
-        "expected SessionState::Reconnecting to be observed on status_tx"
-    );
+        .expect("reconnect timed out")
+        .expect("reconnect task panicked")
+        .expect("reconnect should succeed after host restart");
     assert_eq!(session2.state(), SessionState::Active);
     assert_eq!(session2.peer_node_key(), Some(host_key));
 
