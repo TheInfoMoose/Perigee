@@ -18,7 +18,7 @@ created_at = "2026-12-20T20:51:30Z"
 [[items.tasks]]
 id = "TASK-0202"
 title = "Migrate simply-transfer-snapshots → crates/perigee-snapshots and simply-transfer-link → crates/perigee-link, delete vendor/ST_Rust_Age/ (incl. unused simply-transfer-crypto), rewire perigee-net, and drop ST_Rust_Age ties from Cargo.toml, Cargo.lock, deny.toml, .gitignore, and skills"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-21T01:30:02Z"
 
