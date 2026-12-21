@@ -39,6 +39,6 @@ created_at = "2026-12-21T01:30:02Z"
 [[items.tasks]]
 id = "TASK-0206"
 title = "Fix Phase 14 shared perigee-common (ProfileStore save/upsert friendly_name uniqueness & trimming, import_json favorite_ids preservation & ImportParse variant) and perigee-client (connect_mtls bounded by handshake_timeout, mid-handshake cancel bridge.disconnect) defects (BUG-0090, BUG-0091, BUG-0093, BUG-0095)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-21T01:30:02Z"
