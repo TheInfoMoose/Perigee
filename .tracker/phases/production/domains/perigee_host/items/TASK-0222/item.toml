@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0222"
 type = "task"
 title = "Fix Windows HostTool::Snapshot encode_ppm arity (BUG-0104), DxgiFrameGuard E0502 borrow conflict (BUG-0106), and non-live virtual_desktop_bounds() GetSystemMetrics leak (BUG-0107)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-27T20:49:26Z"
-updated_at = "2026-12-27T20:49:26Z"
+updated_at = "2026-12-27T22:49:47Z"
 source_ref = "STEP 17BA"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0222@2026-12-27T22:44:15Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-27"
+commit = "76f2aa3"
+summary = "STEP 17BA: Fix Windows `HostTool::Snapshot` `encode_ppm` arity, `DxgiFrameGuard` `E0502` borrow conflict, and non-live `virtual_desktop_bounds()` `GetSystemMetrics` leak (phased check PASS)"
