@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0216"
 type = "task"
 title = "Replace WindowsDxgiCapturer stand-in with real DXGI Desktop Duplication (IDXGIOutput1::DuplicateOutput, D3D11 staging copy, multi-adapter/multi-output enumeration, DXGI_ERROR_ACCESS_LOST recovery, connect_live, pure-Rust pitch-copy & monitor-list helpers) (FEAT-0010; Carbon escalation candidate)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-27T15:12:36Z"
-updated_at = "2026-12-27T15:12:36Z"
+updated_at = "2026-12-27T15:39:14Z"
 source_ref = "STEP 17B"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0216@2026-12-27T15:33:51Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-27"
+commit = "f16d736"
+summary = "STEP 17B: Implement real Windows DXGI Desktop Duplication capture (`WindowsDxgiCapturer`) (phased check PASS)"
