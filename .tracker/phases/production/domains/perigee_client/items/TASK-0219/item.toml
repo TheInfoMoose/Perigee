@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0219"
 type = "task"
 title = "Implement Windows MediaFoundationVideoDecoder + nv12_to_bgra8 (decode_mf.rs, HW/SW MFT AV1 + H.264), generalize Linux GstreamerVideoDecoder for AV1 + H.264 (vah264dec/openh264dec/avdec_h264), update ClientVideoDecoder + ClientHello codec advertisement, and sync .rocket/components/perigee_client.toml (FEAT-0010; Carbon escalation candidate)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_client"
 created_at = "2026-12-27T15:12:36Z"
-updated_at = "2026-12-27T15:12:36Z"
+updated_at = "2026-12-27T16:12:31Z"
 source_ref = "STEP 17E"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 19
 iteration_count = 1
+last_timer_session = "TASK-0219@2026-12-27T15:52:45Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-27"
+commit = "6dacbd1"
+summary = "STEP 17E: Implement Windows Media Foundation decoder (`decode_mf.rs`), Linux GStreamer H.264 decoder, and client codec capability advertisement (phased check PASS)"
