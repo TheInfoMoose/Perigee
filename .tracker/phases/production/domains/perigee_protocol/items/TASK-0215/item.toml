@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0215"
 type = "task"
 title = "Enable Windows Media Foundation/COM/Variant/WindowsAndMessaging features in root Cargo.toml, add Windows windows dep to perigee-client/Cargo.toml + offline Cargo.lock sync, and add negotiate_video_codec in perigee-protocol (FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_protocol"
 created_at = "2026-12-27T15:12:36Z"
-updated_at = "2026-12-27T15:12:36Z"
+updated_at = "2026-12-27T15:33:51Z"
 source_ref = "STEP 17A"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 2
 iteration_count = 1
+last_timer_session = "TASK-0215@2026-12-27T15:31:25Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-27"
+commit = "8396023"
+summary = "STEP 17A: Enable Windows Media Foundation/Win32 Cargo features, wire `perigee-client` `windows` dependency, and add `negotiate_video_codec` in `perigee-protocol` (phased check PASS)"

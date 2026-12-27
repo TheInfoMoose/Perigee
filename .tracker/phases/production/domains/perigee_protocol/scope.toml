@@ -24,6 +24,6 @@ created_at = "2026-12-03T02:44:02Z"
 [[items.tasks]]
 id = "TASK-0215"
 title = "Enable Windows Media Foundation/COM/Variant/WindowsAndMessaging features in root Cargo.toml, add Windows windows dep to perigee-client/Cargo.toml + offline Cargo.lock sync, and add negotiate_video_codec in perigee-protocol (FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-27T15:12:36Z"
