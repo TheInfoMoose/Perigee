@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use perigee_cli::{ClientPairArgs, ConnectArgs, client_auth_for, run_client_pair};
+#[cfg(target_os = "linux")]
+use perigee_client::{ClientVideoDecoder, SessionConfig, VideoDecoder};
 use perigee_client::{
     ClipboardChannelHandler, ClipboardImage, ConnectOptions, MemoryClipboardHandle,
     ReconnectPolicy, SessionState, VirtualChannelManager, connect_with_channel_manager,
@@ -18,6 +20,10 @@ use perigee_net::{
     ClientAuth, IDENTITY_FILE_NAME, NODE_KEY_LEN, NodeIdentity, PairingWindow,
     TRUSTED_CLIENTS_FILE_NAME, TrustedKeys,
 };
+#[cfg(target_os = "linux")]
+use perigee_net::{QuicClientTransport, QuicTransportConfig};
+#[cfg(target_os = "linux")]
+use perigee_protocol::{HandshakeMessage, VideoCodec, WireMessage};
 use perigee_protocol::{InputEvent, PixelFormat};
 use tokio::sync::{oneshot, watch};
 
@@ -813,6 +819,282 @@ async fn test_real_host_restart_auto_reconnect_resumes_video() {
         .expect("second run_host task panicked");
     assert!(host2_result.is_ok());
     assert_eq!(daemon2.active_session_count().await, 0);
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_host_and_client_h264_roundtrip() {
+    let config_dir =
+        std::env::temp_dir().join(format!("perigee-loopback-h264-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config_dir);
+    let client = Arc::new(NodeIdentity::generate().expect("client identity"));
+    TrustedKeys::load(config_dir.join(TRUSTED_CLIENTS_FILE_NAME))
+        .expect("load trust file")
+        .add(client.public_key(), "loopback-h264-client")
+        .expect("trust the loopback client");
+
+    let host_opts = HostOptions {
+        bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+        config_dir: Some(config_dir.clone()),
+        media: MediaMode::StandIn,
+        codec: HostCodec::H264,
+        ..Default::default()
+    };
+    let (daemon, listener) = bind_host(&host_opts).expect("bind_host should succeed");
+    let addr = listener
+        .local_addr()
+        .expect("listener.local_addr should succeed");
+    let host_key = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))
+        .expect("host identity")
+        .public_key();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_for_host = daemon.clone();
+    let host_task = tokio::spawn(async move {
+        run_host(daemon_for_host, listener, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let mut connect_opts = trusted_options(&addr, &client, host_key);
+    connect_opts.session = SessionConfig {
+        host_address: addr.to_string(),
+        preferred_video_codec: VideoCodec::H264,
+        ..Default::default()
+    };
+
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_with_channel_manager(
+            connect_opts,
+            Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect should succeed");
+
+    assert_eq!(session.state(), SessionState::Active);
+
+    let mut video_rx = session
+        .take_video_rx()
+        .expect("video_rx should be available");
+
+    for frame_num in 1..=2 {
+        let frame = tokio::time::timeout(Duration::from_secs(10), video_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for decoded H.264 frame {frame_num}"))
+            .unwrap_or_else(|| {
+                panic!("video_rx closed before yielding decoded H.264 frame {frame_num}")
+            });
+        frame
+            .validate()
+            .unwrap_or_else(|e| panic!("decoded H.264 frame {frame_num} invalid: {e}"));
+        assert_eq!(frame.format, PixelFormat::Rgba8);
+        assert!(frame.width > 0);
+        assert!(frame.height > 0);
+        assert_eq!(frame.data.len(), (frame.width * frame.height * 4) as usize);
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), session.disconnect("h264 test done"))
+        .await
+        .expect("session.disconnect timed out");
+    assert!(session.bridge.tasks_finished());
+
+    let _ = shutdown_tx.send(());
+    let host_result = tokio::time::timeout(Duration::from_secs(5), host_task)
+        .await
+        .expect("run_host timed out on shutdown")
+        .expect("run_host task panicked");
+    assert!(host_result.is_ok());
+    assert_eq!(daemon.active_session_count().await, 0);
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_host_av1_negotiates_h264_fallback_and_rejects_disjoint_client() {
+    let config_dir =
+        std::env::temp_dir().join(format!("perigee-loopback-negotiate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config_dir);
+    let client = Arc::new(NodeIdentity::generate().expect("client identity"));
+    TrustedKeys::load(config_dir.join(TRUSTED_CLIENTS_FILE_NAME))
+        .expect("load trust file")
+        .add(client.public_key(), "loopback-negotiate-client")
+        .expect("trust the loopback client");
+
+    let host_opts = HostOptions {
+        bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+        config_dir: Some(config_dir.clone()),
+        media: MediaMode::StandIn,
+        codec: HostCodec::Av1,
+        ..Default::default()
+    };
+    let (daemon, listener) = bind_host(&host_opts).expect("bind_host should succeed");
+    let addr = listener
+        .local_addr()
+        .expect("listener.local_addr should succeed");
+    let host_key = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))
+        .expect("host identity")
+        .public_key();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_for_host = daemon.clone();
+    let host_task = tokio::spawn(async move {
+        run_host(daemon_for_host, listener, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let auth = ClientAuth {
+        identity: client.clone(),
+        host_key,
+    };
+    let transport = QuicClientTransport::new(QuicTransportConfig::default());
+
+    // 1. H.264-only client negotiates down from HostCodec::Av1 to H.264 and decodes a valid Rgba8 frame.
+    let conn_h264 = tokio::time::timeout(
+        Duration::from_secs(5),
+        transport.connect_mtls(addr, auth.clone()),
+    )
+    .await
+    .expect("H.264 fallback connect_mtls timed out")
+    .expect("H.264 fallback connect_mtls should succeed");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        conn_h264.send_uni_message(&WireMessage::Handshake(HandshakeMessage::ClientHello {
+            protocol_version: 1,
+            client_id: String::from("testuser-h264-only"),
+            client_name: String::from("testuser-h264-client"),
+            supported_codecs: vec![VideoCodec::H264],
+        })),
+    )
+    .await
+    .expect("sending H.264-only ClientHello timed out")
+    .expect("sending H.264-only ClientHello should succeed");
+
+    let auth_resp = tokio::time::timeout(Duration::from_secs(5), conn_h264.recv_uni_message())
+        .await
+        .expect("receiving H.264 fallback AuthResponse timed out")
+        .expect("receiving H.264 fallback AuthResponse should succeed");
+    match auth_resp {
+        WireMessage::Handshake(HandshakeMessage::AuthResponse { success, .. }) => {
+            assert!(
+                success,
+                "expected AuthResponse success=true for [H264] client"
+            );
+        }
+        other => panic!("expected AuthResponse for [H264] client, got {other:?}"),
+    }
+
+    let video_frame = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = conn_h264
+                .recv_uni_message()
+                .await
+                .expect("receiving stream message during H.264 fallback should succeed");
+            if let WireMessage::Video(frame) = msg {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for negotiated H.264 VideoFrameMessage");
+
+    assert_eq!(video_frame.codec, VideoCodec::H264);
+
+    let mut decoder = ClientVideoDecoder::new();
+    let decoded = decoder
+        .decode(&video_frame)
+        .expect("ClientVideoDecoder should decode negotiated H.264 frame");
+    decoded
+        .validate()
+        .expect("decoded negotiated H.264 surface must be valid");
+    assert_eq!(decoded.format, PixelFormat::Rgba8);
+    assert!(decoded.width > 0);
+    assert!(decoded.height > 0);
+    assert_eq!(
+        decoded.data.len(),
+        (decoded.width * decoded.height * 4) as usize
+    );
+
+    conn_h264
+        .connection
+        .close(0u32.into(), b"h264 fallback verified");
+    drop(conn_h264);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.active_session_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for H.264 fallback session to drain");
+
+    // 2. Disjoint [H265] client is rejected cleanly with AuthResponse { success: false }.
+    let conn_h265 =
+        tokio::time::timeout(Duration::from_secs(5), transport.connect_mtls(addr, auth))
+            .await
+            .expect("disjoint codec connect_mtls timed out")
+            .expect("disjoint codec connect_mtls should succeed");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        conn_h265.send_uni_message(&WireMessage::Handshake(HandshakeMessage::ClientHello {
+            protocol_version: 1,
+            client_id: String::from("testuser-h265-only"),
+            client_name: String::from("testuser-h265-client"),
+            supported_codecs: vec![VideoCodec::H265],
+        })),
+    )
+    .await
+    .expect("sending H.265-only ClientHello timed out")
+    .expect("sending H.265-only ClientHello should succeed");
+
+    let reject_resp = tokio::time::timeout(Duration::from_secs(5), conn_h265.recv_uni_message())
+        .await
+        .expect("receiving disjoint-codec AuthResponse timed out")
+        .expect("receiving disjoint-codec AuthResponse should succeed");
+    match reject_resp {
+        WireMessage::Handshake(HandshakeMessage::AuthResponse {
+            success,
+            session_token,
+            error_message,
+        }) => {
+            assert!(
+                !success,
+                "expected AuthResponse success=false for disjoint [H265] client"
+            );
+            assert!(
+                session_token.is_none(),
+                "rejected AuthResponse must not issue a session_token"
+            );
+            assert!(
+                error_message.is_some(),
+                "rejected AuthResponse must include an error_message"
+            );
+        }
+        other => panic!("expected AuthResponse rejection for [H265] client, got {other:?}"),
+    }
+
+    conn_h265
+        .connection
+        .close(0u32.into(), b"disjoint codec rejection verified");
+    drop(conn_h265);
+
+    let _ = shutdown_tx.send(());
+    let host_result = tokio::time::timeout(Duration::from_secs(5), host_task)
+        .await
+        .expect("run_host timed out on shutdown")
+        .expect("run_host task panicked");
+    assert!(host_result.is_ok());
+    assert_eq!(daemon.active_session_count().await, 0);
 
     let _ = std::fs::remove_dir_all(&config_dir);
 }

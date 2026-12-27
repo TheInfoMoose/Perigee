@@ -64,7 +64,7 @@ Host options:
   --name <NODE>          Host node identifier (default: perigee-host-node)
   --config-dir <DIR>     Directory holding identity.key and trusted_clients
   --media <MODE>         standin (default), live or follow-seat (see perigee-host --help)
-  --codec <CODEC>        av1 (default for live/follow-seat) or raw (standin only; see perigee-host --help)
+  --codec <CODEC>        av1 (default for live/follow-seat), h264, or raw (standin only; see perigee-host --help)
 
 General options:
   -h, --help             Print this help text and exit
