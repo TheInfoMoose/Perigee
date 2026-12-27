@@ -113,7 +113,7 @@ created_at = "2026-12-27T15:12:36Z"
 [[items.tasks]]
 id = "TASK-0217"
 title = "Complete WindowsSendInputInjector with virtual-desktop 0..=65535 multi-monitor pointer normalization (set_output_layout, GetSystemMetrics fallback, normalized 0.0..=1.0 + pixel coords) and full Linux evdev→Win32 Set-1 + EXTENDEDKEY keyboard translation (FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-27T15:12:36Z"
 
