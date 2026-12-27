@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0111"
+type = "bug"
+title = "DXGI capture_live_frame ignores tex_desc.Format (hardcodes 4-bpp Bgra8) and drops cached frame on transient recovery failure"
+status = "pending"
+severity = "medium"
+scope_ref = "perigee_host"
+created_at = "2026-12-27T17:42:44Z"
+updated_at = "2026-12-27T17:43:11Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

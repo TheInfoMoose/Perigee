@@ -20,6 +20,20 @@ status = "pending"
 severity = "low"
 created_at = "2026-12-21T04:17:58Z"
 
+[[items.bugs]]
+id = "BUG-0111"
+title = "DXGI capture_live_frame ignores tex_desc.Format (hardcodes 4-bpp Bgra8) and drops cached frame on transient recovery failure"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-27T17:42:44Z"
+
+[[items.bugs]]
+id = "BUG-0112"
+title = "Off-by-one periodic keyframe check forces early keyframe/pipeline rebuild on frame keyframe_interval (frame 60 instead of 61)"
+status = "pending"
+severity = "low"
+created_at = "2026-12-27T17:42:45Z"
+
 [[items.tasks]]
 id = "TASK-0188"
 title = "Proxy host clipboard read/write through per-seat capture-worker/capture-broker under MediaMode::FollowSeat (FEAT-0006)"

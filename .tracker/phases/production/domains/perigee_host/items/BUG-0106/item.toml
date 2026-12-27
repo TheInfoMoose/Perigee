@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0106"
+type = "bug"
+title = "Windows compile error (E0502): DxgiFrameGuard borrows &session.duplication across mutable session.ensure_staging_texture and last_frame writes"
+status = "pending"
+severity = "critical"
+scope_ref = "perigee_host"
+created_at = "2026-12-27T17:42:39Z"
+updated_at = "2026-12-27T17:43:03Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

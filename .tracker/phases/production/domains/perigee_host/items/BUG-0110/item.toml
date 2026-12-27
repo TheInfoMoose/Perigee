@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0110"
+type = "bug"
+title = "Media Foundation activate_and_configure leaks MFT on error (missing ShutdownObject) and encoder_mf fabricates is_keyframe via OR with need_keyframe"
+status = "pending"
+severity = "medium"
+scope_ref = "perigee_host"
+created_at = "2026-12-27T17:42:44Z"
+updated_at = "2026-12-27T17:43:11Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

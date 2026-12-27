@@ -84,7 +84,7 @@ external_id = "FEAT-0012"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_host"
-title = "Completed 36 implementation steps"
+title = "Completed 40 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -125,6 +125,41 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0098"
 title = "macOS CI build fails: objc2_metal::MTLPixelFormat and objc2_quartz_core::CAMetalLayer features missing in root Cargo.toml"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0104"
+title = "Windows compile error (E0061): HostTool::Snapshot passes 1 arg &frame to 5-arg crate::encode_ppm"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0105"
+title = "Windows compile error (E0508): moving ManuallyDrop fields out of non-Copy [MFT_OUTPUT_DATA_BUFFER; 1] in encoder_mf.rs and decode_mf.rs"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0106"
+title = "Windows compile error (E0502): DxgiFrameGuard borrows &session.duplication across mutable session.ensure_staging_texture and last_frame writes"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0107"
+title = "Windows unit test fails on non-1920x1080 desktops: virtual_desktop_bounds queries live GetSystemMetrics when live_injection_enabled is false"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0108"
+title = "Media Foundation async MFTs unlocked but driven synchronously without IMFMediaEventGenerator in encoder_mf.rs and decode_mf.rs"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0109"
+title = "Media Foundation MF_E_TRANSFORM_NEED_MORE_INPUT bails and drops active MFT (*active = None), breaking buffered MFTs in encoder_mf.rs and decode_mf.rs"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0110"
+title = "Media Foundation activate_and_configure leaks MFT on error (missing ShutdownObject) and encoder_mf fabricates is_keyframe via OR with need_keyframe"
 status = "pending"
 
 [[external_tasks]]
