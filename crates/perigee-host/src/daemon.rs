@@ -667,7 +667,7 @@ impl HostSessionEngine {
                     tokio::task::spawn_blocking(move || {
                         let started = Instant::now();
                         let mut encoder = encoder.blocking_lock();
-                        let encoded = encoder.encode(&captured_frame, need_keyframe);
+                        let encoded = encoder.encode_optional(&captured_frame, need_keyframe);
                         (encoded, started.elapsed())
                     })
                 };
@@ -684,7 +684,7 @@ impl HostSessionEngine {
                     _ = stop_rx.changed() => break,
                 };
                 match encoded {
-                    Ok(video_msg) => {
+                    Ok(Some(video_msg)) => {
                         if let Some(sink) = &screen_sink
                             && (video_msg.width, video_msg.height) != sent_size
                         {
@@ -725,6 +725,14 @@ impl HostSessionEngine {
                                 break;
                             }
                         }
+                    }
+                    Ok(None) => {
+                        debug!(
+                            session_id = %session_id,
+                            capture_ms = capture_time.as_millis() as u64,
+                            encode_ms = encode_time.as_millis() as u64,
+                            "Video encoder buffered input frame; awaiting more input"
+                        );
                     }
                     Err(e) => {
                         error!(error = %e, "Video frame encoding failed");
@@ -3332,5 +3340,95 @@ mod tests {
                 .expect("server task panicked");
             session.stop();
         }
+    }
+
+    #[tokio::test]
+    async fn test_capture_loop_handles_buffering_encoder_none_without_error() {
+        struct BufferingEncoder {
+            calls: u64,
+        }
+
+        impl VideoEncoder for BufferingEncoder {
+            fn encode(
+                &mut self,
+                _frame: &CapturedFrame,
+                _force_keyframe: bool,
+            ) -> Result<perigee_protocol::VideoFrameMessage> {
+                Err(anyhow!("encode should not be called directly"))
+            }
+
+            fn encode_optional(
+                &mut self,
+                frame: &CapturedFrame,
+                _force_keyframe: bool,
+            ) -> Result<Option<perigee_protocol::VideoFrameMessage>> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some(perigee_protocol::VideoFrameMessage {
+                        frame_id: self.calls - 1,
+                        monitor_id: frame.display_id,
+                        timestamp_us: frame.timestamp_us,
+                        codec: VideoCodec::H264,
+                        is_keyframe: self.calls == 2,
+                        width: frame.width,
+                        height: frame.height,
+                        stride: frame.width,
+                        format: perigee_protocol::PixelFormat::NV12,
+                        payload: vec![0x00, 0x00, 0x00, 0x01, 0x67],
+                    }))
+                }
+            }
+
+            fn update_bitrate(&mut self, _target_bitrate_kbps: u32) -> Result<()> {
+                Ok(())
+            }
+
+            fn update_framerate(&mut self, _target_fps: u32) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let session = HostSessionEngine::new(
+            "buffering-encoder-test".to_string(),
+            CaptureBackendType::WaylandPipeWire,
+            EncoderConfig {
+                target_fps: 60,
+                ..EncoderConfig::default()
+            },
+        )
+        .expect("HostSessionEngine::new should succeed");
+        *session.encoder.lock().await = Box::new(BufferingEncoder { calls: 0 });
+
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(16);
+        let (video_tx, mut video_rx) = mpsc::channel(16);
+        session
+            .run_capture_loop_with_video(ctrl_tx, video_tx)
+            .await
+            .expect("run_capture_loop_with_video should succeed");
+
+        let received = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
+            .await
+            .expect("timed out waiting for frame 1 after initial Ok(None) buffering")
+            .expect("video_rx closed unexpectedly");
+        match received {
+            WireMessage::Video(vf) => {
+                assert_eq!(vf.frame_id, 1);
+                assert_eq!(vf.codec, VideoCodec::H264);
+                assert!(vf.is_keyframe);
+            }
+            other => panic!("expected WireMessage::Video, got {other:?}"),
+        }
+
+        assert!(
+            session.is_running(),
+            "session must remain active after initial Ok(None) buffering"
+        );
+        assert!(
+            !*session.subscribe_stop().borrow(),
+            "stop signal must not fire on Ok(None) buffering"
+        );
+        session.stop();
     }
 }

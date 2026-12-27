@@ -38,6 +38,13 @@ impl Default for EncoderConfig {
 /// Trait for video frame encoders (`RawVideoEncoder` and `GstreamerAv1Encoder`).
 pub trait VideoEncoder: Send + Sync {
     fn encode(&mut self, frame: &CapturedFrame, force_keyframe: bool) -> Result<VideoFrameMessage>;
+    fn encode_optional(
+        &mut self,
+        frame: &CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<Option<VideoFrameMessage>> {
+        self.encode(frame, force_keyframe).map(Some)
+    }
     fn update_bitrate(&mut self, target_bitrate_kbps: u32) -> Result<()>;
     fn update_framerate(&mut self, target_fps: u32) -> Result<()>;
 }

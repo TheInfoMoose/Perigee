@@ -20,6 +20,111 @@ pub enum MfBackendKind {
     Software,
 }
 
+/// Media Foundation async MFT event indicating the transform is ready for another input sample
+/// (`METransformNeedInput`).
+pub const ME_TRANSFORM_NEED_INPUT: u32 = 601;
+
+/// Media Foundation async MFT event indicating an output sample is ready to be pulled
+/// (`METransformHaveOutput`).
+pub const ME_TRANSFORM_HAVE_OUTPUT: u32 = 602;
+
+/// Media Foundation async MFT event indicating a requested drain has completed
+/// (`METransformDrainComplete`).
+pub const ME_TRANSFORM_DRAIN_COMPLETE: u32 = 603;
+
+/// Media Foundation async MFT informational marker event (`METransformMarker`).
+pub const ME_TRANSFORM_MARKER: u32 = 604;
+
+/// Raw `HRESULT` value for `MF_E_NO_EVENTS_AVAILABLE` (`0xC00D3E80`).
+pub const MF_E_NO_EVENTS_AVAILABLE_RAW: i32 = 0xC00D_3E80_u32 as i32;
+
+/// Maximum number of `IMFMediaEventGenerator::GetEvent` polls per encode step before failing.
+pub const MAX_MF_ASYNC_EVENT_POLLS: usize = 64;
+
+/// Tracks queued `IMFMediaEventGenerator` tokens for an asynchronous Media Foundation encoder MFT.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MfAsyncEventState {
+    pub pending_need_input: usize,
+    pub pending_have_output: usize,
+    pub drain_complete: bool,
+}
+
+impl MfAsyncEventState {
+    /// Records an event type returned by `IMFMediaEvent::GetType`.
+    pub fn record_event(&mut self, event_type: u32) {
+        match event_type {
+            ME_TRANSFORM_NEED_INPUT => {
+                self.pending_need_input = self.pending_need_input.saturating_add(1);
+            }
+            ME_TRANSFORM_HAVE_OUTPUT => {
+                self.pending_have_output = self.pending_have_output.saturating_add(1);
+            }
+            ME_TRANSFORM_DRAIN_COMPLETE => {
+                self.drain_complete = true;
+            }
+            _ => {
+                // Ignore ME_TRANSFORM_MARKER and other informational events.
+            }
+        }
+    }
+
+    /// Consumes one pending `METransformNeedInput` token if available.
+    pub fn consume_need_input(&mut self) -> bool {
+        if self.pending_need_input > 0 {
+            self.pending_need_input -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consumes one pending `METransformHaveOutput` token if available.
+    pub fn consume_have_output(&mut self) -> bool {
+        if self.pending_have_output > 0 {
+            self.pending_have_output -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Outcome of submitting a single NV12 frame to an active Media Foundation encoder MFT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MfEncodeStepOutcome {
+    Produced { payload: Vec<u8>, is_keyframe: bool },
+    NeedMoreInput,
+}
+
+/// Worker-level disposition after an MFT encode error or buffering signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfWorkerDisposition {
+    KeepActive,
+    FallbackToSoftware,
+    ResetActive,
+}
+
+/// Classifies how the Media Foundation encoder worker should handle an error or buffering signal.
+pub fn classify_mf_encode_error(
+    allow_hardware: bool,
+    active_is_hardware: bool,
+    is_need_more_input: bool,
+) -> MfWorkerDisposition {
+    if is_need_more_input {
+        MfWorkerDisposition::KeepActive
+    } else if allow_hardware && active_is_hardware {
+        MfWorkerDisposition::FallbackToSoftware
+    } else {
+        MfWorkerDisposition::ResetActive
+    }
+}
+
+/// Resolves the `MFSampleExtension_CleanPoint` attribute into a boolean keyframe flag without
+/// fabricating keyframes when the attribute is absent or zero.
+pub fn resolve_mf_clean_point(clean_point_attr: Option<u32>) -> bool {
+    matches!(clean_point_attr, Some(v) if v != 0)
+}
+
 /// Candidate Media Foundation video encoder discovered via `MFTEnumEx`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MfEncoderCandidate {
@@ -140,6 +245,19 @@ impl MediaFoundationVideoEncoder {
 
 impl VideoEncoder for MediaFoundationVideoEncoder {
     fn encode(&mut self, frame: &CapturedFrame, force_keyframe: bool) -> Result<VideoFrameMessage> {
+        match self.encode_optional(frame, force_keyframe)? {
+            Some(msg) => Ok(msg),
+            None => bail!(
+                "Media Foundation encoder MFT returned MF_E_TRANSFORM_NEED_MORE_INPUT while buffering input frames"
+            ),
+        }
+    }
+
+    fn encode_optional(
+        &mut self,
+        frame: &CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<Option<VideoFrameMessage>> {
         #[cfg(target_os = "windows")]
         {
             let guard = self
@@ -149,7 +267,7 @@ impl VideoEncoder for MediaFoundationVideoEncoder {
             let worker = guard
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Media Foundation encoder worker has stopped"))?;
-            let (msg, active_backend) = worker.encode(frame.clone(), force_keyframe)?;
+            let (msg, active_backend) = worker.encode_optional(frame.clone(), force_keyframe)?;
             self.backend = active_backend;
             Ok(msg)
         }
@@ -212,6 +330,7 @@ impl Drop for MediaFoundationVideoEncoder {
 
 #[cfg(target_os = "windows")]
 mod win_mf {
+    use std::collections::VecDeque;
     use std::mem::ManuallyDrop;
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
@@ -222,7 +341,8 @@ mod win_mf {
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
         CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-        IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        IMFMediaEventGenerator, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
         MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
         MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
         MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
@@ -244,7 +364,11 @@ mod win_mf {
 
     use perigee_protocol::{PixelFormat, VideoCodec, VideoFrameMessage};
 
-    use super::{MfBackendKind, MfEncoderCandidate};
+    use super::{
+        MAX_MF_ASYNC_EVENT_POLLS, MF_E_NO_EVENTS_AVAILABLE_RAW, MfAsyncEventState, MfBackendKind,
+        MfEncodeStepOutcome, MfEncoderCandidate, MfWorkerDisposition, classify_mf_encode_error,
+        resolve_mf_clean_point,
+    };
     use crate::CapturedFrame;
     use crate::encoder::{EncoderConfig, bgra_or_rgba_to_nv12};
 
@@ -405,10 +529,40 @@ mod win_mf {
         ((high as u64) << 32) | (low as u64)
     }
 
-    struct ActiveMft {
-        transform: IMFTransform,
+    struct ActivateShutdownGuard {
         activate: IMFActivate,
+        armed: bool,
+    }
+
+    impl Drop for ActivateShutdownGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                // SAFETY: `self.activate` successfully activated an MFT via `ActivateObject` and
+                // all COM interfaces (`codec_api`, `event_gen`, `transform`) have already been
+                // released before this guard drops.
+                unsafe {
+                    let _ = self.activate.ShutdownObject();
+                }
+            }
+        }
+    }
+
+    enum PullOutputResult {
+        Produced { payload: Vec<u8>, is_keyframe: bool },
+        StreamChange,
+        NeedMoreInput,
+    }
+
+    struct ActiveMft {
         codec_api: Option<ICodecAPI>,
+        event_gen: Option<IMFMediaEventGenerator>,
+        transform: IMFTransform,
+        // Must remain the LAST COM field so `codec_api`, `event_gen`, and `transform` drop
+        // strictly before `ActivateShutdownGuard::drop` calls `IMFActivate::ShutdownObject()`.
+        _activate_guard: ActivateShutdownGuard,
+        is_async: bool,
+        event_state: MfAsyncEventState,
+        pending_outputs: VecDeque<(Vec<u8>, bool)>,
         backend: MfBackendKind,
         name: String,
         input_stream_id: u32,
@@ -454,6 +608,7 @@ mod win_mf {
                                 codec = ?config.codec,
                                 backend = ?active.backend,
                                 mft = %active.name,
+                                is_async = active.is_async,
                                 width,
                                 height,
                                 "Activated Windows Media Foundation encoder MFT"
@@ -482,17 +637,68 @@ mod win_mf {
             width: u32,
             height: u32,
         ) -> Result<Self> {
-            // SAFETY: `item.activate` is a valid `IMFActivate` from `MFTEnumEx`.
-            let transform: IMFTransform = unsafe { item.activate.ActivateObject() }
-                .with_context(|| format!("ActivateObject failed for {}", item.candidate.name))?;
+            let mut activate_guard = ActivateShutdownGuard {
+                activate: item.activate,
+                armed: false,
+            };
 
-            // Unlock asynchronous MFTs when required by Media Foundation.
+            // SAFETY: `activate_guard.activate` is a valid `IMFActivate` from `MFTEnumEx`.
+            let transform: IMFTransform = unsafe { activate_guard.activate.ActivateObject() }
+                .with_context(|| format!("ActivateObject failed for {}", item.candidate.name))?;
+            activate_guard.armed = true;
+
+            // Detect asynchronous MFTs and require unlock + IMFMediaEventGenerator.
             // SAFETY: `transform` is a valid activated `IMFTransform`.
-            if let Ok(attrs) = unsafe { transform.GetAttributes() } {
-                // SAFETY: `attrs` is a valid `IMFAttributes` interface on `transform`.
-                if unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0 {
-                    // SAFETY: Unlocking an async MFT per Media Foundation contract.
-                    let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+            let is_async = match unsafe { transform.GetAttributes() } {
+                Ok(attrs) => {
+                    // SAFETY: `attrs` is a valid `IMFAttributes` interface on `transform`.
+                    let async_flag = unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0);
+                    if async_flag != 0 {
+                        // SAFETY: Unlocking an async MFT per Media Foundation contract.
+                        unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }.with_context(
+                            || {
+                                format!(
+                                    "MF_TRANSFORM_ASYNC_UNLOCK failed for {}",
+                                    item.candidate.name
+                                )
+                            },
+                        )?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+
+            let event_gen = if is_async {
+                Some(
+                    transform
+                        .cast::<IMFMediaEventGenerator>()
+                        .with_context(|| {
+                            format!(
+                                "async MFT {} does not implement IMFMediaEventGenerator",
+                                item.candidate.name
+                            )
+                        })?,
+                )
+            } else {
+                None
+            };
+
+            // Configure low-latency mode and rate control BEFORE setting media types so MFTs
+            // honor zero-reorder/low-latency buffering during type negotiation.
+            let codec_api = transform.cast::<ICodecAPI>().ok();
+            if let Some(api) = &codec_api {
+                let low_latency = VARIANT::from(true);
+                let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+                let bitrate = VARIANT::from(config.target_bitrate_kbps.saturating_mul(1000));
+                // SAFETY: `api` is a valid `ICodecAPI` queried from `transform`; each `VARIANT`
+                // lives across the synchronous `SetValue` call.
+                unsafe {
+                    let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
                 }
             }
 
@@ -541,20 +747,6 @@ mod win_mf {
                 transform.SetInputType(input_stream_id, &in_type, 0)?;
             }
 
-            let codec_api = transform.cast::<ICodecAPI>().ok();
-            if let Some(api) = &codec_api {
-                let low_latency = VARIANT::from(true);
-                let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
-                let bitrate = VARIANT::from(config.target_bitrate_kbps.saturating_mul(1000));
-                // SAFETY: `api` is a valid `ICodecAPI` queried from `transform`; each `VARIANT`
-                // lives across the synchronous `SetValue` call.
-                unsafe {
-                    let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr);
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
-                }
-            }
-
             // SAFETY: `transform` has both input and output media types configured.
             unsafe {
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -562,9 +754,13 @@ mod win_mf {
             }
 
             Ok(Self {
-                transform,
-                activate: item.activate,
                 codec_api,
+                event_gen,
+                transform,
+                _activate_guard: activate_guard,
+                is_async,
+                event_state: MfAsyncEventState::default(),
+                pending_outputs: VecDeque::new(),
                 backend: item.candidate.backend,
                 name: item.candidate.name,
                 input_stream_id,
@@ -585,12 +781,92 @@ mod win_mf {
             }
         }
 
+        fn drain_async_events_no_wait(&mut self) -> Result<()> {
+            let Some(event_gen) = self.event_gen.as_ref() else {
+                return Ok(());
+            };
+            for _ in 0..MAX_MF_ASYNC_EVENT_POLLS {
+                // SAFETY: `event_gen` is a valid `IMFMediaEventGenerator` on this MTA thread.
+                match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(event) => {
+                        // SAFETY: `event` is a valid `IMFMediaEvent` returned by `GetEvent`.
+                        unsafe { event.GetStatus() }
+                            .context("IMFMediaEvent::GetStatus failed")?
+                            .ok()
+                            .context("Media Foundation async event reported error status")?;
+                        // SAFETY: Querying event type on a valid `IMFMediaEvent`.
+                        let event_type =
+                            unsafe { event.GetType() }.context("IMFMediaEvent::GetType failed")?;
+                        self.event_state.record_event(event_type);
+                    }
+                    Err(err) if err.code().0 == MF_E_NO_EVENTS_AVAILABLE_RAW => break,
+                    Err(err) => {
+                        return Err(anyhow!(
+                            "IMFMediaEventGenerator::GetEvent(NO_WAIT) failed: {err}"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn wait_next_async_event(&mut self) -> Result<()> {
+            let event_gen = self
+                .event_gen
+                .as_ref()
+                .ok_or_else(|| anyhow!("async MFT missing IMFMediaEventGenerator"))?;
+            // SAFETY: `event_gen` is a valid `IMFMediaEventGenerator` on this MTA thread.
+            let event =
+                unsafe { event_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS::default()) }
+                    .context("IMFMediaEventGenerator::GetEvent failed")?;
+            // SAFETY: `event` is a valid `IMFMediaEvent` returned by `GetEvent`.
+            unsafe { event.GetStatus() }
+                .context("IMFMediaEvent::GetStatus failed")?
+                .ok()
+                .context("Media Foundation async event reported error status")?;
+            // SAFETY: Querying event type on a valid `IMFMediaEvent`.
+            let event_type = unsafe { event.GetType() }.context("IMFMediaEvent::GetType failed")?;
+            self.event_state.record_event(event_type);
+            Ok(())
+        }
+
+        fn wait_for_async_input_slot(&mut self) -> Result<()> {
+            self.drain_async_events_no_wait()?;
+            for _ in 0..MAX_MF_ASYNC_EVENT_POLLS {
+                if self.event_state.consume_need_input() {
+                    return Ok(());
+                }
+                if self.event_state.consume_have_output() {
+                    match self.pull_output_once()? {
+                        PullOutputResult::Produced {
+                            payload,
+                            is_keyframe,
+                        } => {
+                            self.pending_outputs.push_back((payload, is_keyframe));
+                        }
+                        PullOutputResult::StreamChange | PullOutputResult::NeedMoreInput => {}
+                    }
+                    self.drain_async_events_no_wait()?;
+                    continue;
+                }
+                self.wait_next_async_event()?;
+                self.drain_async_events_no_wait()?;
+            }
+            bail!(
+                "Media Foundation async encoder MFT exceeded {MAX_MF_ASYNC_EVENT_POLLS} event polls waiting for METransformNeedInput"
+            )
+        }
+
         fn encode_nv12(
             &mut self,
             nv12: &[u8],
             target_fps: u32,
             force_keyframe: bool,
-        ) -> Result<(Vec<u8>, bool)> {
+        ) -> Result<MfEncodeStepOutcome> {
+            if self.is_async {
+                self.wait_for_async_input_slot()?;
+            }
+
             if force_keyframe && let Some(api) = &self.codec_api {
                 let flag = VARIANT::from(1u32);
                 // SAFETY: `api` is a valid `ICodecAPI`; `flag` lives across `SetValue`.
@@ -637,113 +913,170 @@ mod win_mf {
                     .ProcessInput(self.input_stream_id, &sample, 0)?;
             }
 
-            self.pull_output(force_keyframe)
+            if self.is_async {
+                self.pull_output_async()
+            } else {
+                self.pull_output_sync()
+            }
         }
 
-        fn pull_output(&mut self, requested_keyframe: bool) -> Result<(Vec<u8>, bool)> {
+        fn pull_output_once(&mut self) -> Result<PullOutputResult> {
+            // SAFETY: Querying output stream flags/size on a configured `IMFTransform`.
+            let stream_info = unsafe { self.transform.GetOutputStreamInfo(self.output_stream_id) }
+                .context("IMFTransform::GetOutputStreamInfo failed")?;
+            let provides_samples = (stream_info.dwFlags
+                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32))
+                != 0;
+
+            let prealloc_sample = if provides_samples {
+                None
+            } else {
+                let alloc_size = stream_info
+                    .cbSize
+                    .max(self.width.saturating_mul(self.height).saturating_mul(2))
+                    .max(65_536);
+                // SAFETY: Creating output sample + memory buffer owned by `MFT_OUTPUT_DATA_BUFFER`.
+                let out_sample = unsafe { MFCreateSample() }.context("MFCreateSample failed")?;
+                // SAFETY: Allocating `alloc_size` bytes for the MFT output buffer.
+                let out_buffer = unsafe { MFCreateMemoryBuffer(alloc_size) }
+                    .context("MFCreateMemoryBuffer failed")?;
+                // SAFETY: Attaching `out_buffer` to `out_sample`.
+                unsafe { out_sample.AddBuffer(&out_buffer)? };
+                Some(out_sample)
+            };
+
+            let mut out_buffers = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: self.output_stream_id,
+                pSample: ManuallyDrop::new(prealloc_sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status: u32 = 0;
+
+            // SAFETY: `out_buffers` is a valid 1-element slice matching `output_stream_id`.
+            let res = unsafe {
+                self.transform
+                    .ProcessOutput(0, &mut out_buffers, &mut status)
+            };
+            let [out_buf] = out_buffers;
+            let produced_sample = ManuallyDrop::into_inner(out_buf.pSample);
+            let _events = ManuallyDrop::into_inner(out_buf.pEvents);
+
+            match res {
+                Ok(()) => {
+                    let sample = produced_sample
+                        .ok_or_else(|| anyhow!("MFT ProcessOutput returned no sample"))?;
+                    let (payload, is_keyframe) = extract_sample_payload(&sample)?;
+                    Ok(PullOutputResult::Produced {
+                        payload,
+                        is_keyframe,
+                    })
+                }
+                Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // SAFETY: Renegotiating updated output media type after stream change.
+                    let new_out = unsafe {
+                        self.transform
+                            .GetOutputAvailableType(self.output_stream_id, 0)
+                    }
+                    .context("GetOutputAvailableType failed after stream change")?;
+                    // SAFETY: Applying renegotiated output media type.
+                    unsafe {
+                        self.transform
+                            .SetOutputType(self.output_stream_id, &new_out, 0)
+                    }
+                    .context("SetOutputType failed after stream change")?;
+                    Ok(PullOutputResult::StreamChange)
+                }
+                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    Ok(PullOutputResult::NeedMoreInput)
+                }
+                Err(err) => Err(anyhow!("IMFTransform::ProcessOutput failed: {err}")),
+            }
+        }
+
+        fn pull_output_sync(&mut self) -> Result<MfEncodeStepOutcome> {
             for _attempt in 0..4 {
-                // SAFETY: Querying output stream flags/size on a configured `IMFTransform`.
-                let stream_info =
-                    unsafe { self.transform.GetOutputStreamInfo(self.output_stream_id) }
-                        .context("IMFTransform::GetOutputStreamInfo failed")?;
-                let provides_samples = (stream_info.dwFlags
-                    & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32))
-                    != 0;
-
-                let prealloc_sample = if provides_samples {
-                    None
-                } else {
-                    let alloc_size = stream_info
-                        .cbSize
-                        .max(self.width.saturating_mul(self.height).saturating_mul(2))
-                        .max(65_536);
-                    // SAFETY: Creating output sample + memory buffer owned by `MFT_OUTPUT_DATA_BUFFER`.
-                    let out_sample =
-                        unsafe { MFCreateSample() }.context("MFCreateSample failed")?;
-                    // SAFETY: Allocating `alloc_size` bytes for the MFT output buffer.
-                    let out_buffer = unsafe { MFCreateMemoryBuffer(alloc_size) }
-                        .context("MFCreateMemoryBuffer failed")?;
-                    // SAFETY: Attaching `out_buffer` to `out_sample`.
-                    unsafe { out_sample.AddBuffer(&out_buffer)? };
-                    Some(out_sample)
-                };
-
-                let mut out_buffers = [MFT_OUTPUT_DATA_BUFFER {
-                    dwStreamID: self.output_stream_id,
-                    pSample: ManuallyDrop::new(prealloc_sample),
-                    dwStatus: 0,
-                    pEvents: ManuallyDrop::new(None),
-                }];
-                let mut status: u32 = 0;
-
-                // SAFETY: `out_buffers` is a valid 1-element slice matching `output_stream_id`.
-                let res = unsafe {
-                    self.transform
-                        .ProcessOutput(0, &mut out_buffers, &mut status)
-                };
-                let produced_sample = ManuallyDrop::into_inner(out_buffers[0].pSample);
-                let _events = ManuallyDrop::into_inner(out_buffers[0].pEvents);
-
-                match res {
-                    Ok(()) => {
-                        let sample = produced_sample
-                            .ok_or_else(|| anyhow!("MFT ProcessOutput returned no sample"))?;
-                        return extract_sample_payload(&sample, requested_keyframe);
+                match self.pull_output_once()? {
+                    PullOutputResult::Produced {
+                        payload,
+                        is_keyframe,
+                    } => {
+                        return Ok(MfEncodeStepOutcome::Produced {
+                            payload,
+                            is_keyframe,
+                        });
                     }
-                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        // SAFETY: Renegotiating updated output media type after stream change.
-                        let new_out = unsafe {
-                            self.transform
-                                .GetOutputAvailableType(self.output_stream_id, 0)
-                        }
-                        .context("GetOutputAvailableType failed after stream change")?;
-                        // SAFETY: Applying renegotiated output media type.
-                        unsafe {
-                            self.transform
-                                .SetOutputType(self.output_stream_id, &new_out, 0)
-                        }
-                        .context("SetOutputType failed after stream change")?;
-                        continue;
-                    }
-                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                        bail!(
-                            "Media Foundation encoder MFT requires more input frames before emitting output"
-                        );
-                    }
-                    Err(err) => {
-                        return Err(anyhow!("IMFTransform::ProcessOutput failed: {err}"));
+                    PullOutputResult::StreamChange => continue,
+                    PullOutputResult::NeedMoreInput => {
+                        return Ok(MfEncodeStepOutcome::NeedMoreInput);
                     }
                 }
             }
 
             bail!("Media Foundation encoder MFT exceeded stream-change renegotiation attempts")
         }
+
+        fn pull_output_async(&mut self) -> Result<MfEncodeStepOutcome> {
+            if let Some((payload, is_keyframe)) = self.pending_outputs.pop_front() {
+                return Ok(MfEncodeStepOutcome::Produced {
+                    payload,
+                    is_keyframe,
+                });
+            }
+
+            self.drain_async_events_no_wait()?;
+            for _ in 0..MAX_MF_ASYNC_EVENT_POLLS {
+                if self.event_state.consume_have_output() {
+                    match self.pull_output_once()? {
+                        PullOutputResult::Produced {
+                            payload,
+                            is_keyframe,
+                        } => {
+                            return Ok(MfEncodeStepOutcome::Produced {
+                                payload,
+                                is_keyframe,
+                            });
+                        }
+                        PullOutputResult::StreamChange => {
+                            self.drain_async_events_no_wait()?;
+                            continue;
+                        }
+                        PullOutputResult::NeedMoreInput => {
+                            return Ok(MfEncodeStepOutcome::NeedMoreInput);
+                        }
+                    }
+                }
+                if self.event_state.pending_need_input > 0 {
+                    return Ok(MfEncodeStepOutcome::NeedMoreInput);
+                }
+                self.wait_next_async_event()?;
+                self.drain_async_events_no_wait()?;
+            }
+
+            bail!(
+                "Media Foundation async encoder MFT exceeded {MAX_MF_ASYNC_EVENT_POLLS} event polls waiting for output"
+            )
+        }
     }
 
     impl Drop for ActiveMft {
         fn drop(&mut self) {
-            // SAFETY: Flushing and ending stream before releasing `IMFTransform` and calling
-            // `IMFActivate::ShutdownObject`.
+            // SAFETY: Flushing and ending stream before Rust drops `codec_api`, `event_gen`,
+            // `transform`, and finally `_activate_guard` (`IMFActivate::ShutdownObject`).
             unsafe {
                 let _ = self
                     .transform
                     .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                let _ = self.activate.ShutdownObject();
             }
         }
     }
 
-    fn extract_sample_payload(
-        sample: &IMFSample,
-        fallback_keyframe: bool,
-    ) -> Result<(Vec<u8>, bool)> {
+    fn extract_sample_payload(sample: &IMFSample) -> Result<(Vec<u8>, bool)> {
         // SAFETY: `sample` is a valid `IMFSample` returned by `ProcessOutput`.
-        let is_keyframe = match unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) } {
-            Ok(val) => val != 0,
-            Err(_) => fallback_keyframe,
-        };
+        let is_keyframe =
+            resolve_mf_clean_point(unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.ok());
         // SAFETY: Converting sample buffers into a single contiguous `IMFMediaBuffer`.
         let contig = unsafe { sample.ConvertToContiguousBuffer() }
             .context("IMFSample::ConvertToContiguousBuffer failed")?;
@@ -767,7 +1100,7 @@ mod win_mf {
         Encode {
             frame: CapturedFrame,
             force_keyframe: bool,
-            reply: mpsc::Sender<Result<(VideoFrameMessage, MfBackendKind)>>,
+            reply: mpsc::Sender<Result<(Option<VideoFrameMessage>, MfBackendKind)>>,
         },
         UpdateBitrate {
             kbps: u32,
@@ -808,11 +1141,11 @@ mod win_mf {
             ))
         }
 
-        pub fn encode(
+        pub fn encode_optional(
             &self,
             frame: CapturedFrame,
             force_keyframe: bool,
-        ) -> Result<(VideoFrameMessage, MfBackendKind)> {
+        ) -> Result<(Option<VideoFrameMessage>, MfBackendKind)> {
             let (reply_tx, reply_rx) = mpsc::channel();
             self.tx
                 .send(WorkerCmd::Encode {
@@ -894,6 +1227,7 @@ mod win_mf {
         let _ = init_tx.send(Ok(initial_backend));
 
         let mut frame_counter: u64 = 0;
+        let mut pending_keyframe = false;
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -907,6 +1241,7 @@ mod win_mf {
                         &mut active,
                         &mut allow_hardware,
                         &mut frame_counter,
+                        &mut pending_keyframe,
                         &frame,
                         force_keyframe,
                     );
@@ -936,13 +1271,15 @@ mod win_mf {
         active: &mut Option<ActiveMft>,
         allow_hardware: &mut bool,
         frame_counter: &mut u64,
+        pending_keyframe: &mut bool,
         frame: &CapturedFrame,
         force_keyframe: bool,
-    ) -> Result<(VideoFrameMessage, MfBackendKind)> {
+    ) -> Result<(Option<VideoFrameMessage>, MfBackendKind)> {
         let nv12 = bgra_or_rgba_to_nv12(frame)?;
         let next_frame_number = *frame_counter + 1;
         let keyframe_interval = u64::from(config.keyframe_interval.max(1));
-        let need_keyframe = next_frame_number == 1
+        let need_keyframe = *pending_keyframe
+            || next_frame_number == 1
             || force_keyframe
             || next_frame_number.is_multiple_of(keyframe_interval);
 
@@ -960,48 +1297,94 @@ mod win_mf {
             )?);
         }
 
+        let active_backend = active
+            .as_ref()
+            .map(|m| m.backend)
+            .unwrap_or(MfBackendKind::Software);
+        let active_is_hardware = active_backend == MfBackendKind::Hardware;
+
         let encode_attempt = active
             .as_mut()
             .ok_or_else(|| anyhow!("Media Foundation MFT not initialized"))?
             .encode_nv12(&nv12, config.target_fps, need_keyframe);
 
         let (payload, is_keyframe, backend) = match encode_attempt {
-            Ok((payload, is_keyframe)) => {
-                let backend = active
-                    .as_ref()
-                    .map(|m| m.backend)
-                    .unwrap_or(MfBackendKind::Software);
-                (payload, is_keyframe || need_keyframe, backend)
+            Ok(MfEncodeStepOutcome::NeedMoreInput) => {
+                if need_keyframe {
+                    *pending_keyframe = true;
+                }
+                return Ok((None, active_backend));
             }
-            Err(err)
-                if *allow_hardware
-                    && active
-                        .as_ref()
-                        .is_some_and(|m| m.backend == MfBackendKind::Hardware) =>
-            {
-                warn!(
-                    codec = ?config.codec,
-                    error = %err,
-                    "Hardware Media Foundation MFT failed; falling back to software MFT"
-                );
-                *allow_hardware = false;
-                *active = None;
-                let mut sw_mft = ActiveMft::open(config, frame.width, frame.height, false)?;
-                let (payload, is_keyframe) = sw_mft.encode_nv12(&nv12, config.target_fps, true)?;
-                let backend = sw_mft.backend;
-                *active = Some(sw_mft);
-                (payload, is_keyframe || need_keyframe, backend)
+            Ok(MfEncodeStepOutcome::Produced {
+                payload,
+                is_keyframe,
+            }) => {
+                if need_keyframe && !is_keyframe {
+                    debug!(
+                        codec = ?config.codec,
+                        "Media Foundation encoder MFT did not set MFSampleExtension_CleanPoint on forced keyframe; reopening MFT once"
+                    );
+                    *active = None;
+                    let mut reopened =
+                        ActiveMft::open(config, frame.width, frame.height, *allow_hardware)?;
+                    let reopened_backend = reopened.backend;
+                    let retry = reopened.encode_nv12(&nv12, config.target_fps, true)?;
+                    *active = Some(reopened);
+                    match retry {
+                        MfEncodeStepOutcome::Produced {
+                            payload,
+                            is_keyframe,
+                        } => (payload, is_keyframe, reopened_backend),
+                        MfEncodeStepOutcome::NeedMoreInput => {
+                            *pending_keyframe = true;
+                            return Ok((None, reopened_backend));
+                        }
+                    }
+                } else {
+                    (payload, is_keyframe, active_backend)
+                }
             }
             Err(err) => {
-                *active = None;
-                return Err(err);
+                match classify_mf_encode_error(*allow_hardware, active_is_hardware, false) {
+                    MfWorkerDisposition::FallbackToSoftware => {
+                        warn!(
+                            codec = ?config.codec,
+                            error = %err,
+                            "Hardware Media Foundation MFT failed; falling back to software MFT"
+                        );
+                        *allow_hardware = false;
+                        *active = None;
+                        let mut sw_mft = ActiveMft::open(config, frame.width, frame.height, false)?;
+                        let sw_backend = sw_mft.backend;
+                        let sw_outcome = sw_mft.encode_nv12(&nv12, config.target_fps, true)?;
+                        *active = Some(sw_mft);
+                        match sw_outcome {
+                            MfEncodeStepOutcome::Produced {
+                                payload,
+                                is_keyframe,
+                            } => (payload, is_keyframe, sw_backend),
+                            MfEncodeStepOutcome::NeedMoreInput => {
+                                *pending_keyframe = true;
+                                return Ok((None, sw_backend));
+                            }
+                        }
+                    }
+                    MfWorkerDisposition::ResetActive => {
+                        *active = None;
+                        return Err(err);
+                    }
+                    MfWorkerDisposition::KeepActive => {
+                        return Err(err);
+                    }
+                }
             }
         };
 
+        *pending_keyframe = false;
         *frame_counter = next_frame_number;
 
         Ok((
-            VideoFrameMessage {
+            Some(VideoFrameMessage {
                 frame_id: *frame_counter,
                 monitor_id: frame.display_id,
                 timestamp_us: frame.timestamp_us,
@@ -1012,7 +1395,7 @@ mod win_mf {
                 stride: frame.width,
                 format: PixelFormat::NV12,
                 payload,
-            },
+            }),
             backend,
         ))
     }
@@ -1096,5 +1479,65 @@ mod tests {
             });
             assert!(h264_err.is_err(), "H264 MF encoder must fail off-Windows");
         }
+    }
+
+    #[test]
+    fn test_mf_async_event_state_tracks_need_input_have_output_and_drain() {
+        let mut state = MfAsyncEventState::default();
+        assert_eq!(state.pending_need_input, 0);
+        assert_eq!(state.pending_have_output, 0);
+        assert!(!state.drain_complete);
+
+        state.record_event(ME_TRANSFORM_NEED_INPUT);
+        state.record_event(ME_TRANSFORM_NEED_INPUT);
+        state.record_event(ME_TRANSFORM_HAVE_OUTPUT);
+        state.record_event(ME_TRANSFORM_MARKER);
+        state.record_event(9999);
+        state.record_event(ME_TRANSFORM_DRAIN_COMPLETE);
+
+        assert_eq!(state.pending_need_input, 2);
+        assert_eq!(state.pending_have_output, 1);
+        assert!(state.drain_complete);
+
+        assert!(state.consume_need_input());
+        assert_eq!(state.pending_need_input, 1);
+        assert!(state.consume_need_input());
+        assert_eq!(state.pending_need_input, 0);
+        assert!(!state.consume_need_input());
+
+        assert!(state.consume_have_output());
+        assert_eq!(state.pending_have_output, 0);
+        assert!(!state.consume_have_output());
+    }
+
+    #[test]
+    fn test_mf_encode_error_disposition_preserves_active_on_need_more_input() {
+        assert_eq!(
+            classify_mf_encode_error(true, true, true),
+            MfWorkerDisposition::KeepActive
+        );
+        assert_eq!(
+            classify_mf_encode_error(false, false, true),
+            MfWorkerDisposition::KeepActive
+        );
+        assert_eq!(
+            classify_mf_encode_error(true, true, false),
+            MfWorkerDisposition::FallbackToSoftware
+        );
+        assert_eq!(
+            classify_mf_encode_error(true, false, false),
+            MfWorkerDisposition::ResetActive
+        );
+        assert_eq!(
+            classify_mf_encode_error(false, true, false),
+            MfWorkerDisposition::ResetActive
+        );
+    }
+
+    #[test]
+    fn test_resolve_mf_clean_point_never_fabricates_keyframe() {
+        assert!(!resolve_mf_clean_point(None));
+        assert!(!resolve_mf_clean_point(Some(0)));
+        assert!(resolve_mf_clean_point(Some(1)));
     }
 }
