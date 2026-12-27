@@ -102,3 +102,31 @@ title = "Refresh stale README.md (status table, Linux build/runtime deps, split 
 status = "closed"
 severity = "medium"
 created_at = "2026-12-21T03:30:51Z"
+
+[[items.tasks]]
+id = "TASK-0216"
+title = "Replace WindowsDxgiCapturer stand-in with real DXGI Desktop Duplication (IDXGIOutput1::DuplicateOutput, D3D11 staging copy, multi-adapter/multi-output enumeration, DXGI_ERROR_ACCESS_LOST recovery, connect_live, pure-Rust pitch-copy & monitor-list helpers) (FEAT-0010; Carbon escalation candidate)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-27T15:12:36Z"
+
+[[items.tasks]]
+id = "TASK-0217"
+title = "Complete WindowsSendInputInjector with virtual-desktop 0..=65535 multi-monitor pointer normalization (set_output_layout, GetSystemMetrics fallback, normalized 0.0..=1.0 + pixel coords) and full Linux evdev→Win32 Set-1 + EXTENDEDKEY keyboard translation (FEAT-0010)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-27T15:12:36Z"
+
+[[items.tasks]]
+id = "TASK-0218"
+title = "Add shared bgra_or_rgba_to_nv12 in encoder.rs, generalize Linux GstreamerVideoEncoder for AV1 + H.264 (vah264enc/openh264enc/x264enc), implement Windows MediaFoundationVideoEncoder (encoder_mf.rs, HW/SW MFT AV1 + H.264), and sync .rocket/components/perigee_host.toml (FEAT-0010; Carbon escalation candidate)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-27T15:12:36Z"
+
+[[items.tasks]]
+id = "TASK-0220"
+title = 'Extend HostCodec with H264, wire #[cfg(target_os = "windows")] build_live_media + outputs/snapshot, wire negotiate_video_codec in serve_connection (AV1 primary, H264 baseline), and update CLI/worker/broker codec plumbing (FEAT-0010)'
+status = "open"
+severity = "medium"
+created_at = "2026-12-27T15:12:36Z"

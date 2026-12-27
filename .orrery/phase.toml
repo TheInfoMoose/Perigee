@@ -1,31 +1,35 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "16"
+phase = "17"
 
 [[queue]]
-step = "16A"
-item = "TASK-0209"
+step = "17A"
+item = "TASK-0215"
 
 [[queue]]
-step = "16B"
-item = "TASK-0210"
+step = "17B"
+item = "TASK-0216"
 
 [[queue]]
-step = "16C"
-item = "TASK-0211"
+step = "17C"
+item = "TASK-0217"
 
 [[queue]]
-step = "16D"
-item = "TASK-0212"
+step = "17D"
+item = "TASK-0218"
 
 [[queue]]
-step = "16E"
-item = "TASK-0213"
+step = "17E"
+item = "TASK-0219"
 
 [[queue]]
-step = "16F"
-item = "TASK-0214"
+step = "17F"
+item = "TASK-0220"
 
 [[queue]]
-user = "16G"
-title = "Push Phase 16 commits to origin/main, confirm green GitHub Actions CI across Linux/Windows/macOS (BUG-0097, BUG-0098, TASK-0067), and verify live on Wayland (COSMIC test ground only: follow-seat AV1 VA-API/SW at 30+ FPS [BUG-0071, TASK-0103], interactive wgpu viewport + Ctrl+Alt+Shift+Q [BUG-0070], pure-Wayland clipboard [FEAT-0006], auto-reconnect [FEAT-0005])"
+step = "17G"
+item = "TASK-0221"
+
+[[queue]]
+user = "17H"
+title = "Push Phase 17 commits to origin/main, confirm green GitHub Actions CI across ubuntu-latest/windows-latest/macos-latest (BUG-0097, BUG-0098, TASK-0067, FEAT-0010), and verify live Windows host↔Linux client & Linux host↔Windows client (DXGI capture, Win32 SendInput, AV1/H.264 negotiation, DX12 wgpu viewer, clipboard, plus carried-over [USER] 16G Wayland checks)"

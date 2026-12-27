@@ -44,3 +44,10 @@ title = "Implement ReconnectPolicy and connect_with_reconnect (SessionState::Rec
 status = "closed"
 severity = "medium"
 created_at = "2026-12-20T20:51:30Z"
+
+[[items.tasks]]
+id = "TASK-0219"
+title = "Implement Windows MediaFoundationVideoDecoder + nv12_to_bgra8 (decode_mf.rs, HW/SW MFT AV1 + H.264), generalize Linux GstreamerVideoDecoder for AV1 + H.264 (vah264dec/openh264dec/avdec_h264), update ClientVideoDecoder + ClientHello codec advertisement, and sync .rocket/components/perigee_client.toml (FEAT-0010; Carbon escalation candidate)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-27T15:12:36Z"

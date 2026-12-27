@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0220"
+type = "task"
+title = 'Extend HostCodec with H264, wire #[cfg(target_os = "windows")] build_live_media + outputs/snapshot, wire negotiate_video_codec in serve_connection (AV1 primary, H264 baseline), and update CLI/worker/broker codec plumbing (FEAT-0010)'
+status = "open"
+severity = "medium"
+scope_ref = "perigee_host"
+created_at = "2026-12-27T15:12:36Z"
+updated_at = "2026-12-27T15:12:36Z"
+source_ref = "STEP 17F"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
