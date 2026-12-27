@@ -1,7 +1,7 @@
 //! Host accept loop and graceful shutdown.
 
 use crate::backends::{CaptureMode, parse_capture_mode};
-use crate::{HostCodec, MediaMode, PerigeeHostDaemon};
+use crate::{CapturedFrame, HostCodec, MediaMode, PerigeeHostDaemon};
 use anyhow::{Context, Result, anyhow, bail};
 use perigee_net::{
     DEFAULT_PAIRING_PORT, DEFAULT_PAIRING_TTL, IDENTITY_FILE_NAME, NODE_KEY_LEN, NodeIdentity,
@@ -750,6 +750,17 @@ fn worker_frame_message(
     ))
 }
 
+/// Encodes a [`CapturedFrame`] into binary PPM (P6) bytes.
+pub fn encode_captured_frame_ppm(frame: &CapturedFrame) -> Result<Vec<u8>> {
+    crate::encode_ppm(
+        frame.width,
+        frame.height,
+        frame.stride,
+        frame.pixel_format,
+        &frame.data,
+    )
+}
+
 /// Runs a one-shot local tool and returns the line to print.
 pub fn run_host_tool(tool: &HostTool) -> Result<String> {
     #[cfg(target_os = "linux")]
@@ -776,13 +787,7 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                     *capture_mode,
                 )?;
                 let frame = capturer.capture_next_frame()?;
-                let ppm = crate::encode_ppm(
-                    frame.width,
-                    frame.height,
-                    frame.stride,
-                    frame.pixel_format,
-                    &frame.data,
-                )?;
+                let ppm = encode_captured_frame_ppm(&frame)?;
                 std::fs::write(out, ppm)
                     .with_context(|| format!("failed to write {}", out.display()))?;
                 Ok(format!(
@@ -909,7 +914,7 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
 
                 let mut capturer = crate::backends::WindowsDxgiCapturer::connect_live(*output)?;
                 let frame = capturer.capture_next_frame()?;
-                let ppm = crate::encode_ppm(&frame)?;
+                let ppm = encode_captured_frame_ppm(&frame)?;
                 std::fs::write(out, &ppm)
                     .with_context(|| format!("failed to write snapshot to {}", out.display()))?;
                 Ok(format!(
@@ -2316,5 +2321,37 @@ mod tests {
                 worker_frame_budget_and_interval(HostCodec::Av1)
             );
         }
+    }
+
+    #[test]
+    fn test_encode_captured_frame_ppm_formats_bgra_frame() {
+        // 2x2 BGRA8 frame, stride 8 (2 pixels * 4 bytes per row).
+        // Pixels in (B, G, R, A) order:
+        // (0,0): (10, 20, 30, 255) -> RGB (30, 20, 10)
+        // (1,0): (40, 50, 60, 255) -> RGB (60, 50, 40)
+        // (0,1): (70, 80, 90, 255) -> RGB (90, 80, 70)
+        // (1,1): (100, 110, 120, 255) -> RGB (120, 110, 100)
+        let frame = CapturedFrame {
+            frame_index: 1,
+            timestamp_us: 0,
+            display_id: 0,
+            width: 2,
+            height: 2,
+            stride: 8,
+            pixel_format: perigee_protocol::PixelFormat::Bgra8,
+            data: vec![
+                10, 20, 30, 255, 40, 50, 60, 255, // row 0
+                70, 80, 90, 255, 100, 110, 120, 255, // row 1
+            ],
+            is_dmabuf_or_metal_handle: false,
+        };
+
+        let ppm = encode_captured_frame_ppm(&frame).expect("BGRA8 frame should encode to PPM");
+        let header = b"P6\n2 2\n255\n";
+        assert_eq!(&ppm[..header.len()], header);
+        assert_eq!(
+            &ppm[header.len()..],
+            &[30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100]
+        );
     }
 }

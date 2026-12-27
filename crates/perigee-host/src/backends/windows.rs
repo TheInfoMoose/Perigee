@@ -628,12 +628,12 @@ fn enumerate_dxgi_adapters_and_outputs() -> Result<
 }
 
 #[cfg(target_os = "windows")]
-struct DxgiFrameGuard<'a> {
-    duplication: &'a windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+struct DxgiFrameGuard {
+    duplication: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
 }
 
 #[cfg(target_os = "windows")]
-impl Drop for DxgiFrameGuard<'_> {
+impl Drop for DxgiFrameGuard {
     fn drop(&mut self) {
         // SAFETY: `DxgiFrameGuard` is created exclusively after a successful
         // `IDXGIOutputDuplication::AcquireNextFrame` call, ensuring a 1:1 `ReleaseFrame` pair.
@@ -1269,7 +1269,7 @@ impl WindowsDxgiCapturer {
                             .as_mut()
                             .ok_or_else(|| anyhow!("Windows DXGI live session missing"))?;
                         let _frame_guard = DxgiFrameGuard {
-                            duplication: &session.duplication,
+                            duplication: session.duplication.clone(),
                         };
                         let resource = desktop_resource.ok_or_else(|| {
                             anyhow!("DXGI AcquireNextFrame succeeded without a desktop resource")
@@ -1291,50 +1291,56 @@ impl WindowsDxgiCapturer {
                         }
 
                         session.ensure_staging_texture(&tex_desc)?;
-                        let staging = session
-                            .staging
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("DXGI staging texture unavailable"))?;
+                        let packed = {
+                            let staging = session
+                                .staging
+                                .as_ref()
+                                .ok_or_else(|| anyhow!("DXGI staging texture unavailable"))?;
 
-                        // SAFETY: `staging` and `acquired_tex` are valid `ID3D11Texture2D` resources
-                        // with matching dimensions and format created on `session.device`.
-                        unsafe { session.context.CopyResource(staging, &acquired_tex) };
+                            // SAFETY: `staging` and `acquired_tex` are valid `ID3D11Texture2D` resources
+                            // with matching dimensions and format created on `session.device`.
+                            unsafe { session.context.CopyResource(staging, &acquired_tex) };
 
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        // SAFETY: `staging` is a `D3D11_USAGE_STAGING` texture with
-                        // `D3D11_CPU_ACCESS_READ`; `&mut mapped` is a valid out-parameter.
-                        unsafe {
-                            session
-                                .context
-                                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        }
-                        .map_err(|err| anyhow!("ID3D11DeviceContext::Map failed: {err}"))?;
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            // SAFETY: `staging` is a `D3D11_USAGE_STAGING` texture with
+                            // `D3D11_CPU_ACCESS_READ`; `&mut mapped` is a valid out-parameter.
+                            unsafe {
+                                session.context.Map(
+                                    staging,
+                                    0,
+                                    D3D11_MAP_READ,
+                                    0,
+                                    Some(&mut mapped),
+                                )
+                            }
+                            .map_err(|err| anyhow!("ID3D11DeviceContext::Map failed: {err}"))?;
 
-                        let _map_guard = D3d11MapGuard {
-                            context: &session.context,
-                            resource: staging,
+                            let _map_guard = D3d11MapGuard {
+                                context: &session.context,
+                                resource: staging,
+                            };
+                            if mapped.pData.is_null() {
+                                bail!("ID3D11DeviceContext::Map returned a null pData pointer");
+                            }
+
+                            let row_pitch = mapped.RowPitch as usize;
+                            let height_usize = tex_desc.Height as usize;
+                            let src_len = row_pitch.checked_mul(height_usize).ok_or_else(|| {
+                                anyhow!("DXGI mapped subresource byte length overflow")
+                            })?;
+                            // SAFETY: `mapped.pData` is non-null and mapped for CPU read for the
+                            // lifetime of `_map_guard` with at least `RowPitch * Height` readable bytes.
+                            let src_slice = unsafe {
+                                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), src_len)
+                            };
+                            copy_dxgi_staging_rows(
+                                src_slice,
+                                row_pitch,
+                                tex_desc.Width,
+                                tex_desc.Height,
+                                4,
+                            )?
                         };
-                        if mapped.pData.is_null() {
-                            bail!("ID3D11DeviceContext::Map returned a null pData pointer");
-                        }
-
-                        let row_pitch = mapped.RowPitch as usize;
-                        let height_usize = tex_desc.Height as usize;
-                        let src_len = row_pitch.checked_mul(height_usize).ok_or_else(|| {
-                            anyhow!("DXGI mapped subresource byte length overflow")
-                        })?;
-                        // SAFETY: `mapped.pData` is non-null and mapped for CPU read for the
-                        // lifetime of `_map_guard` with at least `RowPitch * Height` readable bytes.
-                        let src_slice = unsafe {
-                            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), src_len)
-                        };
-                        let packed = copy_dxgi_staging_rows(
-                            src_slice,
-                            row_pitch,
-                            tex_desc.Width,
-                            tex_desc.Height,
-                            4,
-                        )?;
                         session.last_frame =
                             Some((tex_desc.Width, tex_desc.Height, packed.clone()));
                         (tex_desc.Width, tex_desc.Height, packed)
@@ -2270,8 +2276,9 @@ impl WindowsSendInputInjector {
     }
 
     /// Returns the active [`Win32VirtualDesktopBounds`], preferring the installed output layout,
-    /// falling back to Win32 `GetSystemMetrics(SM_*VIRTUALSCREEN)` on Windows, and finally to
-    /// the configured `screen_width` x `screen_height`.
+    /// falling back to Win32 `GetSystemMetrics(SM_*VIRTUALSCREEN)` on Windows only when live
+    /// injection is enabled (`live_injection_enabled`), and finally to the configured
+    /// `screen_width` x `screen_height`.
     pub fn virtual_desktop_bounds(&self) -> Win32VirtualDesktopBounds {
         {
             let layout = self
@@ -2287,7 +2294,7 @@ impl WindowsSendInputInjector {
         }
 
         #[cfg(target_os = "windows")]
-        {
+        if self.live_injection_enabled {
             use windows::Win32::UI::WindowsAndMessaging::{
                 GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
                 SM_YVIRTUALSCREEN,
@@ -3445,6 +3452,63 @@ mod tests {
                 is_absolute: true,
             })
             .unwrap();
+        assert_eq!(injector.injected_count(), 1);
+    }
+
+    #[test]
+    fn test_win32_non_live_virtual_desktop_bounds_uses_screen_size_without_layout() {
+        let injector = WindowsSendInputInjector::new(1280, 720);
+        assert_eq!(
+            injector.virtual_desktop_bounds(),
+            Win32VirtualDesktopBounds {
+                origin_x: 0,
+                origin_y: 0,
+                width: 1280,
+                height: 720,
+            }
+        );
+
+        injector.set_screen_size(2560, 1440);
+        let bounds = injector.virtual_desktop_bounds();
+        assert_eq!(
+            bounds,
+            Win32VirtualDesktopBounds {
+                origin_x: 0,
+                origin_y: 0,
+                width: 2560,
+                height: 1440,
+            }
+        );
+
+        let layout = Win32OutputLayout {
+            monitors: Vec::new(),
+            active_monitor_id: 0,
+            virtual_desktop: Some(bounds),
+        };
+        let center_event = InputEvent::MouseMove {
+            monitor_id: 0,
+            x: 1280.0,
+            y: 720.0,
+            is_absolute: true,
+        };
+        let translated =
+            translate_input_event_to_win32_in_layout(&center_event, &layout, 2560, 1440).unwrap();
+        assert_eq!(translated.len(), 1);
+        match &translated[0] {
+            TranslatedWin32Input::Mouse { dx, dy, .. } => {
+                assert!(
+                    (*dx - 32768).abs() <= 40,
+                    "expected center dx near 32768, got {dx}"
+                );
+                assert!(
+                    (*dy - 32768).abs() <= 40,
+                    "expected center dy near 32768, got {dy}"
+                );
+            }
+            other => panic!("expected mouse translation, got {other:?}"),
+        }
+
+        injector.inject_input(&center_event).unwrap();
         assert_eq!(injector.injected_count(), 1);
     }
 }
