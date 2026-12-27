@@ -168,6 +168,20 @@ impl ClientSessionPipeline {
         mpsc::Receiver<DecodedFrameSurface>,
         mpsc::Sender<InputEvent>,
     ) {
+        Self::spawn_with_decoder::<ClientVideoDecoder>(config, wire_rx, wire_tx, channel_manager)
+    }
+
+    fn spawn_with_decoder<D: VideoDecoder + Default + 'static>(
+        config: SessionConfig,
+        wire_rx: mpsc::Receiver<WireMessage>,
+        wire_tx: mpsc::Sender<WireMessage>,
+        channel_manager: Arc<VirtualChannelManager>,
+    ) -> (
+        Self,
+        watch::Receiver<SessionState>,
+        mpsc::Receiver<DecodedFrameSurface>,
+        mpsc::Sender<InputEvent>,
+    ) {
         let (state_tx, state_rx) = watch::channel(SessionState::Connecting);
         let (video_tx, video_rx) = mpsc::channel(128);
         let (input_tx, mut input_rx) = mpsc::channel(256);
@@ -235,7 +249,7 @@ impl ClientSessionPipeline {
             state_tx: state_tx.clone(),
         };
         let demux_handle = tokio::spawn(async move {
-            Self::demux_loop(wire_rx, demux_ctx).await;
+            Self::demux_loop::<D>(wire_rx, demux_ctx).await;
         });
 
         // Task 2: Outbound input capture event queue
@@ -379,7 +393,10 @@ impl ClientSessionPipeline {
     }
 
     /// Asynchronous demuxing loop for incoming wire packets.
-    async fn demux_loop(mut wire_rx: mpsc::Receiver<WireMessage>, ctx: DemuxContext) {
+    async fn demux_loop<D: VideoDecoder + Default + 'static>(
+        mut wire_rx: mpsc::Receiver<WireMessage>,
+        ctx: DemuxContext,
+    ) {
         let DemuxContext {
             video_tx,
             wire_tx_feedback,
@@ -411,7 +428,7 @@ impl ClientSessionPipeline {
         };
 
         let process_messages = async {
-            let mut decoder = ClientVideoDecoder::new();
+            let mut decoder = D::default();
             while let Some(msg) = wire_rx.recv().await {
                 match msg {
                     WireMessage::Handshake(h) => {
@@ -476,11 +493,11 @@ impl ClientSessionPipeline {
 
                         let decode_start = Instant::now();
                         let decode_result = if frame.codec == VideoCodec::RawBgra {
-                            decoder.decode(&frame)
+                            decoder.decode_optional(&frame)
                         } else {
                             let mut active_decoder = decoder;
                             match tokio::task::spawn_blocking(move || {
-                                let res = active_decoder.decode(&frame);
+                                let res = active_decoder.decode_optional(&frame);
                                 (active_decoder, res)
                             })
                             .await
@@ -490,7 +507,7 @@ impl ClientSessionPipeline {
                                     res
                                 }
                                 Err(join_err) => {
-                                    decoder = ClientVideoDecoder::new();
+                                    decoder = D::default();
                                     Err(anyhow::anyhow!(
                                         "video decoder task failed to join: {join_err}"
                                     ))
@@ -498,7 +515,14 @@ impl ClientSessionPipeline {
                             }
                         };
                         let decoded_surface = match decode_result {
-                            Ok(surface) => surface,
+                            Ok(Some(surface)) => surface,
+                            Ok(None) => {
+                                debug!(
+                                    frame_id = frame_idx,
+                                    "Video decoder buffered frame pending more input; deferring output"
+                                );
+                                continue;
+                            }
                             Err(e) => {
                                 warn!(
                                     frame_id = frame_idx,
@@ -1186,6 +1210,133 @@ mod tests {
             ack,
             WireMessage::Control(ControlMessage::FrameAck { frame_id: 2, .. })
         ));
+    }
+
+    #[derive(Default)]
+    struct MockBufferingDecoder;
+
+    impl VideoDecoder for MockBufferingDecoder {
+        fn decode(&mut self, _frame: &VideoFrameMessage) -> anyhow::Result<DecodedFrameSurface> {
+            anyhow::bail!("unexpected direct decode() call; expected decode_optional()")
+        }
+
+        fn decode_optional(
+            &mut self,
+            frame: &VideoFrameMessage,
+        ) -> anyhow::Result<Option<DecodedFrameSurface>> {
+            if frame.frame_id == 1 {
+                Ok(None)
+            } else {
+                Ok(Some(DecodedFrameSurface {
+                    frame_index: frame.frame_id,
+                    width: frame.width,
+                    height: frame.height,
+                    format: PixelFormat::Bgra8,
+                    data: vec![0x5A; (frame.width * frame.height * 4) as usize],
+                    timestamp_us: frame.timestamp_us,
+                }))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_client_session_pipeline_handles_buffering_decoder_none_without_loss_report() {
+        let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
+        let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(32);
+
+        let (_pipeline, mut state_rx, mut video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_decoder::<MockBufferingDecoder>(
+                SessionConfig::default(),
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
+
+        let hello = with_timeout("ClientHello", client_to_host_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            hello,
+            WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
+        ));
+
+        host_to_client_tx
+            .send(WireMessage::Handshake(HandshakeMessage::AuthResponse {
+                success: true,
+                error_message: None,
+                session_token: Some("test-token".to_string()),
+            }))
+            .await
+            .unwrap();
+        with_timeout("Active state", async {
+            loop {
+                if *state_rx.borrow_and_update() == SessionState::Active {
+                    break;
+                }
+                state_rx.changed().await.unwrap();
+            }
+        })
+        .await;
+
+        // Frame 1 is buffered by the decoder (returns Ok(None)): must produce neither LossReport
+        // nor FrameAck, and must not deliver a frame to video_rx.
+        host_to_client_tx
+            .send(WireMessage::Video(VideoFrameMessage {
+                frame_id: 1,
+                monitor_id: 1,
+                timestamp_us: 1000,
+                codec: VideoCodec::AV1,
+                is_keyframe: true,
+                width: 4,
+                height: 4,
+                stride: 4,
+                format: PixelFormat::NV12,
+                payload: vec![0x01, 0x02, 0x03, 0x04],
+            }))
+            .await
+            .unwrap();
+
+        // Frame 2 produces a decoded surface.
+        host_to_client_tx
+            .send(WireMessage::Video(VideoFrameMessage {
+                frame_id: 2,
+                monitor_id: 1,
+                timestamp_us: 2000,
+                codec: VideoCodec::AV1,
+                is_keyframe: false,
+                width: 4,
+                height: 4,
+                stride: 4,
+                format: PixelFormat::NV12,
+                payload: vec![0x05, 0x06, 0x07, 0x08],
+            }))
+            .await
+            .unwrap();
+
+        let decoded = with_timeout("decoded frame 2", video_rx.recv())
+            .await
+            .expect("video_rx closed unexpectedly");
+        assert_eq!(decoded.frame_index, 2);
+        assert_eq!(decoded.width, 4);
+        assert_eq!(decoded.height, 4);
+        assert_eq!(decoded.format, PixelFormat::Bgra8);
+        assert_eq!(decoded.data, vec![0x5A; 64]);
+
+        // Because client_to_host_rx is FIFO, receiving FrameAck { frame_id: 2 } immediately
+        // proves frame 1 emitted neither LossReport nor FrameAck.
+        let ack = with_timeout("FrameAck 2", client_to_host_rx.recv())
+            .await
+            .expect("client_to_host_rx closed unexpectedly");
+        assert!(matches!(
+            ack,
+            WireMessage::Control(ControlMessage::FrameAck {
+                frame_id: 2,
+                monitor_id: 1,
+                ..
+            })
+        ));
+        assert!(client_to_host_rx.try_recv().is_err());
+        assert_eq!(*state_rx.borrow(), SessionState::Active);
     }
 
     #[tokio::test]

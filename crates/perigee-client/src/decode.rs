@@ -48,6 +48,16 @@ fn ensure_gst_init() -> Result<()> {
 /// Decodes incoming protocol [`VideoFrameMessage`] frames into CPU-accessible [`DecodedFrameSurface`] buffers.
 pub trait VideoDecoder: Send {
     fn decode(&mut self, frame: &VideoFrameMessage) -> Result<DecodedFrameSurface>;
+
+    /// Decodes a video frame, returning `Ok(None)` when the underlying decoder is buffering
+    /// initial input frames (e.g., Windows Media Foundation `MF_E_TRANSFORM_NEED_MORE_INPUT`)
+    /// without treating the buffering state as a fatal decode error.
+    fn decode_optional(
+        &mut self,
+        frame: &VideoFrameMessage,
+    ) -> Result<Option<DecodedFrameSurface>> {
+        self.decode(frame).map(Some)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -701,6 +711,36 @@ impl VideoDecoder for ClientVideoDecoder {
                 )
             }
         }
+    }
+
+    fn decode_optional(
+        &mut self,
+        frame: &VideoFrameMessage,
+    ) -> Result<Option<DecodedFrameSurface>> {
+        #[cfg(target_os = "windows")]
+        match frame.codec {
+            VideoCodec::AV1 => {
+                let decoder = match self.av1_decoder.as_mut() {
+                    Some(decoder) => decoder,
+                    None => self
+                        .av1_decoder
+                        .insert(MediaFoundationVideoDecoder::new(VideoCodec::AV1, true)?),
+                };
+                return decoder.decode_optional(frame);
+            }
+            VideoCodec::H264 => {
+                let decoder = match self.h264_decoder.as_mut() {
+                    Some(decoder) => decoder,
+                    None => self
+                        .h264_decoder
+                        .insert(MediaFoundationVideoDecoder::new(VideoCodec::H264, true)?),
+                };
+                return decoder.decode_optional(frame);
+            }
+            _ => {}
+        }
+
+        self.decode(frame).map(Some)
     }
 }
 
