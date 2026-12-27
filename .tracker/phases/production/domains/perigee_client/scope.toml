@@ -51,3 +51,10 @@ title = "Implement Windows MediaFoundationVideoDecoder + nv12_to_bgra8 (decode_m
 status = "closed"
 severity = "medium"
 created_at = "2026-12-27T15:12:36Z"
+
+[[items.tasks]]
+id = "TASK-0224"
+title = "Fix Windows Media Foundation client decoder: E0508 destructure (BUG-0105), IMFMediaEventGenerator async MFT loop (BUG-0108), MF_E_TRANSFORM_NEED_MORE_INPUT buffering via VideoDecoder::decode_optional + session.rs wiring (BUG-0109), and RAII ShutdownObject (BUG-0110; Carbon escalation candidate)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-27T20:49:26Z"

@@ -179,3 +179,17 @@ title = 'Extend HostCodec with H264, wire #[cfg(target_os = "windows")] build_li
 status = "closed"
 severity = "medium"
 created_at = "2026-12-27T15:12:36Z"
+
+[[items.tasks]]
+id = "TASK-0222"
+title = "Fix Windows HostTool::Snapshot encode_ppm arity (BUG-0104), DxgiFrameGuard E0502 borrow conflict (BUG-0106), and non-live virtual_desktop_bounds() GetSystemMetrics leak (BUG-0107)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-27T20:49:26Z"
+
+[[items.tasks]]
+id = "TASK-0223"
+title = "Fix Windows Media Foundation host encoder: E0508 destructure (BUG-0105), IMFMediaEventGenerator async MFT loop (BUG-0108), CODECAPI_AVLowLatencyMode ordering + MF_E_TRANSFORM_NEED_MORE_INPUT buffering via VideoEncoder::encode_optional + daemon.rs wiring (BUG-0109), RAII ShutdownObject + true CleanPoint keyframes (BUG-0110; Carbon escalation candidate)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-27T20:49:26Z"
