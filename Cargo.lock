@@ -2405,6 +2405,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wgpu",
+ "windows",
  "winit",
 ]
 

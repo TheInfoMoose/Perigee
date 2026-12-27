@@ -217,6 +217,21 @@ pub enum VideoCodec {
     RawBgra,
 }
 
+/// Selects the highest-priority video codec offered by the host that the client also supports.
+///
+/// Iterates `host_supported` in host priority order (callers place [`VideoCodec::AV1`] ahead of
+/// [`VideoCodec::H264`] so `AV1` is primary and `H264` is baseline fallback) and returns the first
+/// codec present in `client_supported`, or `None` when either slice is empty or disjoint.
+pub fn negotiate_video_codec(
+    host_supported: &[VideoCodec],
+    client_supported: &[VideoCodec],
+) -> Option<VideoCodec> {
+    host_supported
+        .iter()
+        .copied()
+        .find(|codec| client_supported.contains(codec))
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PixelFormat {
     NV12,
@@ -442,5 +457,39 @@ mod tests {
         let bytes = encode_wire_message(&hello).unwrap();
         let restored = decode_wire_message(&bytes).unwrap();
         assert_eq!(hello, restored);
+    }
+
+    #[test]
+    fn test_negotiate_video_codec_av1_primary_h264_baseline_and_disjoint() {
+        assert_eq!(
+            negotiate_video_codec(
+                &[VideoCodec::AV1, VideoCodec::H264],
+                &[VideoCodec::H264, VideoCodec::AV1, VideoCodec::RawBgra],
+            ),
+            Some(VideoCodec::AV1)
+        );
+        assert_eq!(
+            negotiate_video_codec(
+                &[VideoCodec::AV1, VideoCodec::H264],
+                &[VideoCodec::H264, VideoCodec::RawBgra],
+            ),
+            Some(VideoCodec::H264)
+        );
+        assert_eq!(
+            negotiate_video_codec(&[VideoCodec::H264], &[VideoCodec::AV1, VideoCodec::H264]),
+            Some(VideoCodec::H264)
+        );
+        assert_eq!(
+            negotiate_video_codec(&[VideoCodec::AV1, VideoCodec::H264], &[VideoCodec::H265]),
+            None
+        );
+        assert_eq!(
+            negotiate_video_codec(&[], &[VideoCodec::AV1, VideoCodec::H264]),
+            None
+        );
+        assert_eq!(
+            negotiate_video_codec(&[VideoCodec::AV1, VideoCodec::H264], &[]),
+            None
+        );
     }
 }

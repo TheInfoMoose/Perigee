@@ -7,6 +7,7 @@ use perigee_protocol::{
     MonitorInfo, MouseButtonCode, PixelFormat, ProtocolError, TopologyMessage, TouchPhase,
     VideoCodec, VideoFrameMessage, VirtualChannelMessage, WheelUnit, WireMessage,
     decode_length_prefixed, decode_wire_message, encode_length_prefixed, encode_wire_message,
+    negotiate_video_codec,
 };
 
 /// Helper that validates both raw datagram (`encode_wire_message` / `decode_wire_message`)
@@ -438,4 +439,54 @@ fn test_incomplete_and_corrupted_frames_rejected() {
     let bad_err = decode_length_prefixed(&invalid_variant_frame)
         .expect_err("Invalid discriminant must fail with ProtocolError::Serialization");
     assert!(matches!(bad_err, ProtocolError::Serialization(_)));
+}
+
+#[test]
+fn test_h264_frame_and_codec_negotiation_wire_roundtrip() {
+    let client_hello = WireMessage::Handshake(HandshakeMessage::ClientHello {
+        protocol_version: 1,
+        client_id: "testuser-client-001".to_string(),
+        client_name: "Perigee Test Viewer".to_string(),
+        supported_codecs: vec![VideoCodec::AV1, VideoCodec::H264, VideoCodec::RawBgra],
+    });
+
+    let framed_hello =
+        encode_length_prefixed(&client_hello).expect("encode_length_prefixed ClientHello");
+    let decoded_hello =
+        decode_length_prefixed(&framed_hello).expect("decode_length_prefixed ClientHello");
+    assert_eq!(decoded_hello, client_hello);
+
+    let WireMessage::Handshake(HandshakeMessage::ClientHello {
+        supported_codecs, ..
+    }) = decoded_hello
+    else {
+        panic!("expected ClientHello after roundtrip");
+    };
+    assert_eq!(
+        negotiate_video_codec(&[VideoCodec::AV1, VideoCodec::H264], &supported_codecs),
+        Some(VideoCodec::AV1)
+    );
+    assert_eq!(
+        negotiate_video_codec(&[VideoCodec::H264], &supported_codecs),
+        Some(VideoCodec::H264)
+    );
+
+    let h264_frame = WireMessage::Video(VideoFrameMessage {
+        frame_id: 42,
+        monitor_id: 1,
+        timestamp_us: 33_333,
+        codec: VideoCodec::H264,
+        is_keyframe: true,
+        width: 1920,
+        height: 1080,
+        stride: 1920 * 4,
+        format: PixelFormat::NV12,
+        payload: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x28],
+    });
+
+    let framed_video =
+        encode_length_prefixed(&h264_frame).expect("encode_length_prefixed H264 VideoFrameMessage");
+    let decoded_video = decode_length_prefixed(&framed_video)
+        .expect("decode_length_prefixed H264 VideoFrameMessage");
+    assert_eq!(decoded_video, h264_frame);
 }
