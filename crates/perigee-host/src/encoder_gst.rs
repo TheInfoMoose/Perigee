@@ -1,4 +1,5 @@
-//! GStreamer-backed AV1 video encoder (`vaav1enc` hardware VA-API preferred, `av1enc` software fallback).
+//! GStreamer-backed AV1 and H.264 video encoders (`vaav1enc`/`vah264enc` hardware VA-API
+//! preferred, with `av1enc` and `openh264enc`/`x264enc` software fallbacks).
 
 use std::sync::OnceLock;
 
@@ -41,60 +42,99 @@ struct ActivePipeline {
 impl ActivePipeline {
     fn shutdown(&self) {
         if let Err(err) = self.appsrc.end_of_stream() {
-            debug!(error = ?err, "GStreamer AV1 encoder appsrc end_of_stream returned error during shutdown");
+            debug!(error = ?err, "GStreamer encoder appsrc end_of_stream returned error during shutdown");
         }
         if let Err(err) = self.pipeline.set_state(gst::State::Null) {
-            warn!(error = %err, "failed to transition GStreamer AV1 encoder pipeline to Null");
+            warn!(error = %err, "failed to transition GStreamer encoder pipeline to Null");
         }
     }
 }
 
-/// Live AV1 encoder backed by GStreamer (`vaav1enc` hardware VA-API when available and enabled,
-/// with automatic software fallback to `av1enc`).
-pub struct GstreamerAv1Encoder {
+fn select_software_element(codec: VideoCodec) -> Result<&'static str> {
+    match codec {
+        VideoCodec::AV1 => Ok("av1enc"),
+        VideoCodec::H264 => {
+            if gst::ElementFactory::find("openh264enc").is_some() {
+                Ok("openh264enc")
+            } else if gst::ElementFactory::find("x264enc").is_some() {
+                Ok("x264enc")
+            } else {
+                bail!("no GStreamer software H.264 encoder found (tried openh264enc, x264enc)")
+            }
+        }
+        other => bail!("unsupported codec for GstreamerVideoEncoder: {other:?}"),
+    }
+}
+
+fn hardware_element_for_codec(codec: VideoCodec) -> Result<&'static str> {
+    match codec {
+        VideoCodec::AV1 => Ok("vaav1enc"),
+        VideoCodec::H264 => Ok("vah264enc"),
+        other => bail!("unsupported codec for GstreamerVideoEncoder: {other:?}"),
+    }
+}
+
+/// Live AV1 / H.264 encoder backed by GStreamer (`vaav1enc` / `vah264enc` hardware VA-API when
+/// available and enabled, with automatic software fallback to `av1enc` or
+/// `openh264enc`/`x264enc`).
+pub struct GstreamerVideoEncoder {
     config: EncoderConfig,
     use_vaapi: bool,
+    active_element: &'static str,
     frame_counter: u64,
     active: Option<ActivePipeline>,
 }
 
-impl GstreamerAv1Encoder {
-    /// Creates a new GStreamer AV1 encoder, initializing GStreamer and validating configuration.
+impl GstreamerVideoEncoder {
+    /// Creates a new GStreamer video encoder for `VideoCodec::AV1` or `VideoCodec::H264`,
+    /// initializing GStreamer and validating configuration.
     pub fn new(config: EncoderConfig) -> Result<Self> {
         ensure_gst_init()?;
+        if !matches!(config.codec, VideoCodec::AV1 | VideoCodec::H264) {
+            bail!(
+                "GstreamerVideoEncoder only supports AV1 and H264, got {:?}",
+                config.codec
+            );
+        }
         if config.target_fps == 0 {
             bail!("target_fps must be non-zero");
         }
         if config.target_bitrate_kbps == 0 {
             bail!("target_bitrate_kbps must be non-zero");
         }
-        let use_vaapi = config.enable_hardware_accel && Self::is_vaapi_available();
+        let hw_element = hardware_element_for_codec(config.codec)?;
+        let use_vaapi =
+            config.enable_hardware_accel && gst::ElementFactory::find(hw_element).is_some();
+        let active_element = if use_vaapi {
+            hw_element
+        } else {
+            select_software_element(config.codec)?
+        };
         info!(
-            element = if use_vaapi { "vaav1enc" } else { "av1enc" },
+            codec = ?config.codec,
+            element = active_element,
             target_fps = config.target_fps,
             target_bitrate_kbps = config.target_bitrate_kbps,
             keyframe_interval = config.keyframe_interval,
-            "Initialized GstreamerAv1Encoder"
+            "Initialized GstreamerVideoEncoder"
         );
         Ok(Self {
             config,
             use_vaapi,
+            active_element,
             frame_counter: 0,
             active: None,
         })
     }
 
-    /// Returns `true` if GStreamer's VA-API AV1 hardware encoder (`vaav1enc`) is available.
-    pub fn is_vaapi_available() -> bool {
-        if ensure_gst_init().is_err() {
-            return false;
-        }
-        gst::ElementFactory::find("vaav1enc").is_some()
+    /// Returns the GStreamer encoder element name selected for this instance.
+    pub fn active_element_name(&self) -> &'static str {
+        self.active_element
     }
 
-    /// Returns the GStreamer encoder element name selected for this instance (`"vaav1enc"` or `"av1enc"`).
-    pub fn active_element_name(&self) -> &'static str {
-        if self.use_vaapi { "vaav1enc" } else { "av1enc" }
+    /// Returns the video codec configured for this encoder.
+    pub fn codec(&self) -> VideoCodec {
+        self.config.codec
     }
 
     /// Returns a reference to the current encoder configuration.
@@ -108,13 +148,19 @@ impl GstreamerAv1Encoder {
         }
     }
 
-    fn fallback_to_software(&mut self, reason: &anyhow::Error) {
+    fn fallback_to_software(&mut self, reason: &anyhow::Error) -> Result<()> {
+        let sw_element = select_software_element(self.config.codec)?;
         warn!(
+            codec = ?self.config.codec,
+            from = self.active_element,
+            to = sw_element,
             error = %reason,
-            "Hardware vaav1enc failed at runtime; falling back to software av1enc"
+            "Hardware GStreamer encoder failed at runtime; falling back to software"
         );
         self.tear_down_pipeline();
         self.use_vaapi = false;
+        self.active_element = sw_element;
+        Ok(())
     }
 
     fn build_pipeline(
@@ -128,7 +174,7 @@ impl GstreamerAv1Encoder {
         let pipeline = gst::Pipeline::new();
 
         let appsrc = gst_app::AppSrc::builder()
-            .name("perigee-av1-src")
+            .name("perigee-vid-src")
             .is_live(true)
             .format(gst::Format::Time)
             .build();
@@ -141,13 +187,13 @@ impl GstreamerAv1Encoder {
             "videoconvert"
         };
         let converter = gst::ElementFactory::make(converter_name)
-            .name("perigee-av1-convert")
+            .name("perigee-vid-convert")
             .build()
             .with_context(|| format!("failed to create GStreamer element `{converter_name}`"))?;
 
         let enc_input_format = if self.use_vaapi { "NV12" } else { "I420" };
         let capsfilter = gst::ElementFactory::make("capsfilter")
-            .name("perigee-av1-conv-caps")
+            .name("perigee-vid-conv-caps")
             .property(
                 "caps",
                 gst::Caps::builder("video/x-raw")
@@ -159,47 +205,69 @@ impl GstreamerAv1Encoder {
 
         let encoder_name = self.active_element_name();
         let encoder = gst::ElementFactory::make(encoder_name)
-            .name("perigee-av1-enc")
+            .name("perigee-vid-enc")
             .build()
             .with_context(|| format!("failed to create GStreamer encoder `{encoder_name}`"))?;
 
-        configure_encoder_element(&encoder, self.use_vaapi, &self.config);
+        configure_encoder_element(&encoder, encoder_name, self.use_vaapi, &self.config);
 
-        let sink_caps = gst::Caps::builder("video/x-av1")
-            .field("stream-format", "obu-stream")
-            .field("alignment", "tu")
-            .build();
+        let sink_caps = match self.config.codec {
+            VideoCodec::AV1 => gst::Caps::builder("video/x-av1")
+                .field("stream-format", "obu-stream")
+                .field("alignment", "tu")
+                .build(),
+            VideoCodec::H264 => gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .build(),
+            other => bail!("unsupported codec for GstreamerVideoEncoder: {other:?}"),
+        };
         let appsink = gst_app::AppSink::builder()
-            .name("perigee-av1-sink")
+            .name("perigee-vid-sink")
             .caps(&sink_caps)
             .max_buffers(APPSINK_MAX_BUFFERS)
             .sync(false)
             .build();
 
-        if let Ok(av1parse) = gst::ElementFactory::make("av1parse")
-            .name("perigee-av1-parse")
-            .build()
-        {
+        let parser: Option<gst::Element> = match self.config.codec {
+            VideoCodec::AV1 => gst::ElementFactory::make("av1parse")
+                .name("perigee-vid-parse")
+                .build()
+                .ok(),
+            VideoCodec::H264 => {
+                let h264parse = gst::ElementFactory::make("h264parse")
+                    .name("perigee-vid-parse")
+                    .build()
+                    .context("failed to create GStreamer element `h264parse`")?;
+                if h264parse.find_property("config-interval").is_some() {
+                    h264parse.set_property("config-interval", -1i32);
+                }
+                Some(h264parse)
+            }
+            other => bail!("unsupported codec for GstreamerVideoEncoder: {other:?}"),
+        };
+
+        if let Some(parser) = parser {
             pipeline
                 .add_many([
                     appsrc.upcast_ref(),
                     &converter,
                     &capsfilter,
                     &encoder,
-                    &av1parse,
+                    &parser,
                     appsink.upcast_ref(),
                 ])
-                .context("failed to add elements to GStreamer AV1 encoder pipeline")?;
+                .context("failed to add elements to GStreamer encoder pipeline")?;
 
             gst::Element::link_many([
                 appsrc.upcast_ref(),
                 &converter,
                 &capsfilter,
                 &encoder,
-                &av1parse,
+                &parser,
                 appsink.upcast_ref(),
             ])
-            .context("failed to link GStreamer AV1 encoder pipeline")?;
+            .context("failed to link GStreamer encoder pipeline")?;
         } else {
             pipeline
                 .add_many([
@@ -209,7 +277,7 @@ impl GstreamerAv1Encoder {
                     &encoder,
                     appsink.upcast_ref(),
                 ])
-                .context("failed to add elements to GStreamer AV1 encoder pipeline")?;
+                .context("failed to add elements to GStreamer encoder pipeline")?;
 
             gst::Element::link_many([
                 appsrc.upcast_ref(),
@@ -218,20 +286,21 @@ impl GstreamerAv1Encoder {
                 &encoder,
                 appsink.upcast_ref(),
             ])
-            .context("failed to link GStreamer AV1 encoder pipeline")?;
+            .context("failed to link GStreamer encoder pipeline")?;
         }
 
         pipeline
             .set_state(gst::State::Playing)
-            .context("failed to transition GStreamer AV1 encoder pipeline to Playing")?;
+            .context("failed to transition GStreamer encoder pipeline to Playing")?;
 
         debug!(
+            codec = ?self.config.codec,
             element = encoder_name,
             converter = converter_name,
             width,
             height,
             ?pixel_format,
-            "Built GStreamer AV1 encoder pipeline"
+            "Built GStreamer video encoder pipeline"
         );
 
         Ok(ActivePipeline {
@@ -268,8 +337,9 @@ impl GstreamerAv1Encoder {
         }
         self.active
             .as_mut()
-            .ok_or_else(|| anyhow!("GStreamer AV1 encoder pipeline was not initialized"))
+            .ok_or_else(|| anyhow!("GStreamer video encoder pipeline was not initialized"))
     }
+
     fn encode_once(
         &mut self,
         frame: &CapturedFrame,
@@ -282,6 +352,7 @@ impl GstreamerAv1Encoder {
         let packed_len = row_bytes * height;
 
         let target_fps = self.config.target_fps;
+        let codec = self.config.codec;
         let active = self.ensure_pipeline(frame.width, frame.height, frame.pixel_format)?;
 
         let frame_idx = active.pipeline_frame_index;
@@ -336,10 +407,10 @@ impl GstreamerAv1Encoder {
 
         let Some(sample) = active.appsink.try_pull_sample(PULL_SAMPLE_TIMEOUT) else {
             let err = if let Some(bus_err) = poll_bus_error(&active.pipeline) {
-                anyhow!("GStreamer AV1 encoder pipeline error: {bus_err}")
+                anyhow!("GStreamer {codec:?} encoder pipeline error: {bus_err}")
             } else {
                 anyhow!(
-                    "timed out waiting for encoded AV1 frame from GStreamer appsink after {}s",
+                    "timed out waiting for encoded {codec:?} frame from GStreamer appsink after {}s",
                     PULL_SAMPLE_TIMEOUT.seconds()
                 )
             };
@@ -354,7 +425,7 @@ impl GstreamerAv1Encoder {
         let is_keyframe = frame_idx == 0 || !out_buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
         let map = match out_buf
             .map_readable()
-            .context("failed to map encoded AV1 buffer readable")
+            .with_context(|| format!("failed to map encoded {codec:?} buffer readable"))
         {
             Ok(map) => map,
             Err(err) => {
@@ -374,10 +445,11 @@ impl GstreamerAv1Encoder {
     ) -> Result<(Vec<u8>, bool)> {
         let (mut payload, mut is_keyframe) = self.encode_once(frame, force_keyframe)?;
 
-        // Older GStreamer aom plugins (e.g. 1.22.0) ignore GstForceKeyUnit; rebuild the
-        // pipeline on demand so forced keyframes always emit a true AV1 keyframe + headers.
+        // Some GStreamer encoder plugins ignore GstForceKeyUnit; rebuild the pipeline on
+        // demand so forced keyframes always emit a true keyframe + sequence headers.
         if force_keyframe && !is_keyframe {
             debug!(
+                codec = ?self.config.codec,
                 element = self.active_element_name(),
                 "GStreamer encoder ignored GstForceKeyUnit; rebuilding pipeline for forced keyframe"
             );
@@ -389,32 +461,38 @@ impl GstreamerAv1Encoder {
     }
 }
 
-impl Drop for GstreamerAv1Encoder {
+impl Drop for GstreamerVideoEncoder {
     fn drop(&mut self) {
         self.tear_down_pipeline();
     }
 }
 
-impl VideoEncoder for GstreamerAv1Encoder {
+impl VideoEncoder for GstreamerVideoEncoder {
     fn encode(&mut self, frame: &CapturedFrame, force_keyframe: bool) -> Result<VideoFrameMessage> {
         validate_frame(frame)?;
 
-        let (payload, is_keyframe) = match self.encode_with_keyframe_retry(frame, force_keyframe) {
+        let next_frame_number = self.frame_counter + 1;
+        let keyframe_interval = u64::from(self.config.keyframe_interval.max(1));
+        let need_keyframe = next_frame_number == 1
+            || force_keyframe
+            || next_frame_number.is_multiple_of(keyframe_interval);
+
+        let (payload, is_keyframe) = match self.encode_with_keyframe_retry(frame, need_keyframe) {
             Ok(encoded) => encoded,
             Err(err) if self.use_vaapi => {
-                self.fallback_to_software(&err);
-                self.encode_with_keyframe_retry(frame, force_keyframe)?
+                self.fallback_to_software(&err)?;
+                self.encode_with_keyframe_retry(frame, need_keyframe)?
             }
             Err(err) => return Err(err),
         };
 
-        self.frame_counter += 1;
+        self.frame_counter = next_frame_number;
 
         Ok(VideoFrameMessage {
             frame_id: self.frame_counter,
             monitor_id: frame.display_id,
             timestamp_us: frame.timestamp_us,
-            codec: VideoCodec::AV1,
+            codec: self.config.codec,
             is_keyframe,
             width: frame.width,
             height: frame.height,
@@ -430,12 +508,18 @@ impl VideoEncoder for GstreamerAv1Encoder {
         }
         self.config.target_bitrate_kbps = target_bitrate_kbps;
         if let Some(active) = &self.active {
-            apply_bitrate_property(&active.encoder, self.use_vaapi, target_bitrate_kbps);
+            apply_bitrate_property(
+                &active.encoder,
+                self.active_element,
+                self.use_vaapi,
+                target_bitrate_kbps,
+            );
         }
         debug!(
+            codec = ?self.config.codec,
             target_bitrate_kbps,
             element = self.active_element_name(),
-            "Updated GStreamer AV1 target bitrate"
+            "Updated GStreamer target bitrate"
         );
         Ok(())
     }
@@ -451,11 +535,60 @@ impl VideoEncoder for GstreamerAv1Encoder {
             active.appsrc.set_caps(Some(&src_caps));
         }
         debug!(
+            codec = ?self.config.codec,
             target_fps,
             element = self.active_element_name(),
-            "Updated GStreamer AV1 target framerate"
+            "Updated GStreamer target framerate"
         );
         Ok(())
+    }
+}
+
+/// Live AV1 encoder backed by GStreamer (`vaav1enc` hardware VA-API when available and enabled,
+/// with automatic software fallback to `av1enc`).
+pub struct GstreamerAv1Encoder {
+    inner: GstreamerVideoEncoder,
+}
+
+impl GstreamerAv1Encoder {
+    /// Creates a new GStreamer AV1 encoder, initializing GStreamer and validating configuration.
+    pub fn new(mut config: EncoderConfig) -> Result<Self> {
+        config.codec = VideoCodec::AV1;
+        Ok(Self {
+            inner: GstreamerVideoEncoder::new(config)?,
+        })
+    }
+
+    /// Returns `true` if GStreamer's VA-API AV1 hardware encoder (`vaav1enc`) is available.
+    pub fn is_vaapi_available() -> bool {
+        if ensure_gst_init().is_err() {
+            return false;
+        }
+        gst::ElementFactory::find("vaav1enc").is_some()
+    }
+
+    /// Returns the GStreamer encoder element name selected for this instance (`"vaav1enc"` or `"av1enc"`).
+    pub fn active_element_name(&self) -> &'static str {
+        self.inner.active_element_name()
+    }
+
+    /// Returns a reference to the current encoder configuration.
+    pub fn config(&self) -> &EncoderConfig {
+        self.inner.config()
+    }
+}
+
+impl VideoEncoder for GstreamerAv1Encoder {
+    fn encode(&mut self, frame: &CapturedFrame, force_keyframe: bool) -> Result<VideoFrameMessage> {
+        self.inner.encode(frame, force_keyframe)
+    }
+
+    fn update_bitrate(&mut self, target_bitrate_kbps: u32) -> Result<()> {
+        self.inner.update_bitrate(target_bitrate_kbps)
+    }
+
+    fn update_framerate(&mut self, target_fps: u32) -> Result<()> {
+        self.inner.update_framerate(target_fps)
     }
 }
 
@@ -533,7 +666,12 @@ fn validate_frame(frame: &CapturedFrame) -> Result<()> {
     Ok(())
 }
 
-fn configure_encoder_element(encoder: &gst::Element, use_vaapi: bool, config: &EncoderConfig) {
+fn configure_encoder_element(
+    encoder: &gst::Element,
+    element_name: &str,
+    use_vaapi: bool,
+    config: &EncoderConfig,
+) {
     let keyframe_interval = config.keyframe_interval.max(1);
     if encoder
         .find_property("min-force-key-unit-interval")
@@ -542,8 +680,9 @@ fn configure_encoder_element(encoder: &gst::Element, use_vaapi: bool, config: &E
         encoder.set_property("min-force-key-unit-interval", 0u64);
     }
 
+    apply_bitrate_property(encoder, element_name, use_vaapi, config.target_bitrate_kbps);
+
     if use_vaapi {
-        apply_bitrate_property(encoder, true, config.target_bitrate_kbps);
         if encoder.find_property("key-int-max").is_some() {
             encoder.set_property("key-int-max", keyframe_interval);
         }
@@ -553,8 +692,7 @@ fn configure_encoder_element(encoder: &gst::Element, use_vaapi: bool, config: &E
         if encoder.find_property("target-usage").is_some() {
             encoder.set_property("target-usage", 7u32);
         }
-    } else {
-        apply_bitrate_property(encoder, false, config.target_bitrate_kbps);
+    } else if element_name == "av1enc" {
         if encoder.find_property("usage-profile").is_some() {
             encoder.set_property_from_str("usage-profile", "realtime");
         }
@@ -576,11 +714,49 @@ fn configure_encoder_element(encoder: &gst::Element, use_vaapi: bool, config: &E
                 keyframe_interval.min(i32::MAX as u32) as i32,
             );
         }
+    } else if element_name == "openh264enc" {
+        if encoder.find_property("rate-control").is_some() {
+            encoder.set_property_from_str("rate-control", "bitrate");
+        }
+        if encoder.find_property("complexity").is_some() {
+            encoder.set_property_from_str("complexity", "low");
+        }
+        if encoder.find_property("enable-frame-skip").is_some() {
+            encoder.set_property("enable-frame-skip", false);
+        }
+        if encoder.find_property("gop-size").is_some() {
+            encoder.set_property("gop-size", keyframe_interval);
+        }
+    } else if element_name == "x264enc" {
+        if encoder.find_property("tune").is_some() {
+            encoder.set_property_from_str("tune", "zerolatency");
+        }
+        if encoder.find_property("speed-preset").is_some() {
+            encoder.set_property_from_str("speed-preset", "ultrafast");
+        }
+        if encoder.find_property("byte-stream").is_some() {
+            encoder.set_property("byte-stream", true);
+        }
+        if encoder.find_property("key-int-max").is_some() {
+            encoder.set_property("key-int-max", keyframe_interval);
+        }
     }
 }
 
-fn apply_bitrate_property(encoder: &gst::Element, use_vaapi: bool, target_bitrate_kbps: u32) {
-    let prop = if use_vaapi {
+fn apply_bitrate_property(
+    encoder: &gst::Element,
+    element_name: &str,
+    use_vaapi: bool,
+    target_bitrate_kbps: u32,
+) {
+    if element_name == "openh264enc" {
+        // openh264enc expects bits per second.
+        if encoder.find_property("bitrate").is_some() {
+            encoder.set_property("bitrate", target_bitrate_kbps.saturating_mul(1000));
+        }
+        return;
+    }
+    let prop = if use_vaapi || element_name == "x264enc" {
         "bitrate"
     } else {
         "target-bitrate"
@@ -744,18 +920,19 @@ mod tests {
             .encode(&frame, true)
             .expect("initial software encode should populate active pipeline");
         assert_eq!(initial.codec, VideoCodec::AV1);
-        assert!(encoder.active.is_some());
+        assert!(encoder.inner.active.is_some());
 
         // Fault the active pipeline and flip use_vaapi so VideoEncoder::encode's runtime
         // `Err(err) if self.use_vaapi` branch performs the fallback to software av1enc.
         encoder
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
             .appsrc
             .end_of_stream()
             .expect("end_of_stream should succeed");
-        encoder.use_vaapi = true;
+        encoder.inner.use_vaapi = true;
 
         let msg = encoder
             .encode(&frame, true)
@@ -764,11 +941,12 @@ mod tests {
         assert!(msg.is_keyframe);
         assert!(!msg.payload.is_empty());
         assert_eq!(encoder.active_element_name(), "av1enc");
-        assert!(encoder.active.is_some());
+        assert!(encoder.inner.active.is_some());
 
         // Now fault the software pipeline with use_vaapi == false: encode should fail and
         // tear down encoder.active, then rebuild and succeed on the subsequent encode.
         encoder
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
@@ -779,7 +957,7 @@ mod tests {
         let fault_err = encoder.encode(&frame, false);
         assert!(fault_err.is_err(), "encode on faulted pipeline should fail");
         assert!(
-            encoder.active.is_none(),
+            encoder.inner.active.is_none(),
             "failed encode should tear down active pipeline"
         );
 
@@ -789,7 +967,7 @@ mod tests {
         assert_eq!(recovered.codec, VideoCodec::AV1);
         assert!(!recovered.payload.is_empty());
         assert!(recovered.is_keyframe);
-        assert!(encoder.active.is_some());
+        assert!(encoder.inner.active.is_some());
     }
 
     #[test]
@@ -823,6 +1001,7 @@ mod tests {
             .encode(&f1, true)
             .expect("frame 1 at 30 fps should encode");
         let pts_after_1 = encoder
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
@@ -833,6 +1012,7 @@ mod tests {
             .encode(&f2, false)
             .expect("frame 2 at 30 fps should encode");
         let pts_after_2 = encoder
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
@@ -847,6 +1027,7 @@ mod tests {
             .encode(&f3, false)
             .expect("frame 3 at 60 fps should encode");
         let pts_after_3 = encoder
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
@@ -857,10 +1038,71 @@ mod tests {
             .encode(&f4, false)
             .expect("frame 4 at 60 fps should encode");
         let pts_after_4 = encoder
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
             .next_pts_ns;
         assert!(pts_after_4 > pts_after_3);
+    }
+
+    fn has_annex_b_start_code(payload: &[u8]) -> bool {
+        payload.starts_with(&[0x00, 0x00, 0x00, 0x01])
+            || payload.starts_with(&[0x00, 0x00, 0x01])
+            || payload.windows(4).any(|w| w == [0x00, 0x00, 0x00, 0x01])
+            || payload.windows(3).any(|w| w == [0x00, 0x00, 0x01])
+    }
+
+    #[test]
+    fn test_gstreamer_h264_encoder_produces_annex_b_keyframes_and_delta_frames() {
+        let mut encoder = GstreamerVideoEncoder::new(EncoderConfig {
+            codec: VideoCodec::H264,
+            width: 128,
+            height: 128,
+            target_fps: 30,
+            target_bitrate_kbps: 1000,
+            enable_hardware_accel: false,
+            keyframe_interval: 60,
+        })
+        .expect("GstreamerVideoEncoder::new should succeed for H.264 software");
+        assert_eq!(encoder.codec(), VideoCodec::H264);
+        assert!(
+            matches!(encoder.active_element_name(), "openh264enc" | "x264enc"),
+            "unexpected H.264 software element: {}",
+            encoder.active_element_name()
+        );
+
+        let f1 = synthetic_bgra_frame(1, 128, 128, 128 * 4, 1);
+        let f2 = synthetic_bgra_frame(2, 128, 128, 128 * 4, 2);
+        let f3 = synthetic_bgra_frame(3, 128, 128, 128 * 4, 3);
+
+        let m1 = encoder.encode(&f1, false).expect("frame 1 should encode");
+        assert_eq!(m1.codec, VideoCodec::H264);
+        assert_eq!(m1.frame_id, 1);
+        assert!(m1.is_keyframe, "frame 1 must be a keyframe");
+        assert!(
+            has_annex_b_start_code(&m1.payload),
+            "H.264 frame 1 payload must contain Annex-B start code"
+        );
+
+        let m2 = encoder.encode(&f2, false).expect("frame 2 should encode");
+        assert_eq!(m2.codec, VideoCodec::H264);
+        assert_eq!(m2.frame_id, 2);
+        assert!(
+            has_annex_b_start_code(&m2.payload),
+            "H.264 frame 2 payload must contain Annex-B start code"
+        );
+
+        let m3 = encoder.encode(&f3, true).expect("frame 3 should encode");
+        assert_eq!(m3.codec, VideoCodec::H264);
+        assert_eq!(m3.frame_id, 3);
+        assert!(
+            m3.is_keyframe,
+            "frame 3 with force_keyframe must be a keyframe"
+        );
+        assert!(
+            has_annex_b_start_code(&m3.payload),
+            "H.264 frame 3 payload must contain Annex-B start code"
+        );
     }
 }

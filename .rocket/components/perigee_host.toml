@@ -37,6 +37,7 @@ files = [
     "crates/perigee-host/src/daemon.rs",
     "crates/perigee-host/src/encoder.rs",
     "crates/perigee-host/src/encoder_gst.rs",
+    "crates/perigee-host/src/encoder_mf.rs",
     "crates/perigee-host/src/headless.rs",
     "crates/perigee-host/src/host.rs",
     "crates/perigee-host/src/lib.rs",

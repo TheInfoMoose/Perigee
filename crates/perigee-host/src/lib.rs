@@ -70,13 +70,20 @@ pub use daemon::{
 
 pub mod encoder;
 pub use encoder::{
-    EncoderConfig, RAW_FRAME_MAX_BYTES, RawVideoEncoder, VideoEncoder, fit_raw_frame,
+    EncoderConfig, RAW_FRAME_MAX_BYTES, RawVideoEncoder, VideoEncoder, bgra_or_rgba_to_nv12,
+    fit_raw_frame,
 };
 
 #[cfg(target_os = "linux")]
 pub mod encoder_gst;
 #[cfg(target_os = "linux")]
-pub use encoder_gst::GstreamerAv1Encoder;
+pub use encoder_gst::{GstreamerAv1Encoder, GstreamerVideoEncoder};
+
+pub mod encoder_mf;
+pub use encoder_mf::{
+    MediaFoundationVideoEncoder, MfBackendKind, MfEncoderCandidate, available_mf_encoder_codecs,
+    select_mf_encoder_candidate,
+};
 
 pub mod headless;
 pub use headless::{
