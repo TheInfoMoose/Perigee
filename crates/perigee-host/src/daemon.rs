@@ -26,7 +26,7 @@ use crate::audio::HostAudioCapturer;
 use crate::backends::{CaptureMode, FrameCapturer};
 use crate::encoder::{EncoderConfig, VideoEncoder};
 #[cfg(target_os = "linux")]
-use crate::encoder_gst::GstreamerAv1Encoder;
+use crate::encoder_gst::GstreamerVideoEncoder;
 use crate::{
     CaptureBackendType, CapturedFrame, HostCodec, HostInputInjector, MediaMode, NativeInputInjector,
 };
@@ -113,6 +113,47 @@ impl FrameCapturer for StandInCapturer {
             data,
             is_dmabuf_or_metal_handle: false,
         })
+    }
+}
+
+/// Returns the priority-ordered wire [`VideoCodec`]s offered by a host configured with
+/// `media` and `codec` on the current operating system.
+pub fn host_offered_video_codecs(media: MediaMode, codec: HostCodec) -> Vec<VideoCodec> {
+    match (media, codec) {
+        (MediaMode::StandIn, HostCodec::Raw) => vec![VideoCodec::RawBgra],
+        (MediaMode::Live | MediaMode::FollowSeat, HostCodec::Raw) => Vec::new(),
+        (_, HostCodec::Av1) => {
+            #[cfg(target_os = "linux")]
+            {
+                vec![VideoCodec::AV1, VideoCodec::H264]
+            }
+            #[cfg(target_os = "windows")]
+            {
+                crate::encoder_mf::available_mf_encoder_codecs()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                Vec::new()
+            }
+        }
+        (_, HostCodec::H264) => {
+            #[cfg(target_os = "linux")]
+            {
+                vec![VideoCodec::H264]
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if crate::encoder_mf::available_mf_encoder_codecs().contains(&VideoCodec::H264) {
+                    vec![VideoCodec::H264]
+                } else {
+                    Vec::new()
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -269,7 +310,7 @@ impl HostSessionEngine {
         } = options;
         if matches!(media, MediaMode::Live | MediaMode::FollowSeat) && codec == HostCodec::Raw {
             anyhow::bail!(
-                "RawVideoEncoder is retired from live/follow-seat sessions; use HostCodec::Av1"
+                "RawVideoEncoder is retired from live/follow-seat sessions; use HostCodec::Av1 or HostCodec::H264"
             );
         }
         let fps = match media {
@@ -290,17 +331,27 @@ impl HostSessionEngine {
                         encoder_config.codec = VideoCodec::RawBgra;
                         Box::new(crate::encoder::RawVideoEncoder::new(encoder_config))
                     }
-                    HostCodec::Av1 => {
+                    HostCodec::Av1 | HostCodec::H264 => {
+                        encoder_config.codec = match codec {
+                            HostCodec::Av1 => VideoCodec::AV1,
+                            HostCodec::H264 => VideoCodec::H264,
+                            HostCodec::Raw => unreachable!(),
+                        };
                         #[cfg(target_os = "linux")]
                         {
-                            encoder_config.codec = VideoCodec::AV1;
                             encoder_config.enable_hardware_accel = false;
-                            Box::new(GstreamerAv1Encoder::new(encoder_config)?)
+                            Box::new(GstreamerVideoEncoder::new(encoder_config)?)
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(target_os = "windows")]
+                        {
+                            Box::new(crate::encoder_mf::MediaFoundationVideoEncoder::new(
+                                encoder_config,
+                            )?)
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                         {
                             anyhow::bail!(
-                                "AV1 encoding via GStreamer is only available on Linux; use --codec raw until native macOS/Windows hardware encoders are implemented"
+                                "Compressed video encoding ({codec:?}) is only available on Linux (GStreamer) and Windows (Media Foundation); use --codec raw for stand-in sessions on this OS"
                             );
                         }
                     }
@@ -344,21 +395,30 @@ impl HostSessionEngine {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn build_live_encoder(
         mut encoder_config: EncoderConfig,
         codec: HostCodec,
     ) -> Result<Box<dyn VideoEncoder>> {
-        match codec {
+        let wire_codec = match codec {
             HostCodec::Raw => anyhow::bail!(
-                "RawVideoEncoder is retired from live/follow-seat sessions; use HostCodec::Av1"
+                "RawVideoEncoder is retired from live/follow-seat sessions; use HostCodec::Av1 or HostCodec::H264"
             ),
-            HostCodec::Av1 => {
-                encoder_config.codec = VideoCodec::AV1;
-                encoder_config.enable_hardware_accel = true;
-                encoder_config.target_fps = LIVE_AV1_FPS;
-                Ok(Box::new(GstreamerAv1Encoder::new(encoder_config)?))
-            }
+            HostCodec::Av1 => VideoCodec::AV1,
+            HostCodec::H264 => VideoCodec::H264,
+        };
+        encoder_config.codec = wire_codec;
+        encoder_config.enable_hardware_accel = true;
+        encoder_config.target_fps = LIVE_AV1_FPS;
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Box::new(GstreamerVideoEncoder::new(encoder_config)?))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Box::new(
+                crate::encoder_mf::MediaFoundationVideoEncoder::new(encoder_config)?,
+            ))
         }
     }
 
@@ -410,14 +470,48 @@ impl HostSessionEngine {
         ))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// Windows live media: DXGI Desktop Duplication capture of `output_index`, Media Foundation
+    /// AV1/H.264 encoding, and Win32 `SendInput` injection.
+    #[cfg(target_os = "windows")]
+    fn build_live_media(
+        encoder_config: EncoderConfig,
+        codec: HostCodec,
+        output_index: usize,
+        _capture_mode: CaptureMode,
+    ) -> Result<SessionMedia> {
+        let dxgi_capturer = crate::backends::WindowsDxgiCapturer::connect_live(output_index)
+            .context("failed to start Windows DXGI live capture")?;
+        let injector = Arc::new(crate::backends::WindowsSendInputInjector::new_live(
+            dxgi_capturer.width(),
+            dxgi_capturer.height(),
+        ));
+        if let Ok(monitors) = dxgi_capturer.enumerate_monitors()
+            && !monitors.is_empty()
+        {
+            let active_monitor_id = monitors
+                .get(output_index)
+                .map(|m| m.monitor_id)
+                .unwrap_or(output_index as u32 + 1);
+            injector.set_output_layout(monitors, active_monitor_id);
+        }
+        let sink_target = injector.clone();
+        let screen_sink: ScreenSink = Arc::new(move |width, height| {
+            sink_target.set_screen_size(width, height);
+        });
+        let capturer: Box<dyn FrameCapturer> = Box::new(dxgi_capturer);
+        let encoder = Self::build_live_encoder(encoder_config, codec)?;
+        let input_injector: Arc<dyn HostInputInjector> = injector;
+        Ok((capturer, encoder, input_injector, Some(screen_sink), None))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     fn build_live_media(
         _encoder_config: EncoderConfig,
         _codec: HostCodec,
         _output_index: usize,
         _capture_mode: CaptureMode,
     ) -> Result<SessionMedia> {
-        anyhow::bail!("live media is only implemented on Linux")
+        anyhow::bail!("live media is only implemented on Linux and Windows")
     }
 
     /// Linux follow-seat media: a capture worker per active seat0 session, raw or AV1 frames, uinput.
@@ -962,6 +1056,16 @@ impl PerigeeHostDaemon {
         session_id: String,
         encoder_config: EncoderConfig,
     ) -> Result<Arc<HostSessionEngine>> {
+        self.provision_session_with_codec(session_id, encoder_config, self.codec)
+            .await
+    }
+
+    async fn provision_session_with_codec(
+        &self,
+        session_id: String,
+        encoder_config: EncoderConfig,
+        codec: HostCodec,
+    ) -> Result<Arc<HostSessionEngine>> {
         let channel_manager = self
             .channel_manager_factory
             .lock()
@@ -974,7 +1078,7 @@ impl PerigeeHostDaemon {
             encoder_config,
             SessionBuildOptions {
                 media: self.media,
-                codec: self.codec,
+                codec,
                 output_index: self.output_index,
                 capture_mode: self.capture_mode,
                 broker_socket: self.broker_socket.clone(),
@@ -1070,11 +1174,11 @@ impl PerigeeHostDaemon {
             );
         };
 
-        let preferred_codec = match &handshake {
+        let client_supported_codecs = match &handshake {
             HandshakeMessage::ClientHello {
                 supported_codecs, ..
-            } => supported_codecs.first().copied().unwrap_or(VideoCodec::AV1),
-            _ => VideoCodec::AV1,
+            } => supported_codecs.clone(),
+            _ => Vec::new(),
         };
 
         let session_id = match self.handle_handshake(handshake).await {
@@ -1084,9 +1188,42 @@ impl PerigeeHostDaemon {
                 return Err(e);
             }
         };
+
+        let (session_codec, wire_codec) = if self.media == MediaMode::StandIn
+            && self.codec == HostCodec::Raw
+        {
+            let preferred = client_supported_codecs
+                .first()
+                .copied()
+                .unwrap_or(VideoCodec::AV1);
+            (HostCodec::Raw, preferred)
+        } else {
+            let host_codecs = host_offered_video_codecs(self.media, self.codec);
+            match perigee_protocol::negotiate_video_codec(&host_codecs, &client_supported_codecs) {
+                Some(VideoCodec::AV1) => (HostCodec::Av1, VideoCodec::AV1),
+                Some(VideoCodec::H264) => (HostCodec::H264, VideoCodec::H264),
+                Some(other) => {
+                    let err_msg = format!(
+                        "Unsupported negotiated video codec {other:?} for host mode {:?}/{:?}",
+                        self.media, self.codec
+                    );
+                    Self::send_auth_failure_and_retain(conn, err_msg.clone()).await;
+                    bail!("{err_msg}");
+                }
+                None => {
+                    let err_msg = format!(
+                        "No compatible video codec between host {host_codecs:?} and client {client_supported_codecs:?}"
+                    );
+                    Self::send_auth_failure_and_retain(conn, err_msg.clone()).await;
+                    bail!("{err_msg}");
+                }
+            }
+        };
+
         info!(
             session_id = %session_id,
             remote = %conn.connection.remote_address(),
+            negotiated_codec = ?wire_codec,
             peer_node_key = %conn
                 .peer_node_key()
                 .map(|key| node_key_to_hex(&key))
@@ -1095,11 +1232,11 @@ impl PerigeeHostDaemon {
         );
 
         let encoder_config = EncoderConfig {
-            codec: preferred_codec,
+            codec: wire_codec,
             ..EncoderConfig::default()
         };
         let session = match self
-            .provision_session(session_id.clone(), encoder_config)
+            .provision_session_with_codec(session_id.clone(), encoder_config, session_codec)
             .await
         {
             Ok(s) => s,
@@ -2554,23 +2691,28 @@ mod tests {
                 assert_eq!(av1_msg.height, STANDIN_FRAME_HEIGHT);
             }
 
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             {
-                let err = match HostSessionEngine::with_media_and_codec(
-                    format!("standin-av1-{backend:?}"),
-                    backend,
-                    EncoderConfig::default(),
-                    MediaMode::StandIn,
-                    HostCodec::Av1,
-                ) {
-                    Ok(_) => panic!("StandIn AV1 should return Err on non-Linux for {backend:?}"),
-                    Err(err) => err,
-                };
-                let msg = err.to_string();
-                assert!(
-                    msg.contains("Linux") && msg.contains("GStreamer"),
-                    "unexpected non-Linux AV1 error message: {msg}"
-                );
+                for codec in [HostCodec::Av1, HostCodec::H264] {
+                    let err = match HostSessionEngine::with_media_and_codec(
+                        format!("standin-{codec:?}-{backend:?}"),
+                        backend,
+                        EncoderConfig::default(),
+                        MediaMode::StandIn,
+                        codec,
+                    ) {
+                        Ok(_) => panic!(
+                            "StandIn {codec:?} should return Err on unsupported OS for {backend:?}"
+                        ),
+                        Err(err) => err,
+                    };
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains("Linux (GStreamer)")
+                            && msg.contains("Windows (Media Foundation)"),
+                        "unexpected unsupported-OS {codec:?} error message: {msg}"
+                    );
+                }
             }
         }
     }
@@ -3006,6 +3148,189 @@ mod tests {
                 msg.contains("HostCodec::Av1"),
                 "expected error mentioning HostCodec::Av1 for {media:?}, got: {msg}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_host_offered_video_codecs_and_negotiation_fallback() {
+        assert_eq!(
+            host_offered_video_codecs(MediaMode::StandIn, HostCodec::Raw),
+            vec![VideoCodec::RawBgra]
+        );
+        assert!(host_offered_video_codecs(MediaMode::Live, HostCodec::Raw).is_empty());
+        assert!(host_offered_video_codecs(MediaMode::FollowSeat, HostCodec::Raw).is_empty());
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            assert!(host_offered_video_codecs(MediaMode::StandIn, HostCodec::Av1).is_empty());
+            assert!(host_offered_video_codecs(MediaMode::StandIn, HostCodec::H264).is_empty());
+            assert!(host_offered_video_codecs(MediaMode::Live, HostCodec::Av1).is_empty());
+            assert!(host_offered_video_codecs(MediaMode::Live, HostCodec::H264).is_empty());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                host_offered_video_codecs(MediaMode::StandIn, HostCodec::Av1),
+                vec![VideoCodec::AV1, VideoCodec::H264]
+            );
+            assert_eq!(
+                host_offered_video_codecs(MediaMode::StandIn, HostCodec::H264),
+                vec![VideoCodec::H264]
+            );
+        }
+
+        // Cross-platform: disjoint client codec ([VideoCodec::H265]) on compressed host receives
+        // AuthResponse { success: false }.
+        {
+            let peers = LoopbackPeers::generate().unwrap();
+            let daemon = Arc::new(
+                PerigeeHostDaemon::new(
+                    "codec-mismatch-host".to_string(),
+                    CaptureBackendType::WaylandPipeWire,
+                )
+                .with_codec(HostCodec::Av1),
+            );
+            let listener = QuicServerListener::bind_mtls(
+                "127.0.0.1:0".parse().unwrap(),
+                QuicTransportConfig::default(),
+                peers.server_auth(),
+            )
+            .expect("Failed to bind QUIC listener");
+            let server_addr = listener.local_addr().unwrap();
+
+            let daemon_server = daemon.clone();
+            let server_task = tokio::spawn(async move {
+                let server_conn = listener.accept().await.expect("accept failed");
+                let res = daemon_server.serve_connection(server_conn).await;
+                (listener, res)
+            });
+
+            let client = QuicClientTransport::new(QuicTransportConfig::default());
+            let client_conn = client
+                .connect_mtls(server_addr, peers.client_auth())
+                .await
+                .expect("client connect failed");
+
+            client_conn
+                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::ClientHello {
+                    protocol_version: 1,
+                    client_id: "h265-only-client".to_string(),
+                    client_name: "H265 Client".to_string(),
+                    supported_codecs: vec![VideoCodec::H265],
+                }))
+                .await
+                .expect("failed to send ClientHello");
+
+            let resp = tokio::time::timeout(Duration::from_secs(5), client_conn.recv_uni_message())
+                .await
+                .expect("timed out waiting for AuthResponse")
+                .expect("failed to recv AuthResponse");
+            match resp {
+                WireMessage::Handshake(HandshakeMessage::AuthResponse {
+                    success: false,
+                    session_token: None,
+                    error_message: Some(msg),
+                }) => {
+                    assert!(
+                        msg.contains("No compatible video codec"),
+                        "unexpected mismatch message: {msg}"
+                    );
+                }
+                other => panic!("expected failed AuthResponse for disjoint codecs, got {other:?}"),
+            }
+
+            let (_listener, server_res) = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("server task timed out")
+                .expect("server task panicked");
+            assert!(
+                server_res.is_err(),
+                "serve_connection must return Err on codec mismatch"
+            );
+        }
+
+        // Linux: Av1-configured host negotiates down to H264 when client only supports H264.
+        #[cfg(target_os = "linux")]
+        {
+            let peers = LoopbackPeers::generate().unwrap();
+            let daemon = Arc::new(
+                PerigeeHostDaemon::new(
+                    "codec-fallback-host".to_string(),
+                    CaptureBackendType::WaylandPipeWire,
+                )
+                .with_codec(HostCodec::Av1),
+            );
+            let listener = QuicServerListener::bind_mtls(
+                "127.0.0.1:0".parse().unwrap(),
+                QuicTransportConfig::default(),
+                peers.server_auth(),
+            )
+            .expect("Failed to bind QUIC listener");
+            let server_addr = listener.local_addr().unwrap();
+
+            let daemon_server = daemon.clone();
+            let server_task = tokio::spawn(async move {
+                let server_conn = listener.accept().await.expect("accept failed");
+                let session = daemon_server
+                    .serve_connection(server_conn)
+                    .await
+                    .expect("serve_connection should negotiate H264 fallback");
+                (listener, session)
+            });
+
+            let client = QuicClientTransport::new(QuicTransportConfig::default());
+            let client_conn = client
+                .connect_mtls(server_addr, peers.client_auth())
+                .await
+                .expect("client connect failed");
+
+            client_conn
+                .send_uni_message(&WireMessage::Handshake(HandshakeMessage::ClientHello {
+                    protocol_version: 1,
+                    client_id: "h264-only-client".to_string(),
+                    client_name: "H264 Client".to_string(),
+                    supported_codecs: vec![VideoCodec::H264],
+                }))
+                .await
+                .expect("failed to send ClientHello");
+
+            let resp = tokio::time::timeout(Duration::from_secs(5), client_conn.recv_uni_message())
+                .await
+                .expect("timed out waiting for AuthResponse")
+                .expect("failed to recv AuthResponse");
+            assert!(
+                matches!(
+                    resp,
+                    WireMessage::Handshake(HandshakeMessage::AuthResponse {
+                        success: true,
+                        session_token: Some(_),
+                        error_message: None,
+                    })
+                ),
+                "expected successful AuthResponse for H264 fallback, got {resp:?}"
+            );
+
+            // Receive the first video frame and confirm it is encoded as H264.
+            let negotiated_video = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match client_conn.recv_uni_message().await {
+                        Ok(WireMessage::Video(vf)) => return vf,
+                        Ok(_) => continue,
+                        Err(err) => panic!("error receiving video frame: {err:#}"),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for H264 video frame");
+            assert_eq!(negotiated_video.codec, VideoCodec::H264);
+            assert!(!negotiated_video.payload.is_empty());
+
+            let (_listener, session) = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("server task timed out")
+                .expect("server task panicked");
+            session.stop();
         }
     }
 }

@@ -65,7 +65,7 @@ pub use backends::{
 pub mod daemon;
 pub use daemon::{
     CLIENT_HELLO_TIMEOUT, HostSessionEngine, PerigeeHostDaemon, STANDIN_FRAME_HEIGHT,
-    STANDIN_FRAME_WIDTH, StandInCapturer,
+    STANDIN_FRAME_WIDTH, StandInCapturer, host_offered_video_codecs,
 };
 
 pub mod encoder;
@@ -151,9 +151,11 @@ pub enum MediaMode {
 pub enum HostCodec {
     /// Uncompressed raw frames (stand-in offline test fixtures only).
     Raw,
-    /// GStreamer AV1 encoder (`vaav1enc` hardware VA-API preferred, `av1enc` software fallback; default).
+    /// AV1 video encoder (GStreamer on Linux, Media Foundation on Windows; default).
     #[default]
     Av1,
+    /// H.264 baseline video encoder (GStreamer on Linux, Media Foundation on Windows).
+    H264,
 }
 
 /// Raw Frame Buffer captured from Host GPU / Display Subsystem

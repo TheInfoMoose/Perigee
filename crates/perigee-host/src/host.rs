@@ -59,8 +59,9 @@ Options:
   --media <MODE>        standin (default; synthetic frames, logged input), live (Linux:
                         capture this Wayland session, inject input via /dev/uinput), or
                         follow-seat (Linux service: follow seat0's active session, greeter included)
-  --codec <CODEC>       av1 (default for live/follow-seat; GStreamer AV1 encoder,
-                        VA-API preferred with software fallback, 30 fps) or raw
+  --codec <av1|h264|raw>
+                        av1 (default for live/follow-seat; AV1 primary with H.264 fallback,
+                        30 fps), h264 (H.264 baseline, 30 fps), or raw
                         (standin offline test fixtures only)
   --output <INDEX>      Wayland output index to capture for live/follow-seat (default: 0)
   --capture-mode <MODE> Wayland capture backend for live/follow-seat/snapshot/capture-worker:
@@ -75,7 +76,7 @@ Environment variables (overridden by CLI flags):
   PERIGEE_BIND_ADDR       UDP socket bind address (default: 127.0.0.1:4433)
   PERIGEE_BIND_INTERFACE  Network/VPN interface name to bind exclusively (fails closed)
   PERIGEE_CONFIG_DIR      Config directory (identity.key, trusted_clients)
-  PERIGEE_CODEC           Video codec: av1 (default for live/follow-seat) or raw (standin only)
+  PERIGEE_CODEC           Video codec: av1 (default for live/follow-seat), h264, or raw (standin only)
   PERIGEE_OUTPUT          Wayland output index to capture (default: 0)
   PERIGEE_CAPTURE_MODE    Wayland capture backend: auto (default), dmabuf, or shm
   PERIGEE_BROKER_SOCKET   Unix socket path for capture-broker (follow-seat mode)
@@ -128,7 +129,8 @@ fn parse_codec(value: &str) -> Result<HostCodec> {
     match value.to_ascii_lowercase().as_str() {
         "raw" => Ok(HostCodec::Raw),
         "av1" => Ok(HostCodec::Av1),
-        other => bail!("unknown codec '{other}': expected raw or av1"),
+        "h264" => Ok(HostCodec::H264),
+        other => bail!("unknown codec '{other}': expected av1, h264, or raw"),
     }
 }
 
@@ -357,7 +359,7 @@ fn parse_host_args_inner(
             "--codec" => {
                 let val = slice
                     .get(i + 1)
-                    .ok_or_else(|| anyhow!("--codec needs a value: raw or av1"))?;
+                    .ok_or_else(|| anyhow!("--codec needs a value: av1, h264, or raw"))?;
                 opts.codec =
                     parse_codec(val).with_context(|| format!("invalid --codec '{val}'"))?;
                 cli_codec_explicit = true;
@@ -400,7 +402,7 @@ fn parse_host_args_inner(
             opts.codec = HostCodec::Av1;
         } else if opts.codec == HostCodec::Raw {
             bail!(
-                "raw codec is stand-in only; live and follow-seat sessions require compressed video (--codec av1)"
+                "raw codec is stand-in only; live and follow-seat sessions require compressed video (--codec av1 or --codec h264)"
             );
         }
     }
@@ -530,7 +532,7 @@ fn parse_capture_worker_args(args: &[String]) -> Result<HostTool> {
         let flag = args[i].as_str();
         let Some(value) = args.get(i + 1).filter(|v| !v.is_empty()) else {
             bail!(
-                "usage: perigee-host capture-worker [--output <INDEX>] [--capture-mode <auto|dmabuf|shm>] [--codec <av1>]"
+                "usage: perigee-host capture-worker [--output <INDEX>] [--capture-mode <auto|dmabuf|shm>] [--codec <av1|h264>]"
             );
         };
         match flag {
@@ -547,12 +549,12 @@ fn parse_capture_worker_args(args: &[String]) -> Result<HostTool> {
                 codec = parse_codec(value).with_context(|| format!("invalid --codec '{value}'"))?;
                 if codec == HostCodec::Raw {
                     bail!(
-                        "capture-worker does not support --codec raw; live capture workers require compressed video (--codec av1)"
+                        "capture-worker does not support --codec raw; live capture workers require compressed video (--codec av1 or --codec h264)"
                     );
                 }
             }
             _ => bail!(
-                "usage: perigee-host capture-worker [--output <INDEX>] [--capture-mode <auto|dmabuf|shm>] [--codec <av1>]"
+                "usage: perigee-host capture-worker [--output <INDEX>] [--capture-mode <auto|dmabuf|shm>] [--codec <av1|h264>]"
             ),
         }
         i += 2;
@@ -694,7 +696,7 @@ fn worker_frame_budget_and_interval(codec: HostCodec) -> (usize, Duration) {
             crate::RAW_FRAME_MAX_BYTES,
             Duration::from_nanos(1_000_000_000 / u64::from(crate::daemon::LIVE_RAW_FPS)),
         ),
-        HostCodec::Av1 => (
+        HostCodec::Av1 | HostCodec::H264 => (
             crate::backends::worker::WORKER_MAX_PIPE_FRAME_BYTES,
             Duration::from_nanos(1_000_000_000 / u64::from(crate::daemon::LIVE_AV1_FPS)),
         ),
@@ -895,12 +897,46 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        match tool {
+            HostTool::Outputs => {
+                let monitors = crate::backends::enumerate_windows_outputs()?;
+                Ok(crate::backends::format_windows_monitor_list(&monitors))
+            }
+            HostTool::Snapshot { out, output, .. } => {
+                use crate::backends::FrameCapturer;
+
+                let mut capturer = crate::backends::WindowsDxgiCapturer::connect_live(*output)?;
+                let frame = capturer.capture_next_frame()?;
+                let ppm = crate::encode_ppm(&frame)?;
+                std::fs::write(out, &ppm)
+                    .with_context(|| format!("failed to write snapshot to {}", out.display()))?;
+                Ok(format!(
+                    "wrote {}x{} ({} bytes) to {}",
+                    frame.width,
+                    frame.height,
+                    ppm.len(),
+                    out.display()
+                ))
+            }
+            HostTool::CaptureBroker { .. } => {
+                bail!("capture-broker is only supported on Linux")
+            }
+            HostTool::CaptureWorker { .. } => {
+                bail!("capture-worker is only supported on Linux")
+            }
+            HostTool::InputTest | HostTool::HeadlessCheck => {
+                bail!("input-test and headless-check are Linux only")
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         if matches!(tool, HostTool::CaptureBroker { .. }) {
             bail!("capture-broker is only supported on Linux");
         }
-        bail!("snapshot, input-test, outputs, and headless-check are Linux only")
+        bail!("snapshot, input-test, outputs, and headless-check are Linux/Windows only")
     }
 }
 
@@ -2200,5 +2236,85 @@ mod tests {
                 ..HostOptions::default()
             })
         );
+    }
+
+    #[test]
+    fn test_parse_codec_and_worker_broker_accept_h264_reject_raw() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let empty_env = |_: &str| None;
+        let h264_env = |k: &str| {
+            if k == "PERIGEE_CODEC" {
+                Some("h264".to_string())
+            } else {
+                None
+            }
+        };
+
+        assert!(HOST_USAGE.contains("--codec <av1|h264|raw>"));
+
+        assert_eq!(
+            parse_host_args(
+                &s(&["--media", "live", "--codec", "h264"]),
+                HostOptions::default()
+            )
+            .unwrap(),
+            HostCommand::Run(HostOptions {
+                media: MediaMode::Live,
+                codec: HostCodec::H264,
+                ..HostOptions::default()
+            })
+        );
+        assert_eq!(
+            resolve_host_command(&s(&["--media", "live"]), h264_env).unwrap(),
+            HostCommand::Run(HostOptions {
+                media: MediaMode::Live,
+                codec: HostCodec::H264,
+                ..HostOptions::default()
+            })
+        );
+        assert_eq!(
+            resolve_host_command(&s(&["--media", "standin", "--codec", "h264"]), empty_env)
+                .unwrap(),
+            HostCommand::Run(HostOptions {
+                media: MediaMode::StandIn,
+                codec: HostCodec::H264,
+                ..HostOptions::default()
+            })
+        );
+        assert_eq!(
+            parse_host_args(
+                &s(&["capture-worker", "--codec", "h264"]),
+                HostOptions::default()
+            )
+            .unwrap(),
+            HostCommand::Tool(HostTool::CaptureWorker {
+                output: 0,
+                capture_mode: CaptureMode::Auto,
+                codec: HostCodec::H264,
+            })
+        );
+
+        assert!(
+            parse_host_args(
+                &s(&["--media", "live", "--codec", "raw"]),
+                HostOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_host_args(
+                &s(&["capture-worker", "--codec", "raw"]),
+                HostOptions::default()
+            )
+            .is_err()
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                worker_frame_budget_and_interval(HostCodec::H264),
+                worker_frame_budget_and_interval(HostCodec::Av1)
+            );
+        }
     }
 }

@@ -46,7 +46,7 @@ pub struct BrokerSpawnRequest {
     pub codec: HostCodec,
 }
 
-/// Formats a [`BrokerSpawnRequest`] as `"SPAWN <output> <auto|dmabuf|shm> <raw|av1>\n"`.
+/// Formats a [`BrokerSpawnRequest`] as `"SPAWN <output> <auto|dmabuf|shm> <raw|av1|h264>\n"`.
 pub fn format_spawn_request(req: &BrokerSpawnRequest) -> String {
     let mode = match req.capture_mode {
         CaptureMode::Auto => "auto",
@@ -56,11 +56,12 @@ pub fn format_spawn_request(req: &BrokerSpawnRequest) -> String {
     let codec = match req.codec {
         HostCodec::Raw => "raw",
         HostCodec::Av1 => "av1",
+        HostCodec::H264 => "h264",
     };
     format!("SPAWN {} {mode} {codec}\n", req.output)
 }
 
-/// Parses a `"SPAWN <output> <mode> [av1]"` line request (trimmed), accepting both the
+/// Parses a `"SPAWN <output> <mode> [av1|h264]"` line request (trimmed), accepting both the
 /// 3-token form and the 2-token form (which defaults `codec` to [`HostCodec::Av1`]),
 /// and rejecting unknown verbs, wrong token counts, invalid `usize` output indices, invalid
 /// [`CaptureMode`] values, `"raw"` codec requests, or invalid codec tokens.
@@ -80,8 +81,11 @@ pub fn parse_spawn_request(line: &str) -> Result<BrokerSpawnRequest> {
     let codec = match parts.next() {
         None => HostCodec::Av1,
         Some("av1") => HostCodec::Av1,
-        Some("raw") => bail!("broker codec 'raw' is retired for live capture workers; use 'av1'"),
-        Some(other) => bail!("invalid broker codec '{other}' (expected 'av1')"),
+        Some("h264") => HostCodec::H264,
+        Some("raw") => {
+            bail!("broker codec 'raw' is retired for live capture workers; use 'av1' or 'h264'")
+        }
+        Some(other) => bail!("invalid broker codec '{other}' (expected 'av1' or 'h264')"),
     };
     if parts.next().is_some() {
         bail!("broker SPAWN request has unexpected trailing tokens");
@@ -1207,5 +1211,18 @@ mod tests {
                 "av1",
             ]
         );
+    }
+
+    #[test]
+    fn test_broker_spawn_request_accepts_h264_and_rejects_raw() {
+        let req = BrokerSpawnRequest {
+            output: 0,
+            capture_mode: CaptureMode::Auto,
+            codec: HostCodec::H264,
+        };
+        let formatted = format_spawn_request(&req);
+        assert_eq!(formatted, "SPAWN 0 auto h264\n");
+        assert_eq!(parse_spawn_request(&formatted).unwrap(), req);
+        assert!(parse_spawn_request("SPAWN 0 auto raw").is_err());
     }
 }

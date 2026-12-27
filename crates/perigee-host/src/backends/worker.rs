@@ -111,6 +111,7 @@ impl WorkerCommand {
         let codec_arg = match codec {
             crate::HostCodec::Raw => "raw",
             crate::HostCodec::Av1 => "av1",
+            crate::HostCodec::H264 => "h264",
         };
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix_args)
@@ -1699,6 +1700,25 @@ mod tests {
                 "dmabuf",
                 "--codec",
                 "raw",
+            ]
+        );
+
+        let h264_cmd =
+            command.build_with_options(&session, 1, CaptureMode::Dmabuf, crate::HostCodec::H264);
+        let h264_args: Vec<String> = h264_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            h264_args,
+            [
+                "capture-worker",
+                "--output",
+                "1",
+                "--capture-mode",
+                "dmabuf",
+                "--codec",
+                "h264",
             ]
         );
     }
