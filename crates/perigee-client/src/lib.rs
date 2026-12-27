@@ -12,6 +12,7 @@ pub mod audio;
 pub mod bridge;
 pub mod connect;
 pub mod decode;
+pub mod decode_mf;
 pub mod render;
 pub mod session;
 pub mod window;
@@ -20,6 +21,10 @@ pub use audio::*;
 pub use bridge::*;
 pub use connect::*;
 pub use decode::*;
+pub use decode_mf::{
+    MediaFoundationVideoDecoder, MfDecoderBackendKind, MfDecoderCandidate,
+    available_mf_decoder_codecs, nv12_to_bgra8, select_mf_decoder_candidate,
+};
 pub use render::*;
 pub use session::*;
 pub use window::{

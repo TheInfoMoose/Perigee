@@ -59,6 +59,25 @@ impl Default for SessionConfig {
     }
 }
 
+impl SessionConfig {
+    /// Returns the deduplicated list of video codecs supported on the current OS, with
+    /// `self.preferred_video_codec` promoted to index 0 when supported. Never advertises
+    /// unimplemented codecs such as `VideoCodec::H265`.
+    pub fn resolved_supported_codecs(&self) -> Vec<VideoCodec> {
+        let supported = ClientVideoDecoder::supported_codecs();
+        let mut resolved = Vec::with_capacity(supported.len());
+        if supported.contains(&self.preferred_video_codec) {
+            resolved.push(self.preferred_video_codec);
+        }
+        for codec in supported {
+            if !resolved.contains(&codec) {
+                resolved.push(codec);
+            }
+        }
+        resolved
+    }
+}
+
 /// Dynamic metrics captured during an active remote session.
 #[derive(Debug, Clone, Default)]
 pub struct SessionMetrics {
@@ -264,11 +283,7 @@ impl ClientSessionPipeline {
                 protocol_version: 1,
                 client_id: String::from("perigee-client-v0.1"),
                 client_name: String::from(get_platform_client_name()),
-                supported_codecs: vec![
-                    config_handshake.preferred_video_codec,
-                    VideoCodec::H265,
-                    VideoCodec::RawBgra,
-                ],
+                supported_codecs: config_handshake.resolved_supported_codecs(),
             });
             if wire_tx_handshake.send(handshake).await.is_ok() {
                 state_handshake.send_if_modified(|state| {
@@ -1545,5 +1560,70 @@ mod tests {
         .await
         .expect("pipeline tasks should finish within 1s after Terminated");
         assert!(pipeline.tasks_finished());
+    }
+
+    #[test]
+    fn test_session_config_resolved_supported_codecs_omits_h265_and_prioritizes_preferred() {
+        let default_cfg = SessionConfig::default();
+        let default_codecs = default_cfg.resolved_supported_codecs();
+        assert!(
+            !default_codecs.contains(&VideoCodec::H265),
+            "H265 must never be advertised in ClientHello"
+        );
+        assert!(
+            default_codecs.contains(&VideoCodec::RawBgra),
+            "RawBgra fallback must always be advertised"
+        );
+
+        // Even if preferred_video_codec is set to unsupported H265, it must not be advertised.
+        let h265_cfg = SessionConfig {
+            preferred_video_codec: VideoCodec::H265,
+            ..SessionConfig::default()
+        };
+        assert!(
+            !h265_cfg
+                .resolved_supported_codecs()
+                .contains(&VideoCodec::H265)
+        );
+
+        // RawBgra promotion works on all OSes without duplicates.
+        let raw_cfg = SessionConfig {
+            preferred_video_codec: VideoCodec::RawBgra,
+            ..SessionConfig::default()
+        };
+        let raw_codecs = raw_cfg.resolved_supported_codecs();
+        assert_eq!(raw_codecs.first(), Some(&VideoCodec::RawBgra));
+        assert_eq!(
+            raw_codecs
+                .iter()
+                .filter(|&&c| c == VideoCodec::RawBgra)
+                .count(),
+            1
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                default_codecs,
+                vec![VideoCodec::AV1, VideoCodec::H264, VideoCodec::RawBgra]
+            );
+
+            let h264_cfg = SessionConfig {
+                preferred_video_codec: VideoCodec::H264,
+                ..SessionConfig::default()
+            };
+            let h264_codecs = h264_cfg.resolved_supported_codecs();
+            assert_eq!(
+                h264_codecs,
+                vec![VideoCodec::H264, VideoCodec::AV1, VideoCodec::RawBgra]
+            );
+            assert_eq!(
+                h264_codecs
+                    .iter()
+                    .filter(|&&c| c == VideoCodec::H264)
+                    .count(),
+                1
+            );
+        }
     }
 }

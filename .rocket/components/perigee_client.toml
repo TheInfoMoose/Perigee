@@ -24,6 +24,7 @@ files = [
     "crates/perigee-client/src/bridge.rs",
     "crates/perigee-client/src/connect.rs",
     "crates/perigee-client/src/decode.rs",
+    "crates/perigee-client/src/decode_mf.rs",
     "crates/perigee-client/src/lib.rs",
     "crates/perigee-client/src/render.rs",
     "crates/perigee-client/src/session.rs",

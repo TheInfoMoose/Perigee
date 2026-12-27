@@ -1,5 +1,7 @@
-//! Client video decoders, including GStreamer-backed AV1 decoding (`vaav1dec` hardware VA-API
-//! preferred, `av1dec` software fallback) and zero-overhead `RawBgra` passthrough.
+//! Client video decoders, including GStreamer-backed AV1/H.264 decoding on Linux
+//! (`vaav1dec`/`vah264dec` hardware VA-API preferred, `av1dec` and `openh264dec`/`avdec_h264`
+//! software fallback), Windows Media Foundation HW/SW MFT decoding (`decode_mf`), and
+//! zero-overhead `RawBgra` passthrough.
 
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
@@ -23,6 +25,8 @@ use perigee_protocol::{VideoCodec, VideoFrameMessage};
 #[cfg(target_os = "linux")]
 use tracing::{debug, info, warn};
 
+#[cfg(target_os = "windows")]
+use crate::decode_mf::{MediaFoundationVideoDecoder, available_mf_decoder_codecs};
 use crate::render::DecodedFrameSurface;
 
 #[cfg(target_os = "linux")]
@@ -97,56 +101,111 @@ impl DecodeError {
 }
 
 #[cfg(target_os = "linux")]
+fn is_hardware_decoder_element(element_name: &str) -> bool {
+    matches!(element_name, "vaav1dec" | "vah264dec")
+}
+
+#[cfg(target_os = "linux")]
+fn hardware_decoder_element(codec: VideoCodec) -> Result<&'static str> {
+    match codec {
+        VideoCodec::AV1 => Ok("vaav1dec"),
+        VideoCodec::H264 => Ok("vah264dec"),
+        other => bail!("unsupported codec for GstreamerVideoDecoder: {other:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_software_decoder_element(codec: VideoCodec) -> Result<&'static str> {
+    match codec {
+        VideoCodec::AV1 => Ok("av1dec"),
+        VideoCodec::H264 => {
+            if gst::ElementFactory::find("openh264dec").is_some() {
+                Ok("openh264dec")
+            } else if gst::ElementFactory::find("avdec_h264").is_some() {
+                Ok("avdec_h264")
+            } else {
+                bail!("no GStreamer software H.264 decoder found (tried openh264dec, avdec_h264)")
+            }
+        }
+        other => bail!("unsupported codec for GstreamerVideoDecoder: {other:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn should_fallback_to_software(
     element_name: &str,
     has_decoded_frame: bool,
     is_keyframe: bool,
     is_pipeline_error: bool,
 ) -> bool {
-    element_name == "vaav1dec" && !has_decoded_frame && is_keyframe && is_pipeline_error
+    is_hardware_decoder_element(element_name)
+        && !has_decoded_frame
+        && is_keyframe
+        && is_pipeline_error
 }
 
-/// Live AV1 decoder backed by GStreamer (`vaav1dec` hardware VA-API when available and enabled,
-/// with automatic software fallback to `av1dec`).
+/// Live AV1 / H.264 decoder backed by GStreamer (`vaav1dec`/`vah264dec` hardware VA-API when
+/// available and enabled, with automatic software fallback to `av1dec` or
+/// `openh264dec`/`avdec_h264`), outputting `PixelFormat::Rgba8`.
 #[cfg(target_os = "linux")]
-pub struct GstreamerAv1Decoder {
+pub struct GstreamerVideoDecoder {
+    codec: VideoCodec,
     element_name: &'static str,
     active: Option<ActiveDecoderPipeline>,
     has_decoded_frame: bool,
 }
 
 #[cfg(target_os = "linux")]
-impl GstreamerAv1Decoder {
-    /// Creates a new GStreamer AV1 decoder, initializing GStreamer and building the decode pipeline.
-    pub fn new(prefer_hardware: bool) -> Result<Self> {
+impl GstreamerVideoDecoder {
+    /// Creates a new GStreamer video decoder for `VideoCodec::AV1` or `VideoCodec::H264`,
+    /// initializing GStreamer and building the decode pipeline.
+    pub fn new(codec: VideoCodec, prefer_hardware: bool) -> Result<Self> {
         ensure_gst_init()?;
-        let mut element_name = if prefer_hardware && gst::ElementFactory::find("vaav1dec").is_some()
+        if !matches!(codec, VideoCodec::AV1 | VideoCodec::H264) {
+            bail!("GstreamerVideoDecoder only supports AV1 and H264, got {codec:?}");
+        }
+        let hw_element = hardware_decoder_element(codec)?;
+        let mut element_name = if prefer_hardware && gst::ElementFactory::find(hw_element).is_some()
         {
-            "vaav1dec"
+            hw_element
         } else {
-            "av1dec"
+            select_software_decoder_element(codec)?
         };
-        let active = match Self::build_pipeline(element_name) {
+        let active = match Self::build_pipeline(codec, element_name) {
             Ok(active) => active,
-            Err(err) if element_name == "vaav1dec" => {
+            Err(err) if is_hardware_decoder_element(element_name) => {
+                let sw_element = select_software_decoder_element(codec)?;
                 warn!(
+                    codec = ?codec,
+                    from = element_name,
+                    to = sw_element,
                     error = %err,
-                    "Hardware vaav1dec pipeline failed to build; falling back to software av1dec"
+                    "Hardware GStreamer decoder pipeline failed to build; falling back to software"
                 );
-                element_name = "av1dec";
-                Self::build_pipeline(element_name)?
+                element_name = sw_element;
+                Self::build_pipeline(codec, element_name)?
             }
             Err(err) => return Err(err),
         };
-        info!(element = element_name, "Initialized GstreamerAv1Decoder");
+        info!(
+            codec = ?codec,
+            element = element_name,
+            "Initialized GstreamerVideoDecoder"
+        );
         Ok(Self {
+            codec,
             element_name,
             active: Some(active),
             has_decoded_frame: false,
         })
     }
 
-    /// Returns the GStreamer decoder element name selected for this instance (`"vaav1dec"` or `"av1dec"`).
+    /// Returns the video codec configured for this decoder.
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    /// Returns the GStreamer decoder element name selected for this instance.
     pub fn active_element_name(&self) -> &'static str {
         self.element_name
     }
@@ -157,41 +216,74 @@ impl GstreamerAv1Decoder {
         }
     }
 
-    fn fallback_to_software(&mut self, reason: &anyhow::Error) {
+    fn fallback_to_software(&mut self, reason: &anyhow::Error) -> Result<()> {
+        let sw_element = select_software_decoder_element(self.codec)?;
         warn!(
+            codec = ?self.codec,
+            from = self.element_name,
+            to = sw_element,
             error = %reason,
-            "Hardware vaav1dec failed at runtime; falling back to software av1dec"
+            "Hardware GStreamer decoder failed at runtime; falling back to software"
         );
         self.tear_down_pipeline();
-        self.element_name = "av1dec";
+        self.element_name = sw_element;
+        Ok(())
     }
 
-    fn build_pipeline(element_name: &'static str) -> Result<ActiveDecoderPipeline> {
+    fn build_pipeline(
+        codec: VideoCodec,
+        element_name: &'static str,
+    ) -> Result<ActiveDecoderPipeline> {
         let pipeline = gst::Pipeline::new();
 
+        let (src_caps, parser_name) = match codec {
+            VideoCodec::AV1 => (
+                gst::Caps::builder("video/x-av1")
+                    .field("stream-format", "obu-stream")
+                    .field("alignment", "tu")
+                    .build(),
+                "av1parse",
+            ),
+            VideoCodec::H264 => (
+                gst::Caps::builder("video/x-h264")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .build(),
+                "h264parse",
+            ),
+            other => bail!("unsupported codec for GstreamerVideoDecoder: {other:?}"),
+        };
+
         let appsrc = gst_app::AppSrc::builder()
-            .name("perigee-av1-dec-src")
+            .name("perigee-vid-dec-src")
             .is_live(true)
             .format(gst::Format::Time)
             .build();
-        let src_caps = gst::Caps::builder("video/x-av1")
-            .field("stream-format", "obu-stream")
-            .field("alignment", "tu")
-            .build();
         appsrc.set_caps(Some(&src_caps));
 
-        let av1parse = gst::ElementFactory::make("av1parse")
-            .name("perigee-av1-dec-parse")
+        let parser = gst::ElementFactory::make(parser_name)
+            .name("perigee-vid-dec-parse")
             .build()
-            .context("failed to create GStreamer element `av1parse`")?;
+            .with_context(|| format!("failed to create GStreamer element `{parser_name}`"))?;
 
         let decoder = gst::ElementFactory::make(element_name)
-            .name("perigee-av1-dec")
+            .name("perigee-vid-dec")
             .build()
             .with_context(|| format!("failed to create GStreamer decoder `{element_name}`"))?;
+        if is_hardware_decoder_element(element_name)
+            && decoder.find_property("max-errors").is_some()
+        {
+            decoder.set_property("max-errors", 1i32);
+        }
+        if element_name == "vah264dec" && decoder.find_property("compliance").is_some() {
+            decoder.set_property_from_str("compliance", "flexible");
+        }
+        if element_name == "avdec_h264" && decoder.find_property("max-threads").is_some() {
+            decoder.set_property("max-threads", 1i32);
+        }
 
         let videoconvert = gst::ElementFactory::make("videoconvert")
-            .name("perigee-av1-dec-convert")
+            .name("perigee-vid-dec-convert")
             .build()
             .context("failed to create GStreamer element `videoconvert`")?;
 
@@ -199,7 +291,7 @@ impl GstreamerAv1Decoder {
             .field("format", "RGBA")
             .build();
         let appsink = gst_app::AppSink::builder()
-            .name("perigee-av1-dec-sink")
+            .name("perigee-vid-dec-sink")
             .caps(&sink_caps)
             .max_buffers(APPSINK_MAX_BUFFERS)
             .sync(false)
@@ -208,29 +300,30 @@ impl GstreamerAv1Decoder {
         pipeline
             .add_many([
                 appsrc.upcast_ref(),
-                &av1parse,
+                &parser,
                 &decoder,
                 &videoconvert,
                 appsink.upcast_ref(),
             ])
-            .context("failed to add elements to GStreamer AV1 decoder pipeline")?;
+            .context("failed to add elements to GStreamer decoder pipeline")?;
 
         gst::Element::link_many([
             appsrc.upcast_ref(),
-            &av1parse,
+            &parser,
             &decoder,
             &videoconvert,
             appsink.upcast_ref(),
         ])
-        .context("failed to link GStreamer AV1 decoder pipeline")?;
+        .context("failed to link GStreamer decoder pipeline")?;
 
         pipeline
             .set_state(gst::State::Playing)
-            .context("failed to transition GStreamer AV1 decoder pipeline to Playing")?;
+            .context("failed to transition GStreamer decoder pipeline to Playing")?;
 
         debug!(
+            codec = ?codec,
             element = element_name,
-            "Built GStreamer AV1 decoder pipeline"
+            "Built GStreamer decoder pipeline"
         );
 
         Ok(ActiveDecoderPipeline {
@@ -242,11 +335,11 @@ impl GstreamerAv1Decoder {
 
     fn ensure_pipeline(&mut self) -> Result<&ActiveDecoderPipeline> {
         if self.active.is_none() {
-            let built = match Self::build_pipeline(self.element_name) {
+            let built = match Self::build_pipeline(self.codec, self.element_name) {
                 Ok(built) => built,
-                Err(err) if self.element_name == "vaav1dec" => {
-                    self.fallback_to_software(&err);
-                    Self::build_pipeline(self.element_name)?
+                Err(err) if is_hardware_decoder_element(self.element_name) => {
+                    self.fallback_to_software(&err)?;
+                    Self::build_pipeline(self.codec, self.element_name)?
                 }
                 Err(err) => return Err(err),
             };
@@ -254,7 +347,7 @@ impl GstreamerAv1Decoder {
         }
         self.active
             .as_ref()
-            .ok_or_else(|| anyhow!("GStreamer AV1 decoder pipeline was not initialized"))
+            .ok_or_else(|| anyhow!("GStreamer decoder pipeline was not initialized"))
     }
 
     fn decode_once(
@@ -262,7 +355,7 @@ impl GstreamerAv1Decoder {
         frame: &VideoFrameMessage,
     ) -> std::result::Result<DecodedFrameSurface, DecodeError> {
         let mut gst_buf = gst::Buffer::with_size(frame.payload.len())
-            .context("failed to allocate GStreamer buffer for AV1 frame")
+            .context("failed to allocate GStreamer buffer for compressed frame")
             .map_err(DecodeError::Pipeline)?;
         {
             let buf_mut = gst_buf
@@ -270,6 +363,7 @@ impl GstreamerAv1Decoder {
                 .ok_or_else(|| anyhow!("newly allocated GStreamer buffer is not writable"))
                 .map_err(DecodeError::Pipeline)?;
             buf_mut.set_pts(gst::ClockTime::from_useconds(frame.timestamp_us));
+            buf_mut.set_flags(gst::BufferFlags::MARKER);
             let mut mapped = buf_mut
                 .map_writable()
                 .context("failed to map GStreamer buffer writable")
@@ -284,7 +378,8 @@ impl GstreamerAv1Decoder {
         if let Err(err) = push_result {
             self.tear_down_pipeline();
             return Err(DecodeError::Pipeline(anyhow!(
-                "failed to push AV1 frame to GStreamer appsrc: {err:?}"
+                "failed to push {:?} frame to GStreamer appsrc: {err:?}",
+                self.codec
             )));
         }
 
@@ -292,14 +387,15 @@ impl GstreamerAv1Decoder {
             let active = self
                 .active
                 .as_ref()
-                .ok_or_else(|| anyhow!("GStreamer AV1 decoder pipeline missing after push"))
+                .ok_or_else(|| anyhow!("GStreamer decoder pipeline missing after push"))
                 .map_err(DecodeError::Pipeline)?;
             match active.appsink.try_pull_sample(PULL_SAMPLE_TIMEOUT) {
                 Some(sample) => Ok(sample),
                 None => {
                     if let Some(bus_err) = poll_bus_error(&active.pipeline) {
                         Err(DecodeError::Pipeline(anyhow!(
-                            "GStreamer AV1 decoder pipeline error: {bus_err}"
+                            "GStreamer {:?} decoder pipeline error: {bus_err}",
+                            self.codec
                         )))
                     } else {
                         Err(DecodeError::TimeoutOrInput(anyhow!(
@@ -320,6 +416,94 @@ impl GstreamerAv1Decoder {
         };
 
         extract_rgba_surface(frame, &sample).map_err(DecodeError::Pipeline)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GstreamerVideoDecoder {
+    fn drop(&mut self) {
+        self.tear_down_pipeline();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl VideoDecoder for GstreamerVideoDecoder {
+    fn decode(&mut self, frame: &VideoFrameMessage) -> Result<DecodedFrameSurface> {
+        if frame.codec != self.codec {
+            bail!(
+                "GstreamerVideoDecoder configured for {:?}, got {:?}",
+                self.codec,
+                frame.codec
+            );
+        }
+        if frame.payload.is_empty() {
+            bail!("cannot decode empty {:?} frame payload", frame.codec);
+        }
+
+        match self.decode_once(frame) {
+            Ok(surface) => {
+                self.has_decoded_frame = true;
+                Ok(surface)
+            }
+            Err(err)
+                if should_fallback_to_software(
+                    self.element_name,
+                    self.has_decoded_frame,
+                    frame.is_keyframe,
+                    err.is_pipeline_error(),
+                ) =>
+            {
+                self.fallback_to_software(err.as_anyhow())?;
+                let surface = self.decode_once(frame).map_err(DecodeError::into_anyhow)?;
+                self.has_decoded_frame = true;
+                Ok(surface)
+            }
+            Err(err)
+                if is_hardware_decoder_element(self.element_name)
+                    && !self.has_decoded_frame
+                    && frame.is_keyframe =>
+            {
+                if let Ok(mut sw_decoder) = Self::new(self.codec, false)
+                    && let Ok(surface) = sw_decoder.decode_once(frame)
+                {
+                    warn!(
+                        codec = ?self.codec,
+                        from = self.element_name,
+                        to = sw_decoder.element_name,
+                        error = %err.as_anyhow(),
+                        "Hardware GStreamer decoder stalled on initial keyframe; falling back to software"
+                    );
+                    self.tear_down_pipeline();
+                    sw_decoder.has_decoded_frame = true;
+                    *self = sw_decoder;
+                    return Ok(surface);
+                }
+                Err(err.into_anyhow())
+            }
+            Err(err) => Err(err.into_anyhow()),
+        }
+    }
+}
+
+/// Live AV1 decoder backed by GStreamer (`vaav1dec` hardware VA-API when available and enabled,
+/// with automatic software fallback to `av1dec`).
+#[cfg(target_os = "linux")]
+pub struct GstreamerAv1Decoder {
+    inner: GstreamerVideoDecoder,
+}
+
+#[cfg(target_os = "linux")]
+impl GstreamerAv1Decoder {
+    /// Creates a new GStreamer AV1 decoder, initializing GStreamer and building the decode pipeline.
+    pub fn new(prefer_hardware: bool) -> Result<Self> {
+        Ok(Self {
+            inner: GstreamerVideoDecoder::new(VideoCodec::AV1, prefer_hardware)?,
+        })
+    }
+
+    /// Returns the GStreamer decoder element name selected for this instance (`"vaav1dec"` or `"av1dec"`).
+    pub fn active_element_name(&self) -> &'static str {
+        self.inner.active_element_name()
     }
 }
 
@@ -403,61 +587,52 @@ fn extract_rgba_surface(
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for GstreamerAv1Decoder {
-    fn drop(&mut self) {
-        self.tear_down_pipeline();
-    }
-}
-
-#[cfg(target_os = "linux")]
 impl VideoDecoder for GstreamerAv1Decoder {
     fn decode(&mut self, frame: &VideoFrameMessage) -> Result<DecodedFrameSurface> {
-        if frame.codec != VideoCodec::AV1 {
-            bail!(
-                "GstreamerAv1Decoder only supports VideoCodec::AV1, got {:?}",
-                frame.codec
-            );
-        }
-        if frame.payload.is_empty() {
-            bail!("cannot decode empty AV1 frame payload");
-        }
-
-        match self.decode_once(frame) {
-            Ok(surface) => {
-                self.has_decoded_frame = true;
-                Ok(surface)
-            }
-            Err(err)
-                if should_fallback_to_software(
-                    self.element_name,
-                    self.has_decoded_frame,
-                    frame.is_keyframe,
-                    err.is_pipeline_error(),
-                ) =>
-            {
-                self.fallback_to_software(err.as_anyhow());
-                let surface = self.decode_once(frame).map_err(DecodeError::into_anyhow)?;
-                self.has_decoded_frame = true;
-                Ok(surface)
-            }
-            Err(err) => Err(err.into_anyhow()),
-        }
+        self.inner.decode(frame)
     }
 }
 
 /// Client-side multi-codec decoder that passes `VideoCodec::RawBgra` frames through without
-/// GStreamer overhead and lazily initializes the AV1 decoder on the first `VideoCodec::AV1` frame
-/// (Linux GStreamer backend).
+/// decoder overhead and lazily initializes `VideoCodec::AV1` and `VideoCodec::H264` decoders
+/// (Linux GStreamer VA-API/SW backend or Windows Media Foundation HW/SW MFT backend).
 #[derive(Default)]
 pub struct ClientVideoDecoder {
     #[cfg(target_os = "linux")]
-    av1_decoder: Option<GstreamerAv1Decoder>,
+    av1_decoder: Option<GstreamerVideoDecoder>,
+    #[cfg(target_os = "linux")]
+    h264_decoder: Option<GstreamerVideoDecoder>,
+    #[cfg(target_os = "windows")]
+    av1_decoder: Option<MediaFoundationVideoDecoder>,
+    #[cfg(target_os = "windows")]
+    h264_decoder: Option<MediaFoundationVideoDecoder>,
 }
 
 impl ClientVideoDecoder {
-    /// Creates a new [`ClientVideoDecoder`] with lazy AV1 initialization.
+    /// Creates a new [`ClientVideoDecoder`] with lazy codec initialization.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the video codecs supported by [`ClientVideoDecoder`] on the current OS in priority
+    /// order. Never includes unimplemented codecs such as `VideoCodec::H265`.
+    pub fn supported_codecs() -> Vec<VideoCodec> {
+        #[cfg(target_os = "linux")]
+        {
+            vec![VideoCodec::AV1, VideoCodec::H264, VideoCodec::RawBgra]
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut codecs = available_mf_decoder_codecs();
+            if !codecs.contains(&VideoCodec::RawBgra) {
+                codecs.push(VideoCodec::RawBgra);
+            }
+            codecs
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            vec![VideoCodec::RawBgra]
+        }
     }
 }
 
@@ -474,24 +649,54 @@ impl VideoDecoder for ClientVideoDecoder {
             }),
             #[cfg(target_os = "linux")]
             VideoCodec::AV1 => {
-                if self.av1_decoder.is_none() {
-                    self.av1_decoder = Some(GstreamerAv1Decoder::new(true)?);
-                }
-                let decoder = self
-                    .av1_decoder
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("AV1 decoder was not initialized"))?;
+                let decoder = match self.av1_decoder.as_mut() {
+                    Some(decoder) => decoder,
+                    None => self
+                        .av1_decoder
+                        .insert(GstreamerVideoDecoder::new(VideoCodec::AV1, true)?),
+                };
                 decoder.decode(frame)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "linux")]
+            VideoCodec::H264 => {
+                let decoder = match self.h264_decoder.as_mut() {
+                    Some(decoder) => decoder,
+                    None => self
+                        .h264_decoder
+                        .insert(GstreamerVideoDecoder::new(VideoCodec::H264, true)?),
+                };
+                decoder.decode(frame)
+            }
+            #[cfg(target_os = "windows")]
             VideoCodec::AV1 => {
+                let decoder = match self.av1_decoder.as_mut() {
+                    Some(decoder) => decoder,
+                    None => self
+                        .av1_decoder
+                        .insert(MediaFoundationVideoDecoder::new(VideoCodec::AV1, true)?),
+                };
+                decoder.decode(frame)
+            }
+            #[cfg(target_os = "windows")]
+            VideoCodec::H264 => {
+                let decoder = match self.h264_decoder.as_mut() {
+                    Some(decoder) => decoder,
+                    None => self
+                        .h264_decoder
+                        .insert(MediaFoundationVideoDecoder::new(VideoCodec::H264, true)?),
+                };
+                decoder.decode(frame)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            VideoCodec::AV1 | VideoCodec::H264 => {
                 bail!(
-                    "AV1 decoding via GStreamer is only available on Linux until native macOS/Windows decoders are implemented"
+                    "{:?} decoding is only available on Linux (GStreamer) and Windows (Media Foundation)",
+                    frame.codec
                 )
             }
-            VideoCodec::H265 | VideoCodec::H264 => {
+            VideoCodec::H265 => {
                 bail!(
-                    "unsupported video codec {:?}: only AV1 and RawBgra are supported",
+                    "unsupported video codec {:?}: only AV1, H264, and RawBgra are supported",
                     frame.codec
                 )
             }
@@ -553,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn test_client_video_decoder_passthrough_raw_and_rejects_h264() {
+    fn test_client_video_decoder_passthrough_raw_and_rejects_h265() {
         let mut decoder = ClientVideoDecoder::new();
 
         let raw_frame = VideoFrameMessage {
@@ -578,19 +783,19 @@ mod tests {
         assert_eq!(surface.data, vec![0x55; 32]);
         assert_eq!(surface.timestamp_us, 16_666);
 
-        let h264_frame = VideoFrameMessage {
+        let h265_frame = VideoFrameMessage {
             frame_id: 8,
             monitor_id: 1,
             timestamp_us: 33_333,
-            codec: VideoCodec::H264,
+            codec: VideoCodec::H265,
             is_keyframe: true,
             width: 64,
             height: 64,
             stride: 64,
             format: PixelFormat::NV12,
-            payload: vec![0x00, 0x00, 0x00, 0x01, 0x67],
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x40],
         };
-        assert!(decoder.decode(&h264_frame).is_err());
+        assert!(decoder.decode(&h265_frame).is_err());
     }
 
     #[test]
@@ -620,20 +825,6 @@ mod tests {
         assert_eq!(surface.data, raw_payload);
         assert_eq!(surface.timestamp_us, 16_666);
 
-        let h264_frame = VideoFrameMessage {
-            frame_id: 43,
-            monitor_id: 1,
-            timestamp_us: 33_333,
-            codec: VideoCodec::H264,
-            is_keyframe: true,
-            width: 64,
-            height: 64,
-            stride: 64,
-            format: PixelFormat::NV12,
-            payload: vec![0x00, 0x00, 0x00, 0x01, 0x67],
-        };
-        assert!(decoder.decode(&h264_frame).is_err());
-
         let h265_frame = VideoFrameMessage {
             frame_id: 44,
             monitor_id: 1,
@@ -648,7 +839,7 @@ mod tests {
         };
         assert!(decoder.decode(&h265_frame).is_err());
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let av1_frame = VideoFrameMessage {
                 frame_id: 45,
@@ -664,11 +855,33 @@ mod tests {
             };
             let err = decoder
                 .decode(&av1_frame)
-                .expect_err("AV1 decoding should fail on non-Linux platforms");
+                .expect_err("AV1 decoding should fail on unsupported platforms");
             let msg = err.to_string();
             assert!(
-                msg.contains("Linux") && msg.contains("GStreamer"),
+                msg.contains("Linux (GStreamer)") && msg.contains("Windows (Media Foundation)"),
                 "unexpected AV1 error message: {msg}"
+            );
+
+            let h264_frame = VideoFrameMessage {
+                frame_id: 46,
+                monitor_id: 1,
+                timestamp_us: 83_333,
+                codec: VideoCodec::H264,
+                is_keyframe: true,
+                width: 64,
+                height: 64,
+                stride: 64,
+                format: PixelFormat::NV12,
+                payload: vec![0x00, 0x00, 0x00, 0x01, 0x67],
+            };
+            let h264_err = decoder
+                .decode(&h264_frame)
+                .expect_err("H264 decoding should fail on unsupported platforms");
+            let h264_msg = h264_err.to_string();
+            assert!(
+                h264_msg.contains("Linux (GStreamer)")
+                    && h264_msg.contains("Windows (Media Foundation)"),
+                "unexpected H264 error message: {h264_msg}"
             );
         }
     }
@@ -866,11 +1079,12 @@ mod tests {
             .expect("valid AV1 keyframe should decode");
         assert_eq!(surface.width, 64);
         assert_eq!(surface.height, 64);
-        assert!(decoder.has_decoded_frame);
+        assert!(decoder.inner.has_decoded_frame);
 
         // 2. Post-decode fault with vaav1dec preserves vaav1dec instead of falling back.
-        decoder.element_name = "vaav1dec";
+        decoder.inner.element_name = "vaav1dec";
         decoder
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
@@ -887,13 +1101,15 @@ mod tests {
         let mut fresh =
             GstreamerAv1Decoder::new(false).expect("fresh software av1dec should initialize");
         fresh
+            .inner
             .ensure_pipeline()
             .expect("fresh pipeline should be initialized");
-        assert!(!fresh.has_decoded_frame);
+        assert!(!fresh.inner.has_decoded_frame);
 
         // 3a. Pre-decode non-keyframe fault preserves vaav1dec.
-        fresh.element_name = "vaav1dec";
+        fresh.inner.element_name = "vaav1dec";
         fresh
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
@@ -905,15 +1121,17 @@ mod tests {
             "faulted pre-decode non-keyframe should return Err"
         );
         assert_eq!(fresh.active_element_name(), "vaav1dec");
-        assert!(!fresh.has_decoded_frame);
+        assert!(!fresh.inner.has_decoded_frame);
 
         // 3b. Pre-decode keyframe pipeline fault falls back to software av1dec and succeeds.
-        fresh.element_name = "av1dec";
+        fresh.inner.element_name = "av1dec";
         fresh
+            .inner
             .ensure_pipeline()
             .expect("rebuild software pipeline before faulting");
-        fresh.element_name = "vaav1dec";
+        fresh.inner.element_name = "vaav1dec";
         fresh
+            .inner
             .active
             .as_ref()
             .expect("active pipeline should exist")
@@ -927,6 +1145,179 @@ mod tests {
         assert_eq!(fresh.active_element_name(), "av1dec");
         assert_eq!(recovered.width, 64);
         assert_eq!(recovered.height, 64);
-        assert!(fresh.has_decoded_frame);
+        assert!(fresh.inner.has_decoded_frame);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn encode_synthetic_h264_keyframe(width: u32, height: u32) -> Vec<u8> {
+        ensure_gst_init().expect("GStreamer should initialize for test H.264 encode");
+
+        let enc_name = if gst::ElementFactory::find("openh264enc").is_some() {
+            "openh264enc"
+        } else {
+            "x264enc"
+        };
+
+        let pipeline = gst::Pipeline::new();
+        let src_caps = gst::Caps::builder("video/x-raw")
+            .field("format", "RGBA")
+            .field("width", width as i32)
+            .field("height", height as i32)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build();
+        let appsrc = gst_app::AppSrc::builder()
+            .name("test-h264-enc-src")
+            .is_live(true)
+            .format(gst::Format::Time)
+            .build();
+        appsrc.set_caps(Some(&src_caps));
+
+        let videoconvert = gst::ElementFactory::make("videoconvert")
+            .name("test-h264-enc-convert")
+            .build()
+            .expect("videoconvert should be available");
+        let capsfilter = gst::ElementFactory::make("capsfilter")
+            .name("test-h264-enc-caps")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("format", "I420")
+                    .build(),
+            )
+            .build()
+            .expect("capsfilter should be available");
+        let encoder = gst::ElementFactory::make(enc_name)
+            .name("test-h264-enc")
+            .build()
+            .unwrap_or_else(|e| {
+                panic!("software H.264 encoder `{enc_name}` should be available: {e}")
+            });
+        if enc_name == "x264enc" {
+            if encoder.find_property("tune").is_some() {
+                encoder.set_property_from_str("tune", "zerolatency");
+            }
+            if encoder.find_property("speed-preset").is_some() {
+                encoder.set_property_from_str("speed-preset", "ultrafast");
+            }
+            if encoder.find_property("byte-stream").is_some() {
+                encoder.set_property("byte-stream", true);
+            }
+        }
+        let h264parse = gst::ElementFactory::make("h264parse")
+            .name("test-h264-enc-parse")
+            .build()
+            .expect("h264parse should be available");
+        if h264parse.find_property("config-interval").is_some() {
+            h264parse.set_property("config-interval", -1i32);
+        }
+
+        let sink_caps = gst::Caps::builder("video/x-h264")
+            .field("stream-format", "byte-stream")
+            .field("alignment", "au")
+            .build();
+        let appsink = gst_app::AppSink::builder()
+            .name("test-h264-enc-sink")
+            .caps(&sink_caps)
+            .max_buffers(APPSINK_MAX_BUFFERS)
+            .sync(false)
+            .build();
+
+        pipeline
+            .add_many([
+                appsrc.upcast_ref(),
+                &videoconvert,
+                &capsfilter,
+                &encoder,
+                &h264parse,
+                appsink.upcast_ref(),
+            ])
+            .expect("add elements to test H.264 encoder pipeline");
+        gst::Element::link_many([
+            appsrc.upcast_ref(),
+            &videoconvert,
+            &capsfilter,
+            &encoder,
+            &h264parse,
+            appsink.upcast_ref(),
+        ])
+        .expect("link test H.264 encoder pipeline");
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("test H.264 encoder pipeline should enter Playing");
+
+        let len = (width as usize) * (height as usize) * 4;
+        let mut buf = gst::Buffer::with_size(len).expect("allocate test RGBA buffer");
+        {
+            let buf_mut = buf.get_mut().expect("new buffer is writable");
+            buf_mut.set_pts(gst::ClockTime::from_nseconds(0));
+            buf_mut.set_duration(gst::ClockTime::from_nseconds(33_333_333));
+            let mut mapped = buf_mut.map_writable().expect("map test buffer writable");
+            let dst = mapped.as_mut_slice();
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let offset = (y * width as usize + x) * 4;
+                    dst[offset] = (x as u8).wrapping_mul(4);
+                    dst[offset + 1] = (y as u8).wrapping_mul(4);
+                    dst[offset + 2] = 0x80;
+                    dst[offset + 3] = 0xFF;
+                }
+            }
+        }
+
+        appsrc
+            .push_buffer(buf)
+            .expect("push synthetic RGBA frame to test H.264 encoder");
+        let sample = appsink
+            .try_pull_sample(PULL_SAMPLE_TIMEOUT)
+            .expect("pull encoded H.264 keyframe sample");
+        let out_buf = sample.buffer().expect("encoded H.264 sample has buffer");
+        let map = out_buf
+            .map_readable()
+            .expect("map encoded H.264 buffer readable");
+        let payload = map.as_slice().to_vec();
+        drop(map);
+
+        appsrc
+            .end_of_stream()
+            .expect("test H.264 encoder appsrc end_of_stream should succeed");
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("test H.264 encoder pipeline should enter Null");
+
+        assert!(
+            !payload.is_empty(),
+            "encoded H.264 keyframe must be non-empty"
+        );
+        payload
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_gstreamer_h264_decoder_roundtrips_synthetic_h264_stream() {
+        let payload = encode_synthetic_h264_keyframe(128, 128);
+        let h264_frame = VideoFrameMessage {
+            frame_id: 10,
+            monitor_id: 1,
+            timestamp_us: 33_333,
+            codec: VideoCodec::H264,
+            is_keyframe: true,
+            width: 128,
+            height: 128,
+            stride: 128,
+            format: PixelFormat::NV12,
+            payload,
+        };
+
+        let mut decoder = ClientVideoDecoder::new();
+        let surface = decoder
+            .decode(&h264_frame)
+            .expect("ClientVideoDecoder should decode synthetic Annex-B H.264 keyframe on Linux");
+        assert_eq!(surface.frame_index, 10);
+        assert_eq!(surface.width, 128);
+        assert_eq!(surface.height, 128);
+        assert_eq!(surface.format, PixelFormat::Rgba8);
+        assert_eq!(surface.data.len(), 128 * 128 * 4);
+        assert_eq!(surface.timestamp_us, 33_333);
     }
 }
