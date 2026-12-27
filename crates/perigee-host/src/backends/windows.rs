@@ -1,18 +1,22 @@
-//! Windows `DXGI Desktop Duplication` (`IDXGIOutputDuplication` / `ID3D11Texture2D`) frame capture stand-in
+//! Windows `DXGI Desktop Duplication` (`IDXGIOutputDuplication` / `ID3D11Texture2D`) frame capture
 //! and Win32 `SendInput` (`INPUT_MOUSE` / `INPUT_KEYBOARD`) input injection backend.
 //!
-//! Status: stand-in. `WindowsDxgiCapturer` probes DXGI output dimensions and returns a constant-filled 64 KiB buffer (Phase 5 replaces it); `WindowsSendInputInjector` calls Win32 `SendInput` on Windows but uses pixel coordinates and a partial 19-entry scancode map.
+//! `WindowsDxgiCapturer::connect_live` opens a real `IDXGIOutput1::DuplicateOutput` +
+//! `D3D11_USAGE_STAGING` capture session on Windows with multi-adapter/multi-output enumeration
+//! and automatic `DXGI_ERROR_ACCESS_LOST` recovery, while `WindowsDxgiCapturer::new` preserves
+//! deterministic headless fallback for cross-platform unit tests.
 //!
 //! Uses the locked `windows = "0.62.2"` crate (`Win32_Foundation`, `Win32_Graphics_Dxgi`,
 //! `Win32_Graphics_Dxgi_Common`, `Win32_Graphics_Direct3D`, `Win32_Graphics_Direct3D11`,
-//! `Win32_UI_Input_KeyboardAndMouse`) under `#[cfg(target_os = "windows")]` while providing
-//! cross-platform surface layout validation, `0..=65535` absolute coordinate normalization,
-//! and virtual-key/scancode translation on all host targets.
+//! `Win32_Graphics_Gdi`, `Win32_UI_Input_KeyboardAndMouse`) under `#[cfg(target_os = "windows")]`
+//! while providing cross-platform surface layout validation, row-pitch staging copy,
+//! `0..=65535` absolute coordinate normalization, and virtual-key/scancode translation on all host
+//! targets.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use tracing::{debug, info};
 
 use perigee_protocol::{
@@ -22,6 +26,20 @@ use perigee_protocol::{
 
 use crate::backends::FrameCapturer;
 use crate::{CaptureBackendType, CapturedFrame, HostInputInjector};
+
+/// Maximum consecutive DXGI duplication re-initialization attempts after `DXGI_ERROR_ACCESS_LOST`
+/// or D3D11 device-lost errors before failing the capture call.
+pub const MAX_DXGI_RECOVERY_ATTEMPTS: u32 = 3;
+/// Timeout in milliseconds passed to `IDXGIOutputDuplication::AcquireNextFrame`.
+pub const DXGI_ACQUIRE_TIMEOUT_MS: u32 = 16;
+/// Raw `DXGI_ERROR_WAIT_TIMEOUT` HRESULT (`0x887A0027`).
+pub const DXGI_ERROR_WAIT_TIMEOUT_RAW: i32 = 0x887A_0027_u32 as i32;
+/// Raw `DXGI_ERROR_ACCESS_LOST` HRESULT (`0x887A0026`).
+pub const DXGI_ERROR_ACCESS_LOST_RAW: i32 = 0x887A_0026_u32 as i32;
+/// Raw `DXGI_ERROR_DEVICE_REMOVED` HRESULT (`0x887A0005`).
+pub const DXGI_ERROR_DEVICE_REMOVED_RAW: i32 = 0x887A_0005_u32 as i32;
+/// Raw `DXGI_ERROR_DEVICE_RESET` HRESULT (`0x887A0007`).
+pub const DXGI_ERROR_DEVICE_RESET_RAW: i32 = 0x887A_0007_u32 as i32;
 
 /// Raw `DXGI_FORMAT_R8G8B8A8_UNORM` discriminant (`28`).
 pub const DXGI_FORMAT_R8G8B8A8_UNORM_RAW: u32 = 28;
@@ -319,6 +337,486 @@ impl WindowsDxgiSurfaceDescriptor {
     }
 }
 
+/// Classification of an `IDXGIOutputDuplication::AcquireNextFrame` HRESULT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxgiAcquireOutcome {
+    /// A new desktop frame was acquired and must be released via `ReleaseFrame`.
+    FrameReady,
+    /// `DXGI_ERROR_WAIT_TIMEOUT`: no desktop update occurred within the acquire timeout.
+    Timeout,
+    /// `DXGI_ERROR_ACCESS_LOST`, `DXGI_ERROR_DEVICE_REMOVED`, or `DXGI_ERROR_DEVICE_RESET`.
+    AccessLost,
+    /// Any other unrecoverable HRESULT returned by `AcquireNextFrame`.
+    Fatal(i32),
+}
+
+/// Pure-Rust description of an enumerated DXGI adapter output for cross-platform monitor-list construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxgiOutputDesc {
+    /// Zero-based DXGI adapter index (`IDXGIFactory1::EnumAdapters1`).
+    pub adapter_index: u32,
+    /// Zero-based output index within the adapter (`IDXGIAdapter1::EnumOutputs`).
+    pub output_index: u32,
+    /// OS device name (e.g. `\\.\DISPLAY1`).
+    pub name: String,
+    /// Virtual-desktop left edge in pixels.
+    pub left: i32,
+    /// Virtual-desktop top edge in pixels.
+    pub top: i32,
+    /// Virtual-desktop right edge in pixels.
+    pub right: i32,
+    /// Virtual-desktop bottom edge in pixels.
+    pub bottom: i32,
+    /// Active output refresh rate in Hz.
+    pub refresh_rate_hz: u32,
+    /// Whether the output is currently attached to the Windows desktop.
+    pub attached_to_desktop: bool,
+}
+
+/// Classifies a raw Win32 HRESULT from `IDXGIOutputDuplication::AcquireNextFrame`.
+pub fn classify_dxgi_acquire_hresult(hresult: i32) -> DxgiAcquireOutcome {
+    match hresult {
+        0 => DxgiAcquireOutcome::FrameReady,
+        DXGI_ERROR_WAIT_TIMEOUT_RAW => DxgiAcquireOutcome::Timeout,
+        DXGI_ERROR_ACCESS_LOST_RAW
+        | DXGI_ERROR_DEVICE_REMOVED_RAW
+        | DXGI_ERROR_DEVICE_RESET_RAW => DxgiAcquireOutcome::AccessLost,
+        other => DxgiAcquireOutcome::Fatal(other),
+    }
+}
+
+/// Copies tightly packed pixel rows from a mapped `D3D11_USAGE_STAGING` texture buffer,
+/// stripping per-row `row_pitch` padding and validating buffer bounds.
+pub fn copy_dxgi_staging_rows(
+    src: &[u8],
+    row_pitch: usize,
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || bytes_per_pixel == 0 {
+        bail!(
+            "Invalid DXGI staging copy dimensions: {}x{} ({} bytes/pixel)",
+            width,
+            height,
+            bytes_per_pixel
+        );
+    }
+
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let row_bytes = width_usize
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| anyhow!("DXGI staging row byte width overflow"))?;
+
+    if row_pitch < row_bytes {
+        bail!("DXGI staging row_pitch ({row_pitch}) is smaller than row byte width ({row_bytes})");
+    }
+
+    let min_src_len = row_pitch
+        .checked_mul(height_usize - 1)
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or_else(|| anyhow!("DXGI staging source buffer size overflow"))?;
+    if src.len() < min_src_len {
+        bail!(
+            "DXGI staging source buffer truncated: {} bytes < required {} bytes",
+            src.len(),
+            min_src_len
+        );
+    }
+
+    let out_len = row_bytes
+        .checked_mul(height_usize)
+        .ok_or_else(|| anyhow!("DXGI staging output buffer size overflow"))?;
+    let mut dst = Vec::with_capacity(out_len);
+    for row in 0..height_usize {
+        let start = row * row_pitch;
+        dst.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    Ok(dst)
+}
+
+/// Builds a normalized Perigee [`MonitorInfo`] list from enumerated [`DxgiOutputDesc`] entries.
+///
+/// Filters out outputs not attached to the desktop or with non-positive dimensions, assigns
+/// sequential 1-based `monitor_id`s, marks the `(0, 0)` origin monitor primary (falling back to
+/// index 0 if none sits at `(0, 0)`), and clamps refresh rates to `1..=500` Hz.
+pub fn build_dxgi_monitor_list(outputs: &[DxgiOutputDesc]) -> Vec<MonitorInfo> {
+    let mut monitors = Vec::new();
+    for output in outputs {
+        if !output.attached_to_desktop {
+            continue;
+        }
+        let width_i64 = i64::from(output.right) - i64::from(output.left);
+        let height_i64 = i64::from(output.bottom) - i64::from(output.top);
+        if width_i64 <= 0 || height_i64 <= 0 {
+            continue;
+        }
+        let Ok(width) = u32::try_from(width_i64) else {
+            continue;
+        };
+        let Ok(height) = u32::try_from(height_i64) else {
+            continue;
+        };
+        let monitor_id = (monitors.len() as u32).saturating_add(1);
+        let name = if output.name.trim().is_empty() {
+            format!(
+                "Windows-DXGI-{}-{}",
+                output.adapter_index, output.output_index
+            )
+        } else {
+            output.name.clone()
+        };
+        monitors.push(MonitorInfo {
+            monitor_id,
+            name,
+            x: output.left,
+            y: output.top,
+            width,
+            height,
+            scale_factor: 1.0,
+            refresh_rate_hz: output.refresh_rate_hz.clamp(1, 500),
+            is_primary: output.left == 0 && output.top == 0,
+        });
+    }
+    if !monitors.is_empty() && !monitors.iter().any(|m| m.is_primary) {
+        monitors[0].is_primary = true;
+    }
+    monitors
+}
+
+/// Formats a Windows DXGI [`MonitorInfo`] slice for human-readable CLI output.
+pub fn format_windows_monitor_list(monitors: &[MonitorInfo]) -> String {
+    if monitors.is_empty() {
+        return "no Windows DXGI outputs found".to_string();
+    }
+    monitors
+        .iter()
+        .enumerate()
+        .map(|(idx, monitor)| {
+            let primary = if monitor.is_primary { " (primary)" } else { "" };
+            format!(
+                "{idx}: {} {}x{}{:+}{:+} @{}Hz{primary}",
+                monitor.name,
+                monitor.width,
+                monitor.height,
+                monitor.x,
+                monitor.y,
+                monitor.refresh_rate_hz,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Enumerates all desktop-attached Windows DXGI outputs across all adapters.
+///
+/// On non-Windows platforms this fails closed with an error.
+pub fn enumerate_windows_outputs() -> Result<Vec<MonitorInfo>> {
+    #[cfg(target_os = "windows")]
+    {
+        let entries = enumerate_dxgi_adapters_and_outputs()?;
+        let descs: Vec<DxgiOutputDesc> = entries.into_iter().map(|(_, _, desc)| desc).collect();
+        Ok(build_dxgi_monitor_list(&descs))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        bail!("Windows DXGI output enumeration is only available on Windows")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn decode_win32_device_name(raw: &[u16]) -> String {
+    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    String::from_utf16_lossy(&raw[..len])
+}
+
+#[cfg(target_os = "windows")]
+fn query_output_refresh_rate_hz(device_name_utf16: &[u16; 32]) -> u32 {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    use windows::core::PCWSTR;
+
+    let mut devmode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `device_name_utf16` is a valid null-terminated UTF-16 `DXGI_OUTPUT_DESC.DeviceName`
+    // buffer and `&mut devmode` points to a properly sized `DEVMODEW` struct.
+    let ok = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(device_name_utf16.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut devmode,
+        )
+        .as_bool()
+    };
+    if ok && devmode.dmDisplayFrequency > 0 {
+        devmode.dmDisplayFrequency.clamp(1, 500)
+    } else {
+        60
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_dxgi_adapters_and_outputs() -> Result<
+    Vec<(
+        windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+        windows::Win32::Graphics::Dxgi::IDXGIOutput,
+        DxgiOutputDesc,
+    )>,
+> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
+
+    // SAFETY: `CreateDXGIFactory1` creates a COM-managed `IDXGIFactory1` interface pointer.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+        .map_err(|err| anyhow!("CreateDXGIFactory1 failed: {err}"))?;
+
+    let mut results = Vec::new();
+    let mut adapter_index = 0u32;
+    loop {
+        // SAFETY: `factory` is a valid COM `IDXGIFactory1`; `EnumAdapters1` returns
+        // `DXGI_ERROR_NOT_FOUND` once all adapters have been enumerated.
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
+            Ok(adapter) => adapter,
+            Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(err) => {
+                bail!("IDXGIFactory1::EnumAdapters1({adapter_index}) failed: {err}");
+            }
+        };
+
+        let mut output_index = 0u32;
+        loop {
+            // SAFETY: `adapter` is a valid COM `IDXGIAdapter1`; `EnumOutputs` returns
+            // `DXGI_ERROR_NOT_FOUND` once all outputs on this adapter have been enumerated.
+            let output = match unsafe { adapter.EnumOutputs(output_index) } {
+                Ok(output) => output,
+                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(err) => {
+                    bail!(
+                        "IDXGIAdapter1::EnumOutputs({output_index}) on adapter {adapter_index} failed: {err}"
+                    );
+                }
+            };
+
+            // SAFETY: `output` is a valid COM `IDXGIOutput`.
+            let desc = unsafe { output.GetDesc() }.map_err(|err| {
+                anyhow!(
+                    "IDXGIOutput::GetDesc failed for adapter {adapter_index} output {output_index}: {err}"
+                )
+            })?;
+
+            let refresh_rate_hz = query_output_refresh_rate_hz(&desc.DeviceName);
+            let output_desc = DxgiOutputDesc {
+                adapter_index,
+                output_index,
+                name: decode_win32_device_name(&desc.DeviceName),
+                left: desc.DesktopCoordinates.left,
+                top: desc.DesktopCoordinates.top,
+                right: desc.DesktopCoordinates.right,
+                bottom: desc.DesktopCoordinates.bottom,
+                refresh_rate_hz,
+                attached_to_desktop: desc.AttachedToDesktop.as_bool(),
+            };
+            results.push((adapter.clone(), output, output_desc));
+            output_index = output_index.saturating_add(1);
+        }
+        adapter_index = adapter_index.saturating_add(1);
+    }
+
+    Ok(results)
+}
+
+#[cfg(target_os = "windows")]
+struct DxgiFrameGuard<'a> {
+    duplication: &'a windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DxgiFrameGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `DxgiFrameGuard` is created exclusively after a successful
+        // `IDXGIOutputDuplication::AcquireNextFrame` call, ensuring a 1:1 `ReleaseFrame` pair.
+        let _ = unsafe { self.duplication.ReleaseFrame() };
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct D3d11MapGuard<'a> {
+    context: &'a windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    resource: &'a windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for D3d11MapGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `D3d11MapGuard` is created exclusively after a successful
+        // `ID3D11DeviceContext::Map` on subresource 0 of `self.resource`.
+        unsafe { self.context.Unmap(self.resource, 0) };
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct DxgiLiveSession {
+    device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    duplication: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+    staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    staging_width: u32,
+    staging_height: u32,
+    last_frame: Option<(u32, u32, Vec<u8>)>,
+}
+
+#[cfg(target_os = "windows")]
+impl DxgiLiveSession {
+    fn open(target_output_index: usize) -> Result<(Self, Vec<MonitorInfo>, MonitorInfo, bool)> {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+            ID3D11DeviceContext,
+        };
+        use windows::Win32::Graphics::Dxgi::{IDXGIOutput1, IDXGIOutputDuplication};
+        use windows::core::Interface;
+
+        let all_entries = enumerate_dxgi_adapters_and_outputs()?;
+        let all_descs: Vec<DxgiOutputDesc> =
+            all_entries.iter().map(|(_, _, d)| d.clone()).collect();
+        let monitors = build_dxgi_monitor_list(&all_descs);
+
+        let attached_entries: Vec<_> = all_entries
+            .into_iter()
+            .filter(|(_, _, d)| {
+                d.attached_to_desktop
+                    && i64::from(d.right) - i64::from(d.left) > 0
+                    && i64::from(d.bottom) - i64::from(d.top) > 0
+            })
+            .collect();
+
+        let Some((adapter, output, _)) = attached_entries.get(target_output_index) else {
+            bail!(
+                "Windows DXGI output index {target_output_index} out of range ({} desktop-attached outputs found)",
+                attached_entries.len()
+            );
+        };
+        let Some(selected_monitor) = monitors.get(target_output_index).cloned() else {
+            bail!(
+                "Windows DXGI monitor index {target_output_index} out of range ({} monitors)",
+                monitors.len()
+            );
+        };
+
+        let mut d3d_device: Option<ID3D11Device> = None;
+        let mut d3d_context: Option<ID3D11DeviceContext> = None;
+        // SAFETY: `adapter` is a valid COM `IDXGIAdapter1`; `D3D_DRIVER_TYPE_UNKNOWN` is required
+        // by D3D11 when supplying a non-null adapter. Output COM pointers are initialized by D3D11.
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_device),
+                None,
+                Some(&mut d3d_context),
+            )
+        }
+        .map_err(|err| {
+            anyhow!("D3D11CreateDevice failed for DXGI output {target_output_index}: {err}")
+        })?;
+
+        let device = d3d_device
+            .ok_or_else(|| anyhow!("D3D11CreateDevice succeeded without returning ID3D11Device"))?;
+        let context = d3d_context.ok_or_else(|| {
+            anyhow!("D3D11CreateDevice succeeded without returning ID3D11DeviceContext")
+        })?;
+
+        let output1: IDXGIOutput1 = output
+            .cast()
+            .map_err(|err| anyhow!("IDXGIOutput::cast::<IDXGIOutput1> failed: {err}"))?;
+
+        // SAFETY: `output1` and `device` are valid COM objects on the same DXGI adapter.
+        let duplication: IDXGIOutputDuplication = unsafe { output1.DuplicateOutput(&device) }
+            .map_err(|err| {
+                anyhow!(
+                    "IDXGIOutput1::DuplicateOutput failed for output {target_output_index}: {err}"
+                )
+            })?;
+
+        // SAFETY: `duplication` is a valid COM `IDXGIOutputDuplication`.
+        let dupl_desc = unsafe { duplication.GetDesc() };
+        let sysmem = dupl_desc.DesktopImageInSystemMemory.as_bool();
+
+        let session = Self {
+            device,
+            context,
+            duplication,
+            staging: None,
+            staging_width: 0,
+            staging_height: 0,
+            last_frame: None,
+        };
+        Ok((session, monitors, selected_monitor, sysmem))
+    }
+
+    fn ensure_staging_texture(
+        &mut self,
+        tex_desc: &windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
+    ) -> Result<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let needs_recreate = self.staging.is_none()
+            || self.staging_width != tex_desc.Width
+            || self.staging_height != tex_desc.Height;
+
+        if needs_recreate {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: tex_desc.Width,
+                Height: tex_desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: tex_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging_tex: Option<ID3D11Texture2D> = None;
+            // SAFETY: `self.device` is a valid COM `ID3D11Device` and `staging_desc` is a valid
+            // `D3D11_TEXTURE2D_DESC` for a CPU-readable staging texture.
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+            }
+            .map_err(|err| {
+                anyhow!(
+                    "ID3D11Device::CreateTexture2D staging ({}x{}) failed: {err}",
+                    tex_desc.Width,
+                    tex_desc.Height
+                )
+            })?;
+            let staging_tex = staging_tex.ok_or_else(|| {
+                anyhow!("ID3D11Device::CreateTexture2D succeeded without returning ID3D11Texture2D")
+            })?;
+            self.staging = Some(staging_tex);
+            self.staging_width = tex_desc.Width;
+            self.staging_height = tex_desc.Height;
+        }
+
+        self.staging
+            .as_ref()
+            .ok_or_else(|| anyhow!("DXGI staging texture missing after allocation"))
+    }
+}
+
 /// Probe result returned by [`WindowsDxgiCapturer::probe_windows_dxgi_output`].
 #[derive(Debug, Clone, Copy)]
 struct DxgiProbeOutcome {
@@ -332,7 +830,7 @@ struct DxgiProbeOutcome {
     interfaces_probed: (&'static str, &'static str),
 }
 
-/// Stand-in Windows `DXGI Desktop Duplication` (`IDXGIOutputDuplication` + `ID3D11Device`) frame capturer.
+/// Windows `DXGI Desktop Duplication` (`IDXGIOutputDuplication` + `ID3D11Device`) frame capturer.
 pub struct WindowsDxgiCapturer {
     display_id: u32,
     origin_x: i32,
@@ -344,10 +842,16 @@ pub struct WindowsDxgiCapturer {
     start_time: Instant,
     dxgi_duplication_available: bool,
     dxgi_interfaces_probed: (&'static str, &'static str),
+    monitors: Vec<MonitorInfo>,
+    live_mode: bool,
+    #[cfg(target_os = "windows")]
+    target_output_index: usize,
+    #[cfg(target_os = "windows")]
+    live_session: Option<DxgiLiveSession>,
 }
 
 impl WindowsDxgiCapturer {
-    /// Initializes the stand-in Windows DXGI capturer, probing `CreateDXGIFactory1` /
+    /// Initializes the Windows DXGI capturer with headless fallback, probing `CreateDXGIFactory1` /
     /// `IDXGIAdapter1` / `IDXGIOutput1::DuplicateOutput` on Windows and constructing a
     /// [`WindowsDxgiSurfaceDescriptor`] for the detected or requested dimensions.
     pub fn new(display_id: u32, fallback_width: u32, fallback_height: u32) -> Result<Self> {
@@ -391,7 +895,76 @@ impl WindowsDxgiCapturer {
             start_time: Instant::now(),
             dxgi_duplication_available: probed.duplication_available,
             dxgi_interfaces_probed: probed.interfaces_probed,
+            monitors: Vec::new(),
+            live_mode: false,
+            #[cfg(target_os = "windows")]
+            target_output_index: output_index as usize,
+            #[cfg(target_os = "windows")]
+            live_session: None,
         })
+    }
+
+    /// Opens a live fail-closed Windows DXGI Desktop Duplication capture session for the
+    /// desktop-attached output at `output_index` across all DXGI adapters.
+    ///
+    /// On non-Windows platforms this always returns `Err`.
+    pub fn connect_live(output_index: usize) -> Result<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            let (session, monitors, selected, sysmem) = DxgiLiveSession::open(output_index)?;
+            let mut surface = WindowsDxgiSurfaceDescriptor::new_bgra8(
+                output_index as u32,
+                selected.width,
+                selected.height,
+            )?;
+            surface.is_shared_nt_handle = false;
+            surface.desktop_image_in_system_memory = sysmem;
+
+            info!(
+                display_id = selected.monitor_id,
+                output_index,
+                origin_x = selected.x,
+                origin_y = selected.y,
+                width = selected.width,
+                height = selected.height,
+                refresh_rate_hz = selected.refresh_rate_hz,
+                monitor_count = monitors.len(),
+                desktop_image_in_system_memory = sysmem,
+                "Connected live Windows DXGI Desktop Duplication capturer"
+            );
+
+            Ok(Self {
+                display_id: selected.monitor_id,
+                origin_x: selected.x,
+                origin_y: selected.y,
+                surface,
+                refresh_rate_hz: selected.refresh_rate_hz,
+                scale_factor: selected.scale_factor,
+                frame_counter: 0,
+                start_time: Instant::now(),
+                dxgi_duplication_available: true,
+                dxgi_interfaces_probed: ("IDXGIOutputDuplication", "ID3D11Texture2D"),
+                monitors,
+                live_mode: true,
+                target_output_index: output_index,
+                live_session: Some(session),
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = output_index;
+            bail!("Windows DXGI live capture is only available on Windows")
+        }
+    }
+
+    /// Returns the active capture width in pixels.
+    pub fn width(&self) -> u32 {
+        self.surface.width
+    }
+
+    /// Returns the active capture height in pixels.
+    pub fn height(&self) -> u32 {
+        self.surface.height
     }
 
     /// Returns a reference to the active [`WindowsDxgiSurfaceDescriptor`].
@@ -549,6 +1122,9 @@ impl FrameCapturer for WindowsDxgiCapturer {
     }
 
     fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>> {
+        if !self.monitors.is_empty() {
+            return Ok(self.monitors.clone());
+        }
         Ok(vec![MonitorInfo {
             monitor_id: self.display_id,
             name: format!("Windows-DXGI-Output-{}", self.surface.output_index),
@@ -563,6 +1139,17 @@ impl FrameCapturer for WindowsDxgiCapturer {
     }
 
     fn capture_next_frame(&mut self) -> Result<CapturedFrame> {
+        if self.live_mode {
+            #[cfg(target_os = "windows")]
+            {
+                return self.capture_live_frame();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                bail!("Windows DXGI live capture is only available on Windows");
+            }
+        }
+
         self.frame_counter += 1;
         let stride = self.surface.subresources[0].row_pitch;
         let payload_len = (stride as usize)
@@ -588,6 +1175,259 @@ impl FrameCapturer for WindowsDxgiCapturer {
             data: vec![0x7F; payload_len],
             is_dmabuf_or_metal_handle: self.surface.is_shared_nt_handle,
         })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsDxgiCapturer {
+    fn reinitialize_live_session(&mut self, cached: Option<(u32, u32, Vec<u8>)>) -> Result<()> {
+        // Drop stale DXGI/D3D11 COM handles before creating a fresh duplication session.
+        self.live_session = None;
+        let (mut new_session, monitors, selected, sysmem) =
+            DxgiLiveSession::open(self.target_output_index)?;
+        new_session.last_frame = cached;
+
+        let mut surface = WindowsDxgiSurfaceDescriptor::new_bgra8(
+            self.target_output_index as u32,
+            selected.width,
+            selected.height,
+        )?;
+        surface.is_shared_nt_handle = false;
+        surface.desktop_image_in_system_memory = sysmem;
+
+        self.display_id = selected.monitor_id;
+        self.origin_x = selected.x;
+        self.origin_y = selected.y;
+        self.refresh_rate_hz = selected.refresh_rate_hz;
+        self.scale_factor = selected.scale_factor;
+        self.surface = surface;
+        self.monitors = monitors;
+        self.dxgi_duplication_available = true;
+        self.live_session = Some(new_session);
+        Ok(())
+    }
+
+    fn capture_live_frame(&mut self) -> Result<CapturedFrame> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::{DXGI_OUTDUPL_FRAME_INFO, IDXGIResource};
+        use windows::core::Interface;
+
+        const MAX_INITIAL_TIMEOUT_RETRIES: u32 = 30;
+        let mut recovery_attempts = 0u32;
+        let mut initial_timeout_attempts = 0u32;
+
+        loop {
+            if self.live_session.is_none() {
+                recovery_attempts = recovery_attempts.saturating_add(1);
+                if recovery_attempts > MAX_DXGI_RECOVERY_ATTEMPTS {
+                    bail!(
+                        "Windows DXGI output duplication unavailable after {} recovery attempts",
+                        MAX_DXGI_RECOVERY_ATTEMPTS
+                    );
+                }
+                if let Err(err) = self.reinitialize_live_session(None) {
+                    if recovery_attempts >= MAX_DXGI_RECOVERY_ATTEMPTS {
+                        return Err(err);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                continue;
+            }
+
+            let acquire_outcome = {
+                let session = self
+                    .live_session
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("Windows DXGI live session missing"))?;
+                let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut desktop_resource: Option<IDXGIResource> = None;
+
+                // SAFETY: `session.duplication` is a valid COM `IDXGIOutputDuplication`, and
+                // `&mut frame_info` and `&mut desktop_resource` are valid writable out-parameters.
+                let res = unsafe {
+                    session.duplication.AcquireNextFrame(
+                        DXGI_ACQUIRE_TIMEOUT_MS,
+                        &mut frame_info,
+                        &mut desktop_resource,
+                    )
+                };
+                let hr = match res {
+                    Ok(()) => 0,
+                    Err(err) => err.code().0,
+                };
+                (classify_dxgi_acquire_hresult(hr), hr, desktop_resource)
+            };
+
+            match acquire_outcome {
+                (DxgiAcquireOutcome::FrameReady, _, desktop_resource) => {
+                    let (width, height, packed) = {
+                        let session = self
+                            .live_session
+                            .as_mut()
+                            .ok_or_else(|| anyhow!("Windows DXGI live session missing"))?;
+                        let _frame_guard = DxgiFrameGuard {
+                            duplication: &session.duplication,
+                        };
+                        let resource = desktop_resource.ok_or_else(|| {
+                            anyhow!("DXGI AcquireNextFrame succeeded without a desktop resource")
+                        })?;
+                        let acquired_tex: ID3D11Texture2D = resource.cast().map_err(|err| {
+                            anyhow!("IDXGIResource::cast::<ID3D11Texture2D> failed: {err}")
+                        })?;
+
+                        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+                        // SAFETY: `acquired_tex` is a valid COM `ID3D11Texture2D` and `&mut tex_desc`
+                        // points to initialized writable memory.
+                        unsafe { acquired_tex.GetDesc(&mut tex_desc) };
+                        if tex_desc.Width == 0 || tex_desc.Height == 0 {
+                            bail!(
+                                "DXGI acquired texture has invalid dimensions: {}x{}",
+                                tex_desc.Width,
+                                tex_desc.Height
+                            );
+                        }
+
+                        session.ensure_staging_texture(&tex_desc)?;
+                        let staging = session
+                            .staging
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("DXGI staging texture unavailable"))?;
+
+                        // SAFETY: `staging` and `acquired_tex` are valid `ID3D11Texture2D` resources
+                        // with matching dimensions and format created on `session.device`.
+                        unsafe { session.context.CopyResource(staging, &acquired_tex) };
+
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        // SAFETY: `staging` is a `D3D11_USAGE_STAGING` texture with
+                        // `D3D11_CPU_ACCESS_READ`; `&mut mapped` is a valid out-parameter.
+                        unsafe {
+                            session
+                                .context
+                                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        }
+                        .map_err(|err| anyhow!("ID3D11DeviceContext::Map failed: {err}"))?;
+
+                        let _map_guard = D3d11MapGuard {
+                            context: &session.context,
+                            resource: staging,
+                        };
+                        if mapped.pData.is_null() {
+                            bail!("ID3D11DeviceContext::Map returned a null pData pointer");
+                        }
+
+                        let row_pitch = mapped.RowPitch as usize;
+                        let height_usize = tex_desc.Height as usize;
+                        let src_len = row_pitch.checked_mul(height_usize).ok_or_else(|| {
+                            anyhow!("DXGI mapped subresource byte length overflow")
+                        })?;
+                        // SAFETY: `mapped.pData` is non-null and mapped for CPU read for the
+                        // lifetime of `_map_guard` with at least `RowPitch * Height` readable bytes.
+                        let src_slice = unsafe {
+                            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), src_len)
+                        };
+                        let packed = copy_dxgi_staging_rows(
+                            src_slice,
+                            row_pitch,
+                            tex_desc.Width,
+                            tex_desc.Height,
+                            4,
+                        )?;
+                        session.last_frame =
+                            Some((tex_desc.Width, tex_desc.Height, packed.clone()));
+                        (tex_desc.Width, tex_desc.Height, packed)
+                    };
+
+                    if self.surface.width != width || self.surface.height != height {
+                        let mut updated = WindowsDxgiSurfaceDescriptor::new_bgra8(
+                            self.target_output_index as u32,
+                            width,
+                            height,
+                        )?;
+                        updated.is_shared_nt_handle = false;
+                        updated.desktop_image_in_system_memory =
+                            self.surface.desktop_image_in_system_memory;
+                        self.surface = updated;
+                    }
+
+                    self.frame_counter += 1;
+                    debug!(
+                        frame_index = self.frame_counter,
+                        display_id = self.display_id,
+                        width,
+                        height,
+                        "Captured live Windows DXGI Desktop Duplication frame"
+                    );
+                    return Ok(CapturedFrame {
+                        frame_index: self.frame_counter,
+                        timestamp_us: self.start_time.elapsed().as_micros() as u64,
+                        display_id: self.display_id,
+                        width,
+                        height,
+                        stride: width.saturating_mul(4),
+                        pixel_format: PixelFormat::Bgra8,
+                        data: packed,
+                        is_dmabuf_or_metal_handle: false,
+                    });
+                }
+                (DxgiAcquireOutcome::Timeout, _, _) => {
+                    if let Some((width, height, cached)) = self
+                        .live_session
+                        .as_ref()
+                        .and_then(|s| s.last_frame.clone())
+                    {
+                        self.frame_counter += 1;
+                        return Ok(CapturedFrame {
+                            frame_index: self.frame_counter,
+                            timestamp_us: self.start_time.elapsed().as_micros() as u64,
+                            display_id: self.display_id,
+                            width,
+                            height,
+                            stride: width.saturating_mul(4),
+                            pixel_format: PixelFormat::Bgra8,
+                            data: cached,
+                            is_dmabuf_or_metal_handle: false,
+                        });
+                    }
+                    initial_timeout_attempts = initial_timeout_attempts.saturating_add(1);
+                    if initial_timeout_attempts >= MAX_INITIAL_TIMEOUT_RETRIES {
+                        bail!(
+                            "Timed out waiting for initial Windows DXGI desktop frame after {initial_timeout_attempts} attempts"
+                        );
+                    }
+                }
+                (DxgiAcquireOutcome::AccessLost, hr, _) => {
+                    recovery_attempts = recovery_attempts.saturating_add(1);
+                    if recovery_attempts > MAX_DXGI_RECOVERY_ATTEMPTS {
+                        bail!(
+                            "Windows DXGI output duplication lost (HRESULT 0x{:08X}) and failed to recover after {} attempts",
+                            hr as u32,
+                            MAX_DXGI_RECOVERY_ATTEMPTS
+                        );
+                    }
+                    let cached = self.live_session.as_mut().and_then(|s| s.last_frame.take());
+                    if let Err(err) = self.reinitialize_live_session(cached) {
+                        if recovery_attempts >= MAX_DXGI_RECOVERY_ATTEMPTS {
+                            return Err(err).map_err(|e| {
+                                anyhow!(
+                                    "Windows DXGI output duplication recovery failed after {} attempts (last HRESULT 0x{:08X}): {e}",
+                                    MAX_DXGI_RECOVERY_ATTEMPTS,
+                                    hr as u32
+                                )
+                            });
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+                (DxgiAcquireOutcome::Fatal(code), _, _) => {
+                    bail!(
+                        "Windows DXGI AcquireNextFrame failed with fatal HRESULT 0x{:08X}",
+                        code as u32
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1260,6 +2100,155 @@ mod tests {
 
         let f2 = capturer.capture_next_frame().unwrap();
         assert_eq!(f2.frame_index, 2);
+    }
+
+    #[test]
+    fn test_copy_dxgi_staging_rows_strips_row_pitch_padding_and_validates_bounds() {
+        // 2x2 BGRA image (row_bytes = 8) with row_pitch = 16 (8 bytes padding per row).
+        let src: Vec<u8> = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, // row 0
+            9, 10, 11, 12, 13, 14, 15, 16, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB,
+            0xBB, // row 1
+        ];
+        let packed = copy_dxgi_staging_rows(&src, 16, 2, 2, 4).unwrap();
+        assert_eq!(
+            packed,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+
+        // Zero dimensions or zero bpp must fail.
+        assert!(copy_dxgi_staging_rows(&src, 16, 0, 2, 4).is_err());
+        assert!(copy_dxgi_staging_rows(&src, 16, 2, 0, 4).is_err());
+        assert!(copy_dxgi_staging_rows(&src, 16, 2, 2, 0).is_err());
+
+        // Undersized row_pitch (< width * bpp) must fail.
+        assert!(copy_dxgi_staging_rows(&src, 4, 2, 2, 4).is_err());
+
+        // Truncated source buffer (< row_pitch * (height - 1) + row_bytes) must fail.
+        assert!(copy_dxgi_staging_rows(&src[..20], 16, 2, 2, 4).is_err());
+    }
+
+    #[test]
+    fn test_classify_dxgi_acquire_hresult_outcomes() {
+        assert_eq!(
+            classify_dxgi_acquire_hresult(0),
+            DxgiAcquireOutcome::FrameReady
+        );
+        assert_eq!(
+            classify_dxgi_acquire_hresult(DXGI_ERROR_WAIT_TIMEOUT_RAW),
+            DxgiAcquireOutcome::Timeout
+        );
+        assert_eq!(
+            classify_dxgi_acquire_hresult(DXGI_ERROR_ACCESS_LOST_RAW),
+            DxgiAcquireOutcome::AccessLost
+        );
+        assert_eq!(
+            classify_dxgi_acquire_hresult(DXGI_ERROR_DEVICE_REMOVED_RAW),
+            DxgiAcquireOutcome::AccessLost
+        );
+        assert_eq!(
+            classify_dxgi_acquire_hresult(DXGI_ERROR_DEVICE_RESET_RAW),
+            DxgiAcquireOutcome::AccessLost
+        );
+        let arbitrary_err = 0x8000_4005_u32 as i32;
+        assert_eq!(
+            classify_dxgi_acquire_hresult(arbitrary_err),
+            DxgiAcquireOutcome::Fatal(arbitrary_err)
+        );
+    }
+
+    #[test]
+    fn test_build_dxgi_monitor_list_and_formatting() {
+        assert_eq!(
+            format_windows_monitor_list(&[]),
+            "no Windows DXGI outputs found"
+        );
+
+        let descs = vec![
+            DxgiOutputDesc {
+                adapter_index: 0,
+                output_index: 0,
+                name: r"\\.\DISPLAY2".to_string(),
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+                refresh_rate_hz: 144,
+                attached_to_desktop: true,
+            },
+            DxgiOutputDesc {
+                adapter_index: 0,
+                output_index: 1,
+                name: r"\\.\DISPLAY_OFF".to_string(),
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+                refresh_rate_hz: 60,
+                attached_to_desktop: false,
+            },
+            DxgiOutputDesc {
+                adapter_index: 1,
+                output_index: 0,
+                name: r"\\.\DISPLAY1".to_string(),
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1440,
+                refresh_rate_hz: 60,
+                attached_to_desktop: true,
+            },
+        ];
+
+        let monitors = build_dxgi_monitor_list(&descs);
+        assert_eq!(monitors.len(), 2);
+
+        assert_eq!(monitors[0].monitor_id, 1);
+        assert_eq!(monitors[0].name, r"\\.\DISPLAY2");
+        assert_eq!(monitors[0].x, -1920);
+        assert_eq!(monitors[0].y, 0);
+        assert_eq!(monitors[0].width, 1920);
+        assert_eq!(monitors[0].height, 1080);
+        assert_eq!(monitors[0].refresh_rate_hz, 144);
+        assert!(!monitors[0].is_primary);
+
+        assert_eq!(monitors[1].monitor_id, 2);
+        assert_eq!(monitors[1].name, r"\\.\DISPLAY1");
+        assert_eq!(monitors[1].x, 0);
+        assert_eq!(monitors[1].y, 0);
+        assert_eq!(monitors[1].width, 2560);
+        assert_eq!(monitors[1].height, 1440);
+        assert_eq!(monitors[1].refresh_rate_hz, 60);
+        assert!(monitors[1].is_primary);
+
+        let formatted = format_windows_monitor_list(&monitors);
+        let lines: Vec<&str> = formatted.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], r"0: \\.\DISPLAY2 1920x1080-1920+0 @144Hz");
+        assert_eq!(lines[1], r"1: \\.\DISPLAY1 2560x1440+0+0 @60Hz (primary)");
+
+        // Fallback primary when no output sits at (0, 0): index 0 becomes primary.
+        let non_origin = build_dxgi_monitor_list(&[DxgiOutputDesc {
+            adapter_index: 0,
+            output_index: 0,
+            name: r"\\.\DISPLAY3".to_string(),
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+            refresh_rate_hz: 600,
+            attached_to_desktop: true,
+        }]);
+        assert_eq!(non_origin.len(), 1);
+        assert!(non_origin[0].is_primary);
+        assert_eq!(non_origin[0].refresh_rate_hz, 500);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_windows_dxgi_connect_live_fails_closed_off_windows() {
+        assert!(WindowsDxgiCapturer::connect_live(0).is_err());
+        assert!(enumerate_windows_outputs().is_err());
     }
 
     #[test]

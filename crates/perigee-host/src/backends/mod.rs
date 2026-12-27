@@ -109,19 +109,22 @@ pub use wayland_shm::{
     CaptureCancel, WaylandShmCapturer, pick_shm_format, shm_format_to_pixel_format,
 };
 pub use windows::{
-    DXGI_FORMAT_B8G8R8A8_UNORM_RAW, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB_RAW, DXGI_FORMAT_NV12_RAW,
-    DXGI_FORMAT_R8G8B8A8_UNORM_RAW, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB_RAW, DxgiSubresourceLayout,
-    TranslatedWin32Input, VK_CONTROL_CODE, VK_LWIN_CODE, VK_MENU_CODE, VK_SHIFT_CODE,
-    WIN32_KEYEVENTF_EXTENDEDKEY, WIN32_KEYEVENTF_KEYUP, WIN32_KEYEVENTF_SCANCODE,
+    DXGI_ACQUIRE_TIMEOUT_MS, DXGI_ERROR_ACCESS_LOST_RAW, DXGI_ERROR_DEVICE_REMOVED_RAW,
+    DXGI_ERROR_DEVICE_RESET_RAW, DXGI_ERROR_WAIT_TIMEOUT_RAW, DXGI_FORMAT_B8G8R8A8_UNORM_RAW,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB_RAW, DXGI_FORMAT_NV12_RAW, DXGI_FORMAT_R8G8B8A8_UNORM_RAW,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB_RAW, DxgiAcquireOutcome, DxgiOutputDesc, DxgiSubresourceLayout,
+    MAX_DXGI_RECOVERY_ATTEMPTS, TranslatedWin32Input, VK_CONTROL_CODE, VK_LWIN_CODE, VK_MENU_CODE,
+    VK_SHIFT_CODE, WIN32_KEYEVENTF_EXTENDEDKEY, WIN32_KEYEVENTF_KEYUP, WIN32_KEYEVENTF_SCANCODE,
     WIN32_KEYEVENTF_UNICODE, WIN32_MOUSEEVENTF_ABSOLUTE, WIN32_MOUSEEVENTF_HWHEEL,
     WIN32_MOUSEEVENTF_LEFTDOWN, WIN32_MOUSEEVENTF_LEFTUP, WIN32_MOUSEEVENTF_MIDDLEDOWN,
     WIN32_MOUSEEVENTF_MIDDLEUP, WIN32_MOUSEEVENTF_MOVE, WIN32_MOUSEEVENTF_RIGHTDOWN,
     WIN32_MOUSEEVENTF_RIGHTUP, WIN32_MOUSEEVENTF_VIRTUALDESK, WIN32_MOUSEEVENTF_WHEEL,
     WIN32_MOUSEEVENTF_XDOWN, WIN32_MOUSEEVENTF_XUP, WIN32_WHEEL_DELTA, WIN32_XBUTTON1,
     WIN32_XBUTTON2, WindowsDxgiCapturer, WindowsDxgiSurfaceDescriptor, WindowsSendInputInjector,
-    encode_win32_modifier_transitions, map_dxgi_format_to_wire, map_scancode_to_win32_vk,
-    normalize_win32_absolute_coords, normalize_win32_virtual_desktop_coords,
-    translate_input_event_to_win32,
+    build_dxgi_monitor_list, classify_dxgi_acquire_hresult, copy_dxgi_staging_rows,
+    encode_win32_modifier_transitions, enumerate_windows_outputs, format_windows_monitor_list,
+    map_dxgi_format_to_wire, map_scancode_to_win32_vk, normalize_win32_absolute_coords,
+    normalize_win32_virtual_desktop_coords, translate_input_event_to_win32,
 };
 #[cfg(target_os = "linux")]
 pub use worker::{
