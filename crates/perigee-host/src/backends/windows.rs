@@ -13,7 +13,8 @@
 //! `0..=65535` absolute coordinate normalization, and virtual-key/scancode translation on all host
 //! targets.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
@@ -1431,6 +1432,34 @@ impl WindowsDxgiCapturer {
     }
 }
 
+/// Global Win32 virtual desktop bounding rectangle across all attached monitors.
+///
+/// `origin_x` and `origin_y` may be negative when a secondary monitor sits to the left of or
+/// above the primary display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win32VirtualDesktopBounds {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Active multi-monitor output layout tracked by [`WindowsSendInputInjector`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Win32OutputLayout {
+    pub monitors: Vec<MonitorInfo>,
+    pub active_monitor_id: u32,
+    pub virtual_desktop: Option<Win32VirtualDesktopBounds>,
+}
+
+/// Resolved Win32 keyboard translation for a single key event (`KEYBDINPUT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win32KeyMapping {
+    pub virtual_key: u16,
+    pub scan_code: u16,
+    pub is_extended: bool,
+}
+
 /// Strongly-typed representation of a single Win32 `INPUT` structure (`INPUT_MOUSE` or `INPUT_KEYBOARD`)
 /// ready for submission via `SendInput`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1493,65 +1522,413 @@ pub fn normalize_win32_absolute_coords(
     normalize_win32_virtual_desktop_coords(x, y, 0, 0, screen_width, screen_height)
 }
 
-/// Maps a wire `(key_code, scancode)` pair into `(virtual_key, scan_code, is_extended)` for Win32 `KEYBDINPUT`.
-pub fn map_scancode_to_win32_vk(key_code: u32, scancode: u32) -> (u16, u16, bool) {
-    let is_extended = matches!(
-        scancode,
-        96 | 97 | 100 | 102 | 103 | 104 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 125 | 126
-    );
-    let vk: u16 = match scancode {
-        1 => 0x1B,   // Escape -> VK_ESCAPE
-        14 => 0x08,  // Backspace -> VK_BACK
-        15 => 0x09,  // Tab -> VK_TAB
-        28 => 0x0D,  // Enter -> VK_RETURN
-        29 => 0xA2,  // Left Ctrl -> VK_LCONTROL
-        30 => 0x41,  // 'A' -> VK_A
-        31 => 0x53,  // 'S' -> VK_S
-        32 => 0x44,  // 'D' -> VK_D
-        33 => 0x46,  // 'F' -> VK_F
-        42 => 0xA0,  // Left Shift -> VK_LSHIFT
-        54 => 0xA1,  // Right Shift -> VK_RSHIFT
-        56 => 0xA4,  // Left Alt -> VK_LMENU
-        57 => 0x20,  // Space -> VK_SPACE
-        103 => 0x26, // Up -> VK_UP
-        105 => 0x25, // Left -> VK_LEFT
-        106 => 0x27, // Right -> VK_RIGHT
-        108 => 0x28, // Down -> VK_DOWN
-        111 => 0x2E, // Delete -> VK_DELETE
-        125 => 0x5B, // Left Super -> VK_LWIN
-        _ => (key_code & 0xFFFF) as u16,
-    };
+/// Computes the bounding [`Win32VirtualDesktopBounds`] across all valid monitors in `monitors`.
+///
+/// Monitors with zero width or height are ignored. Returns `None` if no valid monitor exists.
+pub fn compute_win32_virtual_desktop_bounds(
+    monitors: &[MonitorInfo],
+) -> Option<Win32VirtualDesktopBounds> {
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    let mut found = false;
 
-    let hw_scan = (scancode & 0xFFFF) as u16;
-    (vk, hw_scan, is_extended)
+    for monitor in monitors {
+        if monitor.width == 0 || monitor.height == 0 {
+            continue;
+        }
+        let left = i64::from(monitor.x);
+        let top = i64::from(monitor.y);
+        let right = left.saturating_add(i64::from(monitor.width));
+        let bottom = top.saturating_add(i64::from(monitor.height));
+        min_x = min_x.min(left);
+        min_y = min_y.min(top);
+        max_x = max_x.max(right);
+        max_y = max_y.max(bottom);
+        found = true;
+    }
+
+    if !found || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+
+    let width = (max_x - min_x).clamp(1, i64::from(u32::MAX)) as u32;
+    let height = (max_y - min_y).clamp(1, i64::from(u32::MAX)) as u32;
+    Some(Win32VirtualDesktopBounds {
+        origin_x: min_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        origin_y: min_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        width,
+        height,
+    })
 }
 
-/// Encodes active [`KeyModifiers`] into modifier key-down or key-up [`TranslatedWin32Input`] packets.
+/// Maps absolute pointer coordinates `(x, y)` for `monitor_id` inside `layout` into Win32
+/// virtual-desktop `0..=65535` coordinates for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
+///
+/// - When `(0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)`, `(x, y)` are treated as
+///   normalized ratios on the target monitor (or on the virtual desktop when no monitor list is
+///   installed).
+/// - Otherwise, `(x, y)` are treated as pixel-space coordinates against `frame_width` x
+///   `frame_height` on the target monitor (or direct virtual-desktop coordinates when no monitor
+///   list is installed).
+pub fn map_win32_output_pointer_to_virtual_desktop(
+    x: f64,
+    y: f64,
+    monitor_id: u32,
+    layout: &Win32OutputLayout,
+    frame_width: u32,
+    frame_height: u32,
+) -> (i32, i32) {
+    let target = layout
+        .monitors
+        .iter()
+        .find(|m| m.monitor_id == monitor_id && m.width > 0 && m.height > 0)
+        .or_else(|| {
+            layout
+                .monitors
+                .iter()
+                .find(|m| m.monitor_id == layout.active_monitor_id && m.width > 0 && m.height > 0)
+        })
+        .or_else(|| {
+            layout
+                .monitors
+                .iter()
+                .find(|m| m.is_primary && m.width > 0 && m.height > 0)
+        })
+        .or_else(|| layout.monitors.iter().find(|m| m.width > 0 && m.height > 0));
+
+    let bounds = layout
+        .virtual_desktop
+        .or_else(|| compute_win32_virtual_desktop_bounds(&layout.monitors))
+        .unwrap_or(Win32VirtualDesktopBounds {
+            origin_x: 0,
+            origin_y: 0,
+            width: frame_width.max(1),
+            height: frame_height.max(1),
+        });
+
+    let is_normalized = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+
+    if let Some(monitor) = target {
+        let (ratio_x, ratio_y) = if is_normalized {
+            (x, y)
+        } else {
+            let max_fw = f64::from(frame_width.saturating_sub(1).max(1));
+            let max_fh = f64::from(frame_height.saturating_sub(1).max(1));
+            let rx = if x.is_finite() {
+                (x / max_fw).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ry = if y.is_finite() {
+                (y / max_fh).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (rx, ry)
+        };
+
+        let global_x = f64::from(monitor.x) + ratio_x * f64::from(monitor.width.saturating_sub(1));
+        let global_y = f64::from(monitor.y) + ratio_y * f64::from(monitor.height.saturating_sub(1));
+        normalize_win32_virtual_desktop_coords(
+            global_x,
+            global_y,
+            bounds.origin_x,
+            bounds.origin_y,
+            bounds.width,
+            bounds.height,
+        )
+    } else if is_normalized {
+        let global_x = f64::from(bounds.origin_x) + x * f64::from(bounds.width.saturating_sub(1));
+        let global_y = f64::from(bounds.origin_y) + y * f64::from(bounds.height.saturating_sub(1));
+        normalize_win32_virtual_desktop_coords(
+            global_x,
+            global_y,
+            bounds.origin_x,
+            bounds.origin_y,
+            bounds.width,
+            bounds.height,
+        )
+    } else {
+        normalize_win32_virtual_desktop_coords(
+            x,
+            y,
+            bounds.origin_x,
+            bounds.origin_y,
+            bounds.width,
+            bounds.height,
+        )
+    }
+}
+
+fn map_evdev_scancode_only(scancode: u32) -> Option<Win32KeyMapping> {
+    let (virtual_key, scan_code, is_extended) = match scancode {
+        // Non-extended keys (Linux evdev 1..=88 match IBM PC XT Set-1 scancodes).
+        1 => (0x1B, 0x01, false),  // Escape -> VK_ESCAPE
+        2 => (0x31, 0x02, false),  // Digit1 -> '1'
+        3 => (0x32, 0x03, false),  // Digit2 -> '2'
+        4 => (0x33, 0x04, false),  // Digit3 -> '3'
+        5 => (0x34, 0x05, false),  // Digit4 -> '4'
+        6 => (0x35, 0x06, false),  // Digit5 -> '5'
+        7 => (0x36, 0x07, false),  // Digit6 -> '6'
+        8 => (0x37, 0x08, false),  // Digit7 -> '7'
+        9 => (0x38, 0x09, false),  // Digit8 -> '8'
+        10 => (0x39, 0x0A, false), // Digit9 -> '9'
+        11 => (0x30, 0x0B, false), // Digit0 -> '0'
+        12 => (0xBD, 0x0C, false), // Minus -> VK_OEM_MINUS
+        13 => (0xBB, 0x0D, false), // Equal -> VK_OEM_PLUS
+        14 => (0x08, 0x0E, false), // Backspace -> VK_BACK
+        15 => (0x09, 0x0F, false), // Tab -> VK_TAB
+        16 => (0x51, 0x10, false), // KeyQ -> 'Q'
+        17 => (0x57, 0x11, false), // KeyW -> 'W'
+        18 => (0x45, 0x12, false), // KeyE -> 'E'
+        19 => (0x52, 0x13, false), // KeyR -> 'R'
+        20 => (0x54, 0x14, false), // KeyT -> 'T'
+        21 => (0x59, 0x15, false), // KeyY -> 'Y'
+        22 => (0x55, 0x16, false), // KeyU -> 'U'
+        23 => (0x49, 0x17, false), // KeyI -> 'I'
+        24 => (0x4F, 0x18, false), // KeyO -> 'O'
+        25 => (0x50, 0x19, false), // KeyP -> 'P'
+        26 => (0xDB, 0x1A, false), // BracketLeft -> VK_OEM_4
+        27 => (0xDD, 0x1B, false), // BracketRight -> VK_OEM_6
+        28 => (0x0D, 0x1C, false), // Enter -> VK_RETURN
+        29 => (0xA2, 0x1D, false), // ControlLeft -> VK_LCONTROL
+        30 => (0x41, 0x1E, false), // KeyA -> 'A'
+        31 => (0x53, 0x1F, false), // KeyS -> 'S'
+        32 => (0x44, 0x20, false), // KeyD -> 'D'
+        33 => (0x46, 0x21, false), // KeyF -> 'F'
+        34 => (0x47, 0x22, false), // KeyG -> 'G'
+        35 => (0x48, 0x23, false), // KeyH -> 'H'
+        36 => (0x4A, 0x24, false), // KeyJ -> 'J'
+        37 => (0x4B, 0x25, false), // KeyK -> 'K'
+        38 => (0x4C, 0x26, false), // KeyL -> 'L'
+        39 => (0xBA, 0x27, false), // Semicolon -> VK_OEM_1
+        40 => (0xDE, 0x28, false), // Quote -> VK_OEM_7
+        41 => (0xC0, 0x29, false), // Backquote -> VK_OEM_3
+        42 => (0xA0, 0x2A, false), // ShiftLeft -> VK_LSHIFT
+        43 => (0xDC, 0x2B, false), // Backslash -> VK_OEM_5
+        44 => (0x5A, 0x2C, false), // KeyZ -> 'Z'
+        45 => (0x58, 0x2D, false), // KeyX -> 'X'
+        46 => (0x43, 0x2E, false), // KeyC -> 'C'
+        47 => (0x56, 0x2F, false), // KeyV -> 'V'
+        48 => (0x42, 0x30, false), // KeyB -> 'B'
+        49 => (0x4E, 0x31, false), // KeyN -> 'N'
+        50 => (0x4D, 0x32, false), // KeyM -> 'M'
+        51 => (0xBC, 0x33, false), // Comma -> VK_OEM_COMMA
+        52 => (0xBE, 0x34, false), // Period -> VK_OEM_PERIOD
+        53 => (0xBF, 0x35, false), // Slash -> VK_OEM_2
+        54 => (0xA1, 0x36, false), // ShiftRight -> VK_RSHIFT
+        55 => (0x6A, 0x37, false), // KpMultiply -> VK_MULTIPLY
+        56 => (0xA4, 0x38, false), // AltLeft -> VK_LMENU
+        57 => (0x20, 0x39, false), // Space -> VK_SPACE
+        58 => (0x14, 0x3A, false), // CapsLock -> VK_CAPITAL
+        59 => (0x70, 0x3B, false), // F1 -> VK_F1
+        60 => (0x71, 0x3C, false), // F2 -> VK_F2
+        61 => (0x72, 0x3D, false), // F3 -> VK_F3
+        62 => (0x73, 0x3E, false), // F4 -> VK_F4
+        63 => (0x74, 0x3F, false), // F5 -> VK_F5
+        64 => (0x75, 0x40, false), // F6 -> VK_F6
+        65 => (0x76, 0x41, false), // F7 -> VK_F7
+        66 => (0x77, 0x42, false), // F8 -> VK_F8
+        67 => (0x78, 0x43, false), // F9 -> VK_F9
+        68 => (0x79, 0x44, false), // F10 -> VK_F10
+        69 => (0x90, 0x45, false), // NumLock -> VK_NUMLOCK
+        70 => (0x91, 0x46, false), // ScrollLock -> VK_SCROLL
+        71 => (0x67, 0x47, false), // Kp7 -> VK_NUMPAD7
+        72 => (0x68, 0x48, false), // Kp8 -> VK_NUMPAD8
+        73 => (0x69, 0x49, false), // Kp9 -> VK_NUMPAD9
+        74 => (0x6D, 0x4A, false), // KpMinus -> VK_SUBTRACT
+        75 => (0x64, 0x4B, false), // Kp4 -> VK_NUMPAD4
+        76 => (0x65, 0x4C, false), // Kp5 -> VK_NUMPAD5
+        77 => (0x66, 0x4D, false), // Kp6 -> VK_NUMPAD6
+        78 => (0x6B, 0x4E, false), // KpPlus -> VK_ADD
+        79 => (0x61, 0x4F, false), // Kp1 -> VK_NUMPAD1
+        80 => (0x62, 0x50, false), // Kp2 -> VK_NUMPAD2
+        81 => (0x63, 0x51, false), // Kp3 -> VK_NUMPAD3
+        82 => (0x60, 0x52, false), // Kp0 -> VK_NUMPAD0
+        83 => (0x6E, 0x53, false), // KpDot -> VK_DECIMAL
+        86 => (0xE2, 0x56, false), // IntlBackslash (ISO 102nd) -> VK_OEM_102
+        87 => (0x7A, 0x57, false), // F11 -> VK_F11
+        88 => (0x7B, 0x58, false), // F12 -> VK_F12
+        // Extended E0-prefixed keys (`KEYEVENTF_EXTENDEDKEY`).
+        96 => (0x0D, 0x1C, true),   // KpEnter -> VK_RETURN (ext)
+        97 => (0xA3, 0x1D, true),   // ControlRight -> VK_RCONTROL (ext)
+        98 => (0x6F, 0x35, true),   // KpDivide -> VK_DIVIDE (ext)
+        99 => (0x2C, 0x37, true),   // PrintScreen -> VK_SNAPSHOT (ext)
+        100 => (0xA5, 0x38, true),  // AltRight -> VK_RMENU (ext)
+        102 => (0x24, 0x47, true),  // Home -> VK_HOME (ext)
+        103 => (0x26, 0x48, true),  // ArrowUp -> VK_UP (ext)
+        104 => (0x21, 0x49, true),  // PageUp -> VK_PRIOR (ext)
+        105 => (0x25, 0x4B, true),  // ArrowLeft -> VK_LEFT (ext)
+        106 => (0x27, 0x4D, true),  // ArrowRight -> VK_RIGHT (ext)
+        107 => (0x23, 0x4F, true),  // End -> VK_END (ext)
+        108 => (0x28, 0x50, true),  // ArrowDown -> VK_DOWN (ext)
+        109 => (0x22, 0x51, true),  // PageDown -> VK_NEXT (ext)
+        110 => (0x2D, 0x52, true),  // Insert -> VK_INSERT (ext)
+        111 => (0x2E, 0x53, true),  // Delete -> VK_DELETE (ext)
+        119 => (0x13, 0x45, false), // Pause -> VK_PAUSE
+        125 => (0x5B, 0x5B, true),  // SuperLeft -> VK_LWIN (ext)
+        126 => (0x5C, 0x5C, true),  // SuperRight -> VK_RWIN (ext)
+        127 => (0x5D, 0x5D, true),  // Menu -> VK_APPS (ext)
+        _ => return None,
+    };
+
+    Some(Win32KeyMapping {
+        virtual_key,
+        scan_code,
+        is_extended,
+    })
+}
+
+fn map_keysym_to_win32_key(key_code: u32) -> Option<Win32KeyMapping> {
+    let evdev_scancode = match key_code {
+        // ASCII letters (case-insensitive -> US-104 physical key)
+        0x61 | 0x41 => 30, // a/A
+        0x62 | 0x42 => 48, // b/B
+        0x63 | 0x43 => 46, // c/C
+        0x64 | 0x44 => 32, // d/D
+        0x65 | 0x45 => 18, // e/E
+        0x66 | 0x46 => 33, // f/F
+        0x67 | 0x47 => 34, // g/G
+        0x68 | 0x48 => 35, // h/H
+        0x69 | 0x49 => 23, // i/I
+        0x6A | 0x4A => 36, // j/J
+        0x6B | 0x4B => 37, // k/K
+        0x6C | 0x4C => 38, // l/L
+        0x6D | 0x4D => 50, // m/M
+        0x6E | 0x4E => 49, // n/N
+        0x6F | 0x4F => 24, // o/O
+        0x70 | 0x50 => 25, // p/P
+        0x71 | 0x51 => 16, // q/Q
+        0x72 | 0x52 => 19, // r/R
+        0x73 | 0x53 => 31, // s/S
+        0x74 | 0x54 => 20, // t/T
+        0x75 | 0x55 => 22, // u/U
+        0x76 | 0x56 => 47, // v/V
+        0x77 | 0x57 => 17, // w/W
+        0x78 | 0x58 => 45, // x/X
+        0x79 | 0x59 => 21, // y/Y
+        0x7A | 0x5A => 44, // z/Z
+        // ASCII digits
+        0x31 => 2,  // '1'
+        0x32 => 3,  // '2'
+        0x33 => 4,  // '3'
+        0x34 => 5,  // '4'
+        0x35 => 6,  // '5'
+        0x36 => 7,  // '6'
+        0x37 => 8,  // '7'
+        0x38 => 9,  // '8'
+        0x39 => 10, // '9'
+        0x30 => 11, // '0'
+        // ASCII whitespace / control / punctuation
+        0x1B | 0xFF1B => 1, // Escape
+        0x20 => 57,         // Space
+        0x2D => 12,         // '-'
+        0x3D => 13,         // '='
+        0x5B => 26,         // '['
+        0x5D => 27,         // ']'
+        0x3B => 39,         // ';'
+        0x27 => 40,         // '\''
+        0x60 => 41,         // '`'
+        0x5C => 43,         // '\\'
+        0x2C => 51,         // ','
+        0x2E => 52,         // '.'
+        0x2F => 53,         // '/'
+        // X11 named keysyms (matching `perigee-client/src/window.rs`)
+        0xFF08 => 14,  // Backspace
+        0xFF09 => 15,  // Tab
+        0xFF0D => 28,  // Enter
+        0xFFFF => 111, // Delete
+        0xFF63 => 110, // Insert
+        0xFF50 => 102, // Home
+        0xFF57 => 107, // End
+        0xFF55 => 104, // PageUp
+        0xFF56 => 109, // PageDown
+        0xFF51 => 105, // ArrowLeft
+        0xFF52 => 103, // ArrowUp
+        0xFF53 => 106, // ArrowRight
+        0xFF54 => 108, // ArrowDown
+        0xFFBE => 59,  // F1
+        0xFFBF => 60,  // F2
+        0xFFC0 => 61,  // F3
+        0xFFC1 => 62,  // F4
+        0xFFC2 => 63,  // F5
+        0xFFC3 => 64,  // F6
+        0xFFC4 => 65,  // F7
+        0xFFC5 => 66,  // F8
+        0xFFC6 => 67,  // F9
+        0xFFC7 => 68,  // F10
+        0xFFC8 => 87,  // F11
+        0xFFC9 => 88,  // F12
+        0xFFE5 => 58,  // CapsLock
+        0xFFE1 => 42,  // ShiftLeft
+        0xFFE2 => 54,  // ShiftRight
+        0xFFE3 => 29,  // ControlLeft
+        0xFFE4 => 97,  // ControlRight
+        0xFFE9 => 56,  // AltLeft
+        0xFFEA => 100, // AltRight
+        0xFFEB => 125, // SuperLeft
+        0xFFEC => 126, // SuperRight
+        0xFF61 => 99,  // PrintScreen
+        0xFF67 => 127, // Menu
+        _ => return None,
+    };
+    map_evdev_scancode_only(evdev_scancode)
+}
+
+/// Translates a Linux `evdev` scancode (and optional logical ASCII/X11 `key_code` fallback when
+/// `scancode == 0` or unmapped) into a validated [`Win32KeyMapping`] with true Win32 Set-1
+/// scancode, virtual-key code, and `KEYEVENTF_EXTENDEDKEY` flag.
+///
+/// Returns `None` for unmappable keys rather than casting raw ASCII or X11 keysyms into invalid
+/// Win32 virtual-key codes.
+pub fn map_evdev_to_win32_key(key_code: u32, scancode: u32) -> Option<Win32KeyMapping> {
+    if scancode != 0
+        && let Some(mapped) = map_evdev_scancode_only(scancode)
+    {
+        return Some(mapped);
+    }
+    map_keysym_to_win32_key(key_code)
+}
+
+/// Maps a wire `(key_code, scancode)` pair into `(virtual_key, scan_code, is_extended)` for Win32 `KEYBDINPUT`.
+///
+/// Delegates to [`map_evdev_to_win32_key`] and returns `(0, 0, false)` for unmapped keys.
+pub fn map_scancode_to_win32_vk(key_code: u32, scancode: u32) -> (u16, u16, bool) {
+    match map_evdev_to_win32_key(key_code, scancode) {
+        Some(mapping) => (mapping.virtual_key, mapping.scan_code, mapping.is_extended),
+        None => (0, 0, false),
+    }
+}
+
+/// Encodes active [`KeyModifiers`] into modifier key-down or key-up [`TranslatedWin32Input`] packets
+/// using real Win32 Set-1 scancodes and `WIN32_KEYEVENTF_SCANCODE`.
 pub fn encode_win32_modifier_transitions(
     modifiers: KeyModifiers,
     key_up: bool,
 ) -> Vec<TranslatedWin32Input> {
     let mut out = Vec::new();
-    let base_flags = if key_up { WIN32_KEYEVENTF_KEYUP } else { 0 };
+    let base_flags = WIN32_KEYEVENTF_SCANCODE | if key_up { WIN32_KEYEVENTF_KEYUP } else { 0 };
 
     if modifiers.shift {
         out.push(TranslatedWin32Input::Keyboard {
             virtual_key: VK_SHIFT_CODE,
-            scan_code: 42,
+            scan_code: 0x2A,
             flags: base_flags,
         });
     }
     if modifiers.ctrl {
         out.push(TranslatedWin32Input::Keyboard {
             virtual_key: VK_CONTROL_CODE,
-            scan_code: 29,
+            scan_code: 0x1D,
             flags: base_flags,
         });
     }
     if modifiers.alt {
         out.push(TranslatedWin32Input::Keyboard {
             virtual_key: VK_MENU_CODE,
-            scan_code: 56,
+            scan_code: 0x38,
             flags: base_flags,
         });
     }
@@ -1567,18 +1944,29 @@ pub fn encode_win32_modifier_transitions(
 }
 
 /// Translates a wire [`InputEvent`] into a sequence of validated [`TranslatedWin32Input`] structs
-/// bounded to `screen_width` x `screen_height`.
-pub fn translate_input_event_to_win32(
+/// using the active multi-monitor [`Win32OutputLayout`] and encoded frame dimensions.
+pub fn translate_input_event_to_win32_in_layout(
     event: &InputEvent,
+    layout: &Win32OutputLayout,
     screen_width: u32,
     screen_height: u32,
 ) -> Result<Vec<TranslatedWin32Input>> {
     match event {
         InputEvent::MouseMove {
-            x, y, is_absolute, ..
+            monitor_id,
+            x,
+            y,
+            is_absolute,
         } => {
             if *is_absolute {
-                let (dx, dy) = normalize_win32_absolute_coords(*x, *y, screen_width, screen_height);
+                let (dx, dy) = map_win32_output_pointer_to_virtual_desktop(
+                    *x,
+                    *y,
+                    *monitor_id,
+                    layout,
+                    screen_width,
+                    screen_height,
+                );
                 Ok(vec![TranslatedWin32Input::Mouse {
                     dx,
                     dy,
@@ -1588,8 +1976,8 @@ pub fn translate_input_event_to_win32(
                         | WIN32_MOUSEEVENTF_VIRTUALDESK,
                 }])
             } else {
-                let dx = if x.is_finite() { *x as i32 } else { 0 };
-                let dy = if y.is_finite() { *y as i32 } else { 0 };
+                let dx = if x.is_finite() { x.round() as i32 } else { 0 };
+                let dy = if y.is_finite() { y.round() as i32 } else { 0 };
                 Ok(vec![TranslatedWin32Input::Mouse {
                     dx,
                     dy,
@@ -1604,7 +1992,14 @@ pub fn translate_input_event_to_win32(
             x,
             y,
         } => {
-            let (dx, dy) = normalize_win32_absolute_coords(*x, *y, screen_width, screen_height);
+            let (dx, dy) = map_win32_output_pointer_to_virtual_desktop(
+                *x,
+                *y,
+                layout.active_monitor_id,
+                layout,
+                screen_width,
+                screen_height,
+            );
             let is_pressed = *state == ElementState::Pressed;
 
             let (btn_flag, mouse_data) = match button {
@@ -1723,40 +2118,40 @@ pub fn translate_input_event_to_win32(
             key_code,
             scancode,
             state,
-            modifiers,
+            ..
         } => {
-            let (virtual_key, scan_code, is_extended) =
-                map_scancode_to_win32_vk(*key_code, *scancode);
+            let Some(mapping) = map_evdev_to_win32_key(*key_code, *scancode) else {
+                return Ok(Vec::new());
+            };
             let is_released = *state == ElementState::Released;
 
-            let mut flags = if scan_code != 0 {
+            let mut flags = if mapping.scan_code != 0 {
                 WIN32_KEYEVENTF_SCANCODE
             } else {
                 0
             };
-            if is_extended {
+            if mapping.is_extended {
                 flags |= WIN32_KEYEVENTF_EXTENDEDKEY;
             }
             if is_released {
                 flags |= WIN32_KEYEVENTF_KEYUP;
             }
 
-            let mut sequence = Vec::new();
-            if !is_released {
-                sequence.extend(encode_win32_modifier_transitions(*modifiers, false));
-            }
-            sequence.push(TranslatedWin32Input::Keyboard {
-                virtual_key,
-                scan_code,
+            Ok(vec![TranslatedWin32Input::Keyboard {
+                virtual_key: mapping.virtual_key,
+                scan_code: mapping.scan_code,
                 flags,
-            });
-            if is_released {
-                sequence.extend(encode_win32_modifier_transitions(*modifiers, true));
-            }
-            Ok(sequence)
+            }])
         }
         InputEvent::TouchEvent { phase, x, y, .. } => {
-            let (dx, dy) = normalize_win32_absolute_coords(*x, *y, screen_width, screen_height);
+            let (dx, dy) = map_win32_output_pointer_to_virtual_desktop(
+                *x,
+                *y,
+                layout.active_monitor_id,
+                layout,
+                screen_width,
+                screen_height,
+            );
             let phase_flag = match phase {
                 TouchPhase::Started => WIN32_MOUSEEVENTF_LEFTDOWN,
                 TouchPhase::Moved => 0,
@@ -1791,10 +2186,26 @@ pub fn translate_input_event_to_win32(
     }
 }
 
-/// Windows Win32 `SendInput` Native Input Injector (`INPUT_MOUSE` / `INPUT_KEYBOARD`).
-pub struct WindowsSendInputInjector {
+/// Translates a wire [`InputEvent`] into a sequence of validated [`TranslatedWin32Input`] structs
+/// bounded to `screen_width` x `screen_height` using a default single-screen layout.
+pub fn translate_input_event_to_win32(
+    event: &InputEvent,
     screen_width: u32,
     screen_height: u32,
+) -> Result<Vec<TranslatedWin32Input>> {
+    translate_input_event_to_win32_in_layout(
+        event,
+        &Win32OutputLayout::default(),
+        screen_width,
+        screen_height,
+    )
+}
+
+/// Windows Win32 `SendInput` Native Input Injector (`INPUT_MOUSE` / `INPUT_KEYBOARD`).
+pub struct WindowsSendInputInjector {
+    screen_width: AtomicU32,
+    screen_height: AtomicU32,
+    output_layout: Mutex<Win32OutputLayout>,
     live_injection_enabled: bool,
     injected_count: AtomicU64,
 }
@@ -1804,8 +2215,9 @@ impl WindowsSendInputInjector {
     /// By default, live OS `SendInput` execution is disabled during unit tests unless explicitly enabled.
     pub fn new(screen_width: u32, screen_height: u32) -> Self {
         Self {
-            screen_width: screen_width.max(1),
-            screen_height: screen_height.max(1),
+            screen_width: AtomicU32::new(screen_width.max(1)),
+            screen_height: AtomicU32::new(screen_height.max(1)),
+            output_layout: Mutex::new(Win32OutputLayout::default()),
             live_injection_enabled: false,
             injected_count: AtomicU64::new(0),
         }
@@ -1814,10 +2226,98 @@ impl WindowsSendInputInjector {
     /// Creates a new [`WindowsSendInputInjector`] with live Win32 `SendInput` enabled on Windows.
     pub fn new_live(screen_width: u32, screen_height: u32) -> Self {
         Self {
-            screen_width: screen_width.max(1),
-            screen_height: screen_height.max(1),
+            screen_width: AtomicU32::new(screen_width.max(1)),
+            screen_height: AtomicU32::new(screen_height.max(1)),
+            output_layout: Mutex::new(Win32OutputLayout::default()),
             live_injection_enabled: cfg!(target_os = "windows"),
             injected_count: AtomicU64::new(0),
+        }
+    }
+
+    /// Updates the encoded frame pixel dimensions that pixel-space pointer coordinates are
+    /// scaled against, without mutating `output_layout`.
+    pub fn set_screen_size(&self, width: u32, height: u32) {
+        self.screen_width.store(width.max(1), Ordering::Relaxed);
+        self.screen_height.store(height.max(1), Ordering::Relaxed);
+    }
+
+    /// Stores the active multi-monitor layout and updates `screen_width`/`screen_height` from
+    /// the active monitor when present.
+    pub fn set_output_layout(&self, monitors: Vec<MonitorInfo>, active_monitor_id: u32) {
+        let mut layout = self
+            .output_layout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let virtual_desktop = compute_win32_virtual_desktop_bounds(&monitors);
+        if let Some(active) = monitors
+            .iter()
+            .find(|m| m.monitor_id == active_monitor_id && m.width > 0 && m.height > 0)
+            .or_else(|| {
+                monitors
+                    .iter()
+                    .find(|m| m.is_primary && m.width > 0 && m.height > 0)
+            })
+            .or_else(|| monitors.iter().find(|m| m.width > 0 && m.height > 0))
+        {
+            self.screen_width
+                .store(active.width.max(1), Ordering::Relaxed);
+            self.screen_height
+                .store(active.height.max(1), Ordering::Relaxed);
+        }
+        layout.monitors = monitors;
+        layout.active_monitor_id = active_monitor_id;
+        layout.virtual_desktop = virtual_desktop;
+    }
+
+    /// Returns the active [`Win32VirtualDesktopBounds`], preferring the installed output layout,
+    /// falling back to Win32 `GetSystemMetrics(SM_*VIRTUALSCREEN)` on Windows, and finally to
+    /// the configured `screen_width` x `screen_height`.
+    pub fn virtual_desktop_bounds(&self) -> Win32VirtualDesktopBounds {
+        {
+            let layout = self
+                .output_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(bounds) = layout
+                .virtual_desktop
+                .or_else(|| compute_win32_virtual_desktop_bounds(&layout.monitors))
+            {
+                return bounds;
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+            };
+
+            // SAFETY: `GetSystemMetrics` is a stateless Win32 display metric query taking valid
+            // `SM_*VIRTUALSCREEN` constants with no pointer arguments or aliasing requirements.
+            let (origin_x, origin_y, width, height) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            if width > 0 && height > 0 {
+                return Win32VirtualDesktopBounds {
+                    origin_x,
+                    origin_y,
+                    width: width as u32,
+                    height: height as u32,
+                };
+            }
+        }
+
+        Win32VirtualDesktopBounds {
+            origin_x: 0,
+            origin_y: 0,
+            width: self.screen_width.load(Ordering::Relaxed).max(1),
+            height: self.screen_height.load(Ordering::Relaxed).max(1),
         }
     }
 
@@ -1910,8 +2410,18 @@ impl Default for WindowsSendInputInjector {
 
 impl HostInputInjector for WindowsSendInputInjector {
     fn inject_input(&self, event: &InputEvent) -> Result<()> {
-        let translated =
-            translate_input_event_to_win32(event, self.screen_width, self.screen_height)?;
+        let mut layout = {
+            self.output_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        if layout.virtual_desktop.is_none() {
+            layout.virtual_desktop = Some(self.virtual_desktop_bounds());
+        }
+        let width = self.screen_width.load(Ordering::Relaxed);
+        let height = self.screen_height.load(Ordering::Relaxed);
+        let translated = translate_input_event_to_win32_in_layout(event, &layout, width, height)?;
         self.injected_count
             .fetch_add(translated.len() as u64, Ordering::SeqCst);
 
@@ -2376,7 +2886,8 @@ mod tests {
         );
         injector.inject_input(&wheel_ev).unwrap();
 
-        // 4. KeyEvent with Ctrl+Shift modifiers and extended key handling
+        // 4. KeyEvent with Ctrl+Shift modifiers and extended key handling (Delete -> Set-1 0x53, no
+        // premature modifier synthesis) + explicit `encode_win32_modifier_transitions` verification
         let key_ev = InputEvent::KeyEvent {
             key_code: 0,
             scancode: 111, // Delete (extended)
@@ -2389,16 +2900,76 @@ mod tests {
             },
         };
         let translated_key = translate_input_event_to_win32(&key_ev, 1920, 1080).unwrap();
-        assert_eq!(translated_key.len(), 3); // Shift down, Ctrl down, Delete down
         assert_eq!(
-            translated_key[2],
-            TranslatedWin32Input::Keyboard {
+            translated_key,
+            vec![TranslatedWin32Input::Keyboard {
                 virtual_key: 0x2E, // VK_DELETE
-                scan_code: 111,
+                scan_code: 0x53,   // Set-1 Delete
                 flags: WIN32_KEYEVENTF_SCANCODE | WIN32_KEYEVENTF_EXTENDEDKEY,
-            }
+            }]
         );
         injector.inject_input(&key_ev).unwrap();
+
+        let mod_downs = encode_win32_modifier_transitions(
+            KeyModifiers {
+                shift: true,
+                ctrl: true,
+                alt: true,
+                logo: true,
+            },
+            false,
+        );
+        assert_eq!(
+            mod_downs,
+            vec![
+                TranslatedWin32Input::Keyboard {
+                    virtual_key: VK_SHIFT_CODE,
+                    scan_code: 0x2A,
+                    flags: WIN32_KEYEVENTF_SCANCODE,
+                },
+                TranslatedWin32Input::Keyboard {
+                    virtual_key: VK_CONTROL_CODE,
+                    scan_code: 0x1D,
+                    flags: WIN32_KEYEVENTF_SCANCODE,
+                },
+                TranslatedWin32Input::Keyboard {
+                    virtual_key: VK_MENU_CODE,
+                    scan_code: 0x38,
+                    flags: WIN32_KEYEVENTF_SCANCODE,
+                },
+                TranslatedWin32Input::Keyboard {
+                    virtual_key: VK_LWIN_CODE,
+                    scan_code: 0x5B,
+                    flags: WIN32_KEYEVENTF_SCANCODE | WIN32_KEYEVENTF_EXTENDEDKEY,
+                },
+            ]
+        );
+        let mod_ups = encode_win32_modifier_transitions(
+            KeyModifiers {
+                shift: true,
+                ctrl: false,
+                alt: false,
+                logo: true,
+            },
+            true,
+        );
+        assert_eq!(
+            mod_ups,
+            vec![
+                TranslatedWin32Input::Keyboard {
+                    virtual_key: VK_SHIFT_CODE,
+                    scan_code: 0x2A,
+                    flags: WIN32_KEYEVENTF_SCANCODE | WIN32_KEYEVENTF_KEYUP,
+                },
+                TranslatedWin32Input::Keyboard {
+                    virtual_key: VK_LWIN_CODE,
+                    scan_code: 0x5B,
+                    flags: WIN32_KEYEVENTF_SCANCODE
+                        | WIN32_KEYEVENTF_KEYUP
+                        | WIN32_KEYEVENTF_EXTENDEDKEY,
+                },
+            ]
+        );
 
         // 5. Unicode TextInput (down + up per UTF-16 code unit)
         let text_ev = InputEvent::TextInput {
@@ -2424,6 +2995,456 @@ mod tests {
         );
         injector.inject_input(&text_ev).unwrap();
 
-        assert_eq!(injector.injected_count(), 1 + 1 + 2 + 3 + 6);
+        assert_eq!(injector.injected_count(), 1 + 1 + 2 + 1 + 6);
+    }
+
+    #[test]
+    fn test_evdev_to_win32_set1_full_keyboard_and_extended_keys() {
+        // Delete & navigation / arrow extended keys
+        assert_eq!(
+            map_evdev_to_win32_key(0, 111),
+            Some(Win32KeyMapping {
+                virtual_key: 0x2E,
+                scan_code: 0x53,
+                is_extended: true,
+            })
+        );
+        let extended_nav = [
+            (102, 0x24, 0x47), // Home
+            (103, 0x26, 0x48), // ArrowUp
+            (104, 0x21, 0x49), // PageUp
+            (105, 0x25, 0x4B), // ArrowLeft
+            (106, 0x27, 0x4D), // ArrowRight
+            (107, 0x23, 0x4F), // End
+            (108, 0x28, 0x50), // ArrowDown
+            (109, 0x22, 0x51), // PageDown
+            (110, 0x2D, 0x52), // Insert
+            (111, 0x2E, 0x53), // Delete
+        ];
+        for (evdev, expected_vk, expected_scan) in extended_nav {
+            let mapped = map_evdev_to_win32_key(0, evdev)
+                .unwrap_or_else(|| panic!("missing mapping for evdev {evdev}"));
+            assert_eq!(
+                mapped,
+                Win32KeyMapping {
+                    virtual_key: expected_vk,
+                    scan_code: expected_scan,
+                    is_extended: true,
+                }
+            );
+            assert_eq!(
+                map_scancode_to_win32_vk(0, evdev),
+                (expected_vk, expected_scan, true)
+            );
+        }
+
+        // Full A..Z coverage (evdev scancodes -> VK 'A'..='Z', Set-1 scan == evdev)
+        let letters = [
+            (30, b'A'),
+            (48, b'B'),
+            (46, b'C'),
+            (32, b'D'),
+            (18, b'E'),
+            (33, b'F'),
+            (34, b'G'),
+            (35, b'H'),
+            (23, b'I'),
+            (36, b'J'),
+            (37, b'K'),
+            (38, b'L'),
+            (50, b'M'),
+            (49, b'N'),
+            (24, b'O'),
+            (25, b'P'),
+            (16, b'Q'),
+            (19, b'R'),
+            (31, b'S'),
+            (20, b'T'),
+            (22, b'U'),
+            (47, b'V'),
+            (17, b'W'),
+            (45, b'X'),
+            (21, b'Y'),
+            (44, b'Z'),
+        ];
+        for (evdev, ascii_upper) in letters {
+            assert_eq!(
+                map_evdev_to_win32_key(0, evdev),
+                Some(Win32KeyMapping {
+                    virtual_key: u16::from(ascii_upper),
+                    scan_code: evdev as u16,
+                    is_extended: false,
+                })
+            );
+        }
+
+        // Digits 0..9
+        let digits = [
+            (2, b'1'),
+            (3, b'2'),
+            (4, b'3'),
+            (5, b'4'),
+            (6, b'5'),
+            (7, b'6'),
+            (8, b'7'),
+            (9, b'8'),
+            (10, b'9'),
+            (11, b'0'),
+        ];
+        for (evdev, ascii_digit) in digits {
+            assert_eq!(
+                map_evdev_to_win32_key(0, evdev),
+                Some(Win32KeyMapping {
+                    virtual_key: u16::from(ascii_digit),
+                    scan_code: evdev as u16,
+                    is_extended: false,
+                })
+            );
+        }
+
+        // Function keys F1..F12
+        let fkeys = [
+            (59, 0x70, 0x3B),
+            (60, 0x71, 0x3C),
+            (61, 0x72, 0x3D),
+            (62, 0x73, 0x3E),
+            (63, 0x74, 0x3F),
+            (64, 0x75, 0x40),
+            (65, 0x76, 0x41),
+            (66, 0x77, 0x42),
+            (67, 0x78, 0x43),
+            (68, 0x79, 0x44),
+            (87, 0x7A, 0x57),
+            (88, 0x7B, 0x58),
+        ];
+        for (evdev, expected_vk, expected_scan) in fkeys {
+            assert_eq!(
+                map_evdev_to_win32_key(0, evdev),
+                Some(Win32KeyMapping {
+                    virtual_key: expected_vk,
+                    scan_code: expected_scan,
+                    is_extended: false,
+                })
+            );
+        }
+
+        // Left & right modifiers
+        assert_eq!(
+            map_evdev_to_win32_key(0, 42),
+            Some(Win32KeyMapping {
+                virtual_key: 0xA0,
+                scan_code: 0x2A,
+                is_extended: false,
+            })
+        );
+        assert_eq!(
+            map_evdev_to_win32_key(0, 54),
+            Some(Win32KeyMapping {
+                virtual_key: 0xA1,
+                scan_code: 0x36,
+                is_extended: false,
+            })
+        );
+        assert_eq!(
+            map_evdev_to_win32_key(0, 29),
+            Some(Win32KeyMapping {
+                virtual_key: 0xA2,
+                scan_code: 0x1D,
+                is_extended: false,
+            })
+        );
+        assert_eq!(
+            map_evdev_to_win32_key(0, 97),
+            Some(Win32KeyMapping {
+                virtual_key: 0xA3,
+                scan_code: 0x1D,
+                is_extended: true,
+            })
+        );
+        assert_eq!(
+            map_evdev_to_win32_key(0, 56),
+            Some(Win32KeyMapping {
+                virtual_key: 0xA4,
+                scan_code: 0x38,
+                is_extended: false,
+            })
+        );
+        assert_eq!(
+            map_evdev_to_win32_key(0, 100),
+            Some(Win32KeyMapping {
+                virtual_key: 0xA5,
+                scan_code: 0x38,
+                is_extended: true,
+            })
+        );
+        assert_eq!(
+            map_evdev_to_win32_key(0, 125),
+            Some(Win32KeyMapping {
+                virtual_key: 0x5B,
+                scan_code: 0x5B,
+                is_extended: true,
+            })
+        );
+        assert_eq!(
+            map_evdev_to_win32_key(0, 126),
+            Some(Win32KeyMapping {
+                virtual_key: 0x5C,
+                scan_code: 0x5C,
+                is_extended: true,
+            })
+        );
+
+        // Safe fallback when scancode == 0:
+        // Lowercase 'q' (0x71) must map to VK_Q (0x51), NEVER VK_F2 (0x71).
+        let q_fallback = map_evdev_to_win32_key(u32::from(b'q'), 0).unwrap();
+        assert_eq!(q_fallback.virtual_key, 0x51);
+        assert_ne!(q_fallback.virtual_key, 0x71);
+        assert_eq!(q_fallback.scan_code, 0x10);
+        assert!(!q_fallback.is_extended);
+
+        // X11 Enter keysym 0xFF0D must map to VK_RETURN (0x0D), NEVER leak 0xFF0D.
+        let enter_fallback = map_evdev_to_win32_key(0xFF0D, 0).unwrap();
+        assert_eq!(enter_fallback.virtual_key, 0x0D);
+        assert_ne!(enter_fallback.virtual_key, 0xFF0D);
+        assert_eq!(enter_fallback.scan_code, 0x1C);
+        assert!(!enter_fallback.is_extended);
+
+        // Unmapped keys return None and emit zero SendInput packets rather than corrupt scancodes.
+        assert_eq!(map_evdev_to_win32_key(0x1F600, 0), None);
+        assert_eq!(map_scancode_to_win32_vk(0x1F600, 0), (0, 0, false));
+        let unmapped_ev = InputEvent::KeyEvent {
+            key_code: 0x1F600,
+            scancode: 0,
+            state: ElementState::Pressed,
+            modifiers: KeyModifiers::default(),
+        };
+        assert!(
+            translate_input_event_to_win32(&unmapped_ev, 1920, 1080)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_win32_multimonitor_normalized_and_negative_origin_pointer_mapping() {
+        let monitors = vec![
+            MonitorInfo {
+                monitor_id: 1,
+                name: r"\\.\DISPLAY2".to_string(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_rate_hz: 60,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            MonitorInfo {
+                monitor_id: 2,
+                name: r"\\.\DISPLAY1".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_rate_hz: 60,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+        ];
+
+        let bounds = compute_win32_virtual_desktop_bounds(&monitors).unwrap();
+        assert_eq!(
+            bounds,
+            Win32VirtualDesktopBounds {
+                origin_x: -1920,
+                origin_y: 0,
+                width: 3840,
+                height: 1080,
+            }
+        );
+
+        let layout = Win32OutputLayout {
+            monitors: monitors.clone(),
+            active_monitor_id: 2,
+            virtual_desktop: Some(bounds),
+        };
+
+        // Left monitor (-1920, 0, 1920x1080): normalized (0.0, 0.0) -> (0, 0)
+        let left_origin = translate_input_event_to_win32_in_layout(
+            &InputEvent::MouseMove {
+                monitor_id: 1,
+                x: 0.0,
+                y: 0.0,
+                is_absolute: true,
+            },
+            &layout,
+            1920,
+            1080,
+        )
+        .unwrap();
+        assert_eq!(
+            left_origin,
+            vec![TranslatedWin32Input::Mouse {
+                dx: 0,
+                dy: 0,
+                mouse_data: 0,
+                flags: WIN32_MOUSEEVENTF_MOVE
+                    | WIN32_MOUSEEVENTF_ABSOLUTE
+                    | WIN32_MOUSEEVENTF_VIRTUALDESK,
+            }]
+        );
+
+        // Left monitor normalized (1.0, 1.0) -> global (-1, 1079) -> shifted (1919, 1079) out of 3839x1079
+        let expected_left_max_x = ((1919.0_f64 * 65535.0) / 3839.0).round() as i32;
+        let left_max = translate_input_event_to_win32_in_layout(
+            &InputEvent::MouseMove {
+                monitor_id: 1,
+                x: 1.0,
+                y: 1.0,
+                is_absolute: true,
+            },
+            &layout,
+            1920,
+            1080,
+        )
+        .unwrap();
+        assert_eq!(
+            left_max,
+            vec![TranslatedWin32Input::Mouse {
+                dx: expected_left_max_x,
+                dy: 65535,
+                mouse_data: 0,
+                flags: WIN32_MOUSEEVENTF_MOVE
+                    | WIN32_MOUSEEVENTF_ABSOLUTE
+                    | WIN32_MOUSEEVENTF_VIRTUALDESK,
+            }]
+        );
+
+        // Primary monitor (0, 0, 1920x1080): normalized (0.0, 0.0) -> global (0, 0) -> shifted (1920, 0)
+        let expected_primary_min_x = ((1920.0_f64 * 65535.0) / 3839.0).round() as i32;
+        let primary_origin = translate_input_event_to_win32_in_layout(
+            &InputEvent::MouseMove {
+                monitor_id: 2,
+                x: 0.0,
+                y: 0.0,
+                is_absolute: true,
+            },
+            &layout,
+            1920,
+            1080,
+        )
+        .unwrap();
+        assert_eq!(
+            primary_origin,
+            vec![TranslatedWin32Input::Mouse {
+                dx: expected_primary_min_x,
+                dy: 0,
+                mouse_data: 0,
+                flags: WIN32_MOUSEEVENTF_MOVE
+                    | WIN32_MOUSEEVENTF_ABSOLUTE
+                    | WIN32_MOUSEEVENTF_VIRTUALDESK,
+            }]
+        );
+
+        // Primary monitor normalized (1.0, 1.0) -> (65535, 65535)
+        let primary_max = translate_input_event_to_win32_in_layout(
+            &InputEvent::MouseMove {
+                monitor_id: 2,
+                x: 1.0,
+                y: 1.0,
+                is_absolute: true,
+            },
+            &layout,
+            1920,
+            1080,
+        )
+        .unwrap();
+        assert_eq!(
+            primary_max,
+            vec![TranslatedWin32Input::Mouse {
+                dx: 65535,
+                dy: 65535,
+                mouse_data: 0,
+                flags: WIN32_MOUSEEVENTF_MOVE
+                    | WIN32_MOUSEEVENTF_ABSOLUTE
+                    | WIN32_MOUSEEVENTF_VIRTUALDESK,
+            }]
+        );
+
+        // Pixel-space coordinates on left monitor (1919.0, 1079.0) match normalized (1.0, 1.0)
+        assert_eq!(
+            map_win32_output_pointer_to_virtual_desktop(1919.0, 1079.0, 1, &layout, 1920, 1080),
+            (expected_left_max_x, 65535)
+        );
+
+        // Relative motion (`is_absolute = false`): rounded finite deltas, no ABSOLUTE/VIRTUALDESK
+        let rel_move = translate_input_event_to_win32_in_layout(
+            &InputEvent::MouseMove {
+                monitor_id: 1,
+                x: -12.6,
+                y: 7.4,
+                is_absolute: false,
+            },
+            &layout,
+            1920,
+            1080,
+        )
+        .unwrap();
+        assert_eq!(
+            rel_move,
+            vec![TranslatedWin32Input::Mouse {
+                dx: -13,
+                dy: 7,
+                mouse_data: 0,
+                flags: WIN32_MOUSEEVENTF_MOVE,
+            }]
+        );
+
+        // Non-finite relative motion clamps to (0, 0)
+        let rel_nan = translate_input_event_to_win32_in_layout(
+            &InputEvent::MouseMove {
+                monitor_id: 1,
+                x: f64::NAN,
+                y: f64::INFINITY,
+                is_absolute: false,
+            },
+            &layout,
+            1920,
+            1080,
+        )
+        .unwrap();
+        assert_eq!(
+            rel_nan,
+            vec![TranslatedWin32Input::Mouse {
+                dx: 0,
+                dy: 0,
+                mouse_data: 0,
+                flags: WIN32_MOUSEEVENTF_MOVE,
+            }]
+        );
+
+        // WindowsSendInputInjector layout + screen-size interior mutability
+        let injector = WindowsSendInputInjector::new(1280, 720);
+        injector.set_screen_size(1920, 1080);
+        assert_eq!(
+            injector.virtual_desktop_bounds(),
+            Win32VirtualDesktopBounds {
+                origin_x: 0,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+        injector.set_output_layout(monitors, 1);
+        assert_eq!(injector.virtual_desktop_bounds(), bounds);
+        injector
+            .inject_input(&InputEvent::MouseMove {
+                monitor_id: 1,
+                x: 0.5,
+                y: 0.5,
+                is_absolute: true,
+            })
+            .unwrap();
+        assert_eq!(injector.injected_count(), 1);
     }
 }

@@ -120,11 +120,14 @@ pub use windows::{
     WIN32_MOUSEEVENTF_MIDDLEUP, WIN32_MOUSEEVENTF_MOVE, WIN32_MOUSEEVENTF_RIGHTDOWN,
     WIN32_MOUSEEVENTF_RIGHTUP, WIN32_MOUSEEVENTF_VIRTUALDESK, WIN32_MOUSEEVENTF_WHEEL,
     WIN32_MOUSEEVENTF_XDOWN, WIN32_MOUSEEVENTF_XUP, WIN32_WHEEL_DELTA, WIN32_XBUTTON1,
-    WIN32_XBUTTON2, WindowsDxgiCapturer, WindowsDxgiSurfaceDescriptor, WindowsSendInputInjector,
-    build_dxgi_monitor_list, classify_dxgi_acquire_hresult, copy_dxgi_staging_rows,
-    encode_win32_modifier_transitions, enumerate_windows_outputs, format_windows_monitor_list,
-    map_dxgi_format_to_wire, map_scancode_to_win32_vk, normalize_win32_absolute_coords,
-    normalize_win32_virtual_desktop_coords, translate_input_event_to_win32,
+    WIN32_XBUTTON2, Win32KeyMapping, Win32OutputLayout, Win32VirtualDesktopBounds,
+    WindowsDxgiCapturer, WindowsDxgiSurfaceDescriptor, WindowsSendInputInjector,
+    build_dxgi_monitor_list, classify_dxgi_acquire_hresult, compute_win32_virtual_desktop_bounds,
+    copy_dxgi_staging_rows, encode_win32_modifier_transitions, enumerate_windows_outputs,
+    format_windows_monitor_list, map_dxgi_format_to_wire, map_evdev_to_win32_key,
+    map_scancode_to_win32_vk, map_win32_output_pointer_to_virtual_desktop,
+    normalize_win32_absolute_coords, normalize_win32_virtual_desktop_coords,
+    translate_input_event_to_win32, translate_input_event_to_win32_in_layout,
 };
 #[cfg(target_os = "linux")]
 pub use worker::{
