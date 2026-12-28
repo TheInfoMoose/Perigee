@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0242"
+type = "task"
+title = "Fix perigee-tui wide Connection Details clipping across 84x20..24 (inner.height = 9..=13) using dynamic conservative wrapped-row estimation (estimate_wrapped_rows) and expand TestBackend tests across (84, 18), (84, 20), (84, 21), (84, 24), and (120, 36) for short & long profiles (BUG-0120, advances FEAT-0005)"
+status = "open"
+severity = "medium"
+scope_ref = "inbox"
+created_at = "2026-12-28T21:38:08Z"
+updated_at = "2026-12-28T21:38:08Z"
+source_ref = "STEP 18CB"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0243"
+type = "task"
+title = 'Remove unused Cargo manifest dependencies (zeroize in perigee-common, tracing in perigee-cli/perigee-tui), gate perigee-snapshots tracing to cfg(not(target_os = "windows")), refresh Cargo.lock, and re-verify --locked (TASK-0240)'
+status = "open"
+severity = "medium"
+scope_ref = "inbox"
+created_at = "2026-12-28T21:38:08Z"
+updated_at = "2026-12-28T21:38:08Z"
+source_ref = "STEP 18CC"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

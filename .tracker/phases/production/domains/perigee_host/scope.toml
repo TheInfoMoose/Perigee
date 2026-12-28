@@ -228,3 +228,10 @@ title = "Eliminate all 4 non-test .unwrap()/.expect()/.expect_err() call sites a
 status = "closed"
 severity = "medium"
 created_at = "2026-12-28T12:53:35Z"
+
+[[items.tasks]]
+id = "TASK-0241"
+title = "Fix macOS Clippy unused_assignments compile error in HostSessionEngine::with_session_options via mutually exclusive build_standin_compressed_encoder #[cfg] dispatch (BUG-0124, advances BUG-0119)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T21:38:08Z"
