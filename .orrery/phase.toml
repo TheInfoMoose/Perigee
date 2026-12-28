@@ -1,19 +1,31 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "17b"
+phase = "18"
 
 [[queue]]
-step = "17BA"
-item = "TASK-0222"
+step = "18A"
+item = "TASK-0225"
 
 [[queue]]
-step = "17BB"
-item = "TASK-0223"
+step = "18B"
+item = "TASK-0226"
 
 [[queue]]
-step = "17BC"
-item = "TASK-0224"
+step = "18C"
+item = "TASK-0227"
 
 [[queue]]
-user = "17BD"
-title = "Push Phase 17 + 17b commits to origin/main, confirm green GitHub Actions CI across ubuntu-latest/windows-latest/macos-latest (BUG-0097, BUG-0098, BUG-0104–BUG-0110, TASK-0067, FEAT-0010), and verify live Windows host↔Linux client & Linux host↔Windows client + carried-over Wayland checks"
+step = "18D"
+item = "TASK-0228"
+
+[[queue]]
+step = "18E"
+item = "TASK-0229"
+
+[[queue]]
+step = "18F"
+item = "TASK-0230"
+
+[[queue]]
+user = "18G"
+title = "Push Phase 18 commits, confirm green CI (ubuntu-latest/windows-latest/macos-latest), run live Linux & Windows TUI smoke test (add/edit/delete/pair/pin/connect/disconnect/reconnect back to TUI), and complete carried-over live Windows↔Linux + Wayland checks (BUG-0113, BUG-0114, FEAT-0005, FEAT-0010)"

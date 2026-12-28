@@ -65,3 +65,10 @@ title = "Fix Windows Media Foundation client decoder: E0508 destructure (BUG-010
 status = "closed"
 severity = "medium"
 created_at = "2026-12-27T20:49:26Z"
+
+[[items.tasks]]
+id = "TASK-0226"
+title = "Add lazy, reusable ViewerEventLoop (EventLoopExtRunOnDemand::run_app_on_demand) in perigee-client so perigee-tui can launch and resume multiple wgpu + winit viewer sessions in one process without RecreationAttempt (FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T03:26:49Z"

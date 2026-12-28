@@ -56,3 +56,10 @@ title = "Update perigee CLI --codec help for h264 and add end-to-end host↔clie
 status = "closed"
 severity = "medium"
 created_at = "2026-12-27T15:12:36Z"
+
+[[items.tasks]]
+id = "TASK-0230"
+title = "Wire perigee tui and interactive TTY default launch into perigee-cli (keeping parse_cli_args(&[]) == Help and suppressing stderr tracing in TUI mode), update .rocket/components/perigee_tui.toml and README.md (FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T03:26:49Z"

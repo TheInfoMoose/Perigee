@@ -49,3 +49,31 @@ title = "Add missing Windows (Win32_Graphics_Gdi) and macOS (objc2-*) features i
 status = "closed"
 severity = "medium"
 created_at = "2026-12-21T03:30:51Z"
+
+[[items.tasks]]
+id = "TASK-0225"
+title = "Close Phase 17b high-severity Media Foundation defects: pipelined keyframe window + one-shot reopen guard + HW→SW fallback on reopen error in encoder_mf.rs (BUG-0113) and saw_keyframe_since_open HW→SW fallback in decode_mf.rs (BUG-0114)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T03:26:49Z"
+
+[[items.tasks]]
+id = "TASK-0227"
+title = "Scaffold crates/perigee-tui workspace member (ratatui + crossterm), Phosphor Black / CRT Amber theme, RAII TerminalModeGuard, and non-blocking TuiApp profile list / search / favorites state machine with Cargo.lock + cargo audit / cargo deny verification (FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T03:26:49Z"
+
+[[items.tasks]]
+id = "TASK-0228"
+title = "Implement Add/Edit/Delete connection forms with validation, SSH pairing (ZeroizingSecret + perigee-net pair_with_host submission), and TrustedKeys host-key pinning modal in perigee-tui (FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T03:26:49Z"
+
+[[items.tasks]]
+id = "TASK-0229"
+title = "Implement top-down Phosphor Black / CRT Amber ratatui renderer (60x18 narrow + 84+ wide + modals), live ViewerEventLoop + connect_with_reconnect session handoff (runner.rs), and headless TestBackend layout/event tests (FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T03:26:49Z"
