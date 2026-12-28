@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0229"
 type = "task"
 title = "Implement top-down Phosphor Black / CRT Amber ratatui renderer (60x18 narrow + 84+ wide + modals), live ViewerEventLoop + connect_with_reconnect session handoff (runner.rs), and headless TestBackend layout/event tests (FEAT-0005)"
-status = "pending"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-28T03:26:49Z"
-updated_at = "2026-12-28T04:03:47Z"
+updated_at = "2026-12-28T05:03:54Z"
 source_ref = "STEP 18E"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0229@2026-12-28T04:58:39Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "c852b90"
+summary = "STEP 18E: Implement top-down `ratatui` renderer, live `ViewerEventLoop` session handoff, and headless `TestBackend` tests in `perigee-tui` (phased check PASS)"
