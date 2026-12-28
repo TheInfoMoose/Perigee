@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0237"
 type = "task"
 title = "Remove unused perigee-cli from root [workspace.dependencies], add [workspace.lints.clippy] (unwrap_used/expect_used denied) + clippy.toml (allow-*-in-tests = true) + [lints] workspace = true across all 10 member crates, and list clippy.toml in .rocket/components/docs_and_scripts.toml (TASK-0232)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-28T12:53:35Z"
-updated_at = "2026-12-28T12:53:35Z"
+updated_at = "2026-12-28T20:04:38Z"
 source_ref = "STEP 18BD"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0237@2026-12-28T20:01:37Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "935f245"
+summary = "STEP 18BD: Remove unused `perigee-cli` workspace dep and adopt `[workspace.lints.clippy]` (`unwrap_used`/`expect_used`) (phased check PASS)"
