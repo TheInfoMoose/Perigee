@@ -2871,7 +2871,6 @@ dependencies = [
  "perigee-protocol",
  "perigee-tui",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -2901,7 +2900,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -3005,7 +3003,6 @@ dependencies = [
  "ratatui",
  "tempfile",
  "tokio",
- "tracing",
  "zeroize",
 ]
 
