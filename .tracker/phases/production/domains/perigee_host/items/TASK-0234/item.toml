@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0234"
 type = "task"
 title = "Gate pipelined Media Foundation encoder force_keyframe on awaiting_keyframe_window().is_none() via cross-platform MfKeyframePipelineState::should_force_keyframe_on_input + unit test (BUG-0118, advances BUG-0113, FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-28T12:53:35Z"
-updated_at = "2026-12-28T12:53:35Z"
+updated_at = "2026-12-28T19:54:29Z"
 source_ref = "STEP 18BA"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 3
 iteration_count = 1
+last_timer_session = "TASK-0234@2026-12-28T19:50:44Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "87736cc"
+summary = "STEP 18BA: Gate pipelined MF encoder `force_keyframe` during keyframe window drain (phased check PASS)"
