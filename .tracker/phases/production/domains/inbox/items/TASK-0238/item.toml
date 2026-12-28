@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0238"
 type = "task"
 title = "Install clippy component and run cargo clippy --workspace --all-targets --locked -- -D warnings on windows-latest and macos-latest in .github/workflows/ci.yml (BUG-0119)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-28T12:53:35Z"
-updated_at = "2026-12-28T12:53:35Z"
+updated_at = "2026-12-28T20:06:29Z"
 source_ref = "STEP 18BE"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 1
 iteration_count = 1
+last_timer_session = "TASK-0238@2026-12-28T20:04:38Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "93476e8"
+summary = "STEP 18BE: Add cross-platform `cargo clippy -- -D warnings` to `windows-latest` and `macos-latest` in CI (phased check PASS)"
