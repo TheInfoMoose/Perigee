@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0225"
 type = "task"
 title = "Close Phase 17b high-severity Media Foundation defects: pipelined keyframe window + one-shot reopen guard + HW→SW fallback on reopen error in encoder_mf.rs (BUG-0113) and saw_keyframe_since_open HW→SW fallback in decode_mf.rs (BUG-0114)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-28T03:26:49Z"
-updated_at = "2026-12-28T03:26:49Z"
+updated_at = "2026-12-28T03:53:53Z"
 source_ref = "STEP 18A"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0225@2026-12-28T03:49:42Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "3ac13e6"
+summary = "STEP 18A: Fix pipelined MF encoder keyframe handling (`BUG-0113`) and buffered-keyframe HW→SW decoder fallback (`BUG-0114`) (phased check PASS)"
