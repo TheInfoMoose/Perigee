@@ -207,3 +207,17 @@ title = "Fix Windows Media Foundation host encoder: E0508 destructure (BUG-0105)
 status = "closed"
 severity = "medium"
 created_at = "2026-12-27T20:49:26Z"
+
+[[items.tasks]]
+id = "TASK-0234"
+title = "Gate pipelined Media Foundation encoder force_keyframe on awaiting_keyframe_window().is_none() via cross-platform MfKeyframePipelineState::should_force_keyframe_on_input + unit test (BUG-0118, advances BUG-0113, FEAT-0010)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T12:53:35Z"
+
+[[items.tasks]]
+id = "TASK-0236"
+title = "Eliminate all 4 non-test .unwrap()/.expect()/.expect_err() call sites across perigee-common, perigee-host, and perigee-snapshots with unit tests (TASK-0232)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T12:53:35Z"

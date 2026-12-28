@@ -77,3 +77,31 @@ title = "Implement top-down Phosphor Black / CRT Amber ratatui renderer (60x18 n
 status = "closed"
 severity = "medium"
 created_at = "2026-12-28T03:26:49Z"
+
+[[items.tasks]]
+id = "TASK-0235"
+title = "Fix perigee-tui details clipping at 60x18 narrow & 84x18..21 wide (BUG-0120), horizontally window single-line inputs in Search, ProfileForm, PairForm, and TrustManager so 64-char hex keys & modal errors never clip, and expand TestBackend tests across (60, 18), (84, 18), and (120, 36) (BUG-0121, advances FEAT-0005)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T12:53:35Z"
+
+[[items.tasks]]
+id = "TASK-0237"
+title = "Remove unused perigee-cli from root [workspace.dependencies], add [workspace.lints.clippy] (unwrap_used/expect_used denied) + clippy.toml (allow-*-in-tests = true) + [lints] workspace = true across all 10 member crates, and list clippy.toml in .rocket/components/docs_and_scripts.toml (TASK-0232)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T12:53:35Z"
+
+[[items.tasks]]
+id = "TASK-0238"
+title = "Install clippy component and run cargo clippy --workspace --all-targets --locked -- -D warnings on windows-latest and macos-latest in .github/workflows/ci.yml (BUG-0119)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T12:53:35Z"
+
+[[items.tasks]]
+id = "TASK-0239"
+title = "Qualify README.md Windows Capture/Encode/Decode/Input status and Phases 17 & 17b roadmap as CI-tested pending live hardware verification (BUG-0122)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-28T12:53:35Z"
