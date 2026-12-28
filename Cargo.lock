@@ -2869,6 +2869,7 @@ dependencies = [
  "perigee-host",
  "perigee-net",
  "perigee-protocol",
+ "perigee-tui",
  "tokio",
  "tracing",
  "tracing-subscriber",

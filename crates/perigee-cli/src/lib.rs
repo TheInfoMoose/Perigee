@@ -16,6 +16,8 @@ use perigee_net::{
 /// Usage text for `perigee --help`.
 pub const USAGE: &str = "\
 Usage:
+  perigee                           Open interactive TUI on a TTY (prints usage when non-interactive)
+  perigee tui [--config-dir DIR]
   perigee connect <PROFILE|HOST[:PORT]> [--host-key KEY] [--config-dir DIR] [--interface NAME]
                   [--for SECONDS] [--timeout SECONDS] [--reconnect | --no-reconnect] [--window]
   perigee profile list [--config-dir DIR]
@@ -38,6 +40,7 @@ Usage:
   perigee --version
 
 Subcommands:
+  tui        Open the interactive terminal UI for saved connections, pairing, and trust
   connect    Open a client session to a saved profile or <HOST[:PORT]> and print live status
   profile    Manage saved connection profiles in profiles.json (list|add|edit|remove|export|import)
   identity   Print this machine's node key (created on first use)
@@ -181,9 +184,16 @@ pub struct ClientPairArgs {
     pub config_dir: Option<PathBuf>,
 }
 
+/// Parsed arguments for `perigee tui`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiArgs {
+    pub config_dir: Option<PathBuf>,
+}
+
 /// Top-level command parsed from `perigee` CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
+    Tui(TuiArgs),
     Connect(ConnectArgs),
     Profile(ProfileCommand),
     Admin(ClientAdmin),
@@ -202,6 +212,7 @@ pub fn parse_cli_args(args: &[String], host_base: HostOptions) -> Result<CliComm
     match first {
         "-h" | "--help" => Ok(CliCommand::Help),
         "-V" | "--version" => Ok(CliCommand::Version),
+        "tui" => parse_tui_args(&args[1..]),
         "host" => {
             let cmd = parse_host_args(&args[1..], host_base)?;
             Ok(CliCommand::Host(cmd))
@@ -226,6 +237,43 @@ pub fn resolve_cli_command(
         }
         other => Ok(other),
     }
+}
+
+/// Resolves the `perigee` command line with interactive TTY awareness.
+///
+/// When invoked with no arguments on an interactive terminal and `PERIGEE_SMOKE_TEST` is unset,
+/// launches the interactive TUI (`CliCommand::Tui`). Otherwise delegates to
+/// [`resolve_cli_command`] so non-TTY invocations and smoke tests print usage and exit `0`.
+pub fn resolve_cli_command_with_tty<F>(
+    args: &[String],
+    get_env: F,
+    is_interactive_tty: bool,
+) -> Result<CliCommand>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if args.is_empty() && is_interactive_tty && get_env("PERIGEE_SMOKE_TEST").is_none() {
+        return Ok(CliCommand::Tui(TuiArgs { config_dir: None }));
+    }
+    resolve_cli_command(args, get_env)
+}
+
+fn parse_tui_args(args: &[String]) -> Result<CliCommand> {
+    let mut config_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "-V" | "--version" => return Ok(CliCommand::Version),
+            "--config-dir" => {
+                let val = next_flag_value(args, i, "--config-dir")?;
+                config_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            arg => bail!("unknown tui argument '{arg}'; usage: perigee tui [--config-dir DIR]"),
+        }
+    }
+    Ok(CliCommand::Tui(TuiArgs { config_dir }))
 }
 
 fn parse_connect_args(args: &[String]) -> Result<CliCommand> {
@@ -1141,6 +1189,53 @@ mod tests {
         ));
         let err = resolve_cli_command(&s(&["host"]), bad_env).unwrap_err();
         assert!(format!("{err:#}").contains("PERIGEE_BIND_ADDR"));
+    }
+
+    #[test]
+    fn test_parse_tui_subcommand_and_tty_default_resolution() {
+        let base = HostOptions::default();
+
+        assert_eq!(
+            parse_cli_args(&s(&["tui"]), base.clone()).unwrap(),
+            CliCommand::Tui(TuiArgs { config_dir: None })
+        );
+        assert_eq!(
+            parse_cli_args(
+                &s(&["tui", "--config-dir", "/tmp/perigee-test"]),
+                base.clone()
+            )
+            .unwrap(),
+            CliCommand::Tui(TuiArgs {
+                config_dir: Some(PathBuf::from("/tmp/perigee-test")),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["tui", "--help"]), base.clone()).unwrap(),
+            CliCommand::Help
+        );
+        assert!(parse_cli_args(&s(&["tui", "--bogus"]), base).is_err());
+
+        assert_eq!(
+            resolve_cli_command_with_tty(&[], |_| None, true).unwrap(),
+            CliCommand::Tui(TuiArgs { config_dir: None })
+        );
+        assert_eq!(
+            resolve_cli_command_with_tty(
+                &[],
+                |k| (k == "PERIGEE_SMOKE_TEST").then(|| "1".to_string()),
+                true
+            )
+            .unwrap(),
+            CliCommand::Help
+        );
+        assert_eq!(
+            resolve_cli_command_with_tty(&[], |_| None, false).unwrap(),
+            CliCommand::Help
+        );
+        assert_eq!(
+            resolve_cli_command_with_tty(&s(&["--help"]), |_| None, true).unwrap(),
+            CliCommand::Help
+        );
     }
 
     #[test]

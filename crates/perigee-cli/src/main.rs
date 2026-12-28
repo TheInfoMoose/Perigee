@@ -1,5 +1,6 @@
 //! `perigee` Command-Line Client and Embedded Host Entrypoint.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,8 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use perigee_cli::{
-    CliCommand, ConnectArgs, USAGE, client_auth_for_target, resolve_cli_command,
-    resolve_connect_args, run_client_admin, run_client_pair, run_profile_command,
+    CliCommand, ConnectArgs, USAGE, client_auth_for_target, client_config_dir,
+    resolve_cli_command_with_tty, resolve_connect_args, run_client_admin, run_client_pair,
+    run_profile_command,
 };
 use perigee_client::{
     ClientSession, ConnectOptions, DecodedFrameSurface, ReconnectPolicy, SessionState,
@@ -24,16 +26,26 @@ use perigee_protocol::InputEvent;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match resolve_cli_command(&args, |k| std::env::var(k).ok())? {
+    let is_interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let command =
+        resolve_cli_command_with_tty(&args, |k| std::env::var(k).ok(), is_interactive_tty)?;
+
+    if !matches!(command, CliCommand::Tui(_)) {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .with_writer(std::io::stderr)
+            .init();
+    }
+
+    match command {
+        CliCommand::Tui(args) => {
+            let config_dir = client_config_dir(&args.config_dir)?;
+            perigee_tui::run_tui(config_dir).await
+        }
         CliCommand::Help => {
             println!("{USAGE}");
             Ok(())

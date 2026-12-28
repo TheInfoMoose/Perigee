@@ -1,8 +1,8 @@
 id = "perigee_tui"
 name = "perigee-tui"
-kind = "concept"
+kind = "interface"
 parent_id = "perigee_cli"
-description = "Planned cross-platform ratatui + crossterm terminal UI for managing saved connection profiles, pairing/trust, and launching the wgpu remote viewport."
+description = "Cross-platform ratatui + crossterm terminal UI for managing saved connection profiles, pairing/trust, and launching the wgpu remote viewport."
 relative_path = "crates/perigee-tui"
 tags = [
     "tui",
@@ -17,8 +17,16 @@ tech_stack = [
     "ratatui",
     "crossterm",
 ]
-files = []
-flags = ["planned"]
+files = [
+    "crates/perigee-tui/Cargo.toml",
+    "crates/perigee-tui/src/app.rs",
+    "crates/perigee-tui/src/forms.rs",
+    "crates/perigee-tui/src/lib.rs",
+    "crates/perigee-tui/src/runner.rs",
+    "crates/perigee-tui/src/terminal.rs",
+    "crates/perigee-tui/src/ui.rs",
+]
+flags = []
 external_tasks = []
 
 [position]
