@@ -39,7 +39,7 @@ row = 2
 
 [[external_tasks]]
 external_id = "STEPS-perigee_client"
-title = "Completed 15 implementation steps"
+title = "Completed 16 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -56,6 +56,11 @@ status = "complete"
 external_id = "BUG-0095"
 title = "Bound QUIC transport connect with handshake_timeout so dead-host dials and reconnect unit tests do not stall 20s"
 status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0114"
+title = "Hardware MF decoder buffering keyframe 1 prevents software fallback when frame 2 fails"
+status = "pending"
 
 [[external_tasks]]
 external_id = "TASK-0181"

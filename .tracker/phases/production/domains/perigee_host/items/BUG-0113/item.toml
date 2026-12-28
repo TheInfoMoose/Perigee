@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0113"
+type = "bug"
+title = "Pipelined MF encoder keyframe check destroys active MFT, bypasses HW->SW fallback, and can livelock"
+status = "pending"
+severity = "high"
+scope_ref = "perigee_host"
+created_at = "2026-12-28T02:37:13Z"
+updated_at = "2026-12-28T02:39:39Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

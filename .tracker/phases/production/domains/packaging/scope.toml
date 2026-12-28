@@ -68,7 +68,7 @@ created_at = "2026-12-03T02:43:57Z"
 [[items.tasks]]
 id = "TASK-0067"
 title = "Run workspace tests in release.yml and ship the perigee CLI in installers"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-11-20T23:07:03Z"
 

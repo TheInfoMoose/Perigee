@@ -2,11 +2,11 @@
 id = "BUG-0106"
 type = "bug"
 title = "Windows compile error (E0502): DxgiFrameGuard borrows &session.duplication across mutable session.ensure_staging_texture and last_frame writes"
-status = "pending"
+status = "closed"
 severity = "critical"
 scope_ref = "perigee_host"
 created_at = "2026-12-27T17:42:39Z"
-updated_at = "2026-12-27T17:43:03Z"
+updated_at = "2026-12-28T02:40:01Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "76f2aa3"
+summary = "STEP 17BA: DxgiFrameGuard owns cloned IDXGIOutputDuplication and inner-scoped D3d11MapGuard; verified green on windows-latest CI run 52185187787"

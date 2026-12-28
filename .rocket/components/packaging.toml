@@ -94,8 +94,3 @@ status = "pending"
 external_id = "BUG-0076"
 title = "Windows MSI LocalService Session-0 isolation and macOS _perigee LaunchDaemon prevent desktop capture and input injection"
 status = "pending"
-
-[[external_tasks]]
-external_id = "TASK-0067"
-title = "Run workspace tests in release.yml and ship the perigee CLI in installers"
-status = "pending"

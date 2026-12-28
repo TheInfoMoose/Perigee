@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0067"
 type = "task"
 title = "Run workspace tests in release.yml and ship the perigee CLI in installers"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "packaging"
 created_at = "2026-11-20T23:07:03Z"
-updated_at = "2026-12-20T20:02:14Z"
+updated_at = "2026-12-28T02:46:28Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "619d929"
+summary = "Verified green cross-platform CI run 52185187787 across ubuntu-latest, windows-latest, and macos-latest with perigee CLI shipped across all installers and release.yml test gate wired"
