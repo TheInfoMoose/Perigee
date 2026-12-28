@@ -243,6 +243,16 @@ impl MfKeyframePipelineState {
         }
     }
 
+    /// Returns whether the caller should assert `CODECAPI_AVEncVideoForceKeyFrame` on the
+    /// current input frame.
+    ///
+    /// Returns `true` only when a keyframe is needed and no keyframe-wait window is currently
+    /// draining, preventing pipelined MFTs from asserting `force_keyframe` repeatedly on
+    /// intermediate frames while waiting for an already-requested keyframe to emerge.
+    pub fn should_force_keyframe_on_input(&self, need_keyframe: bool) -> bool {
+        need_keyframe && self.awaiting_keyframe_window.is_none()
+    }
+
     /// Returns the tracked number of input frames currently buffered inside the active MFT.
     pub fn buffered_in_flight(&self) -> u32 {
         self.buffered_in_flight
@@ -1466,11 +1476,14 @@ mod win_mf {
             .unwrap_or(MfBackendKind::Software);
         let active_is_hardware = active_backend == MfBackendKind::Hardware;
 
+        let force_input_keyframe = state
+            .keyframe_pipeline
+            .should_force_keyframe_on_input(need_keyframe);
         let encode_attempt = state
             .active
             .as_mut()
             .ok_or_else(|| anyhow!("Media Foundation MFT not initialized"))?
-            .encode_nv12(&nv12, state.config.target_fps, need_keyframe);
+            .encode_nv12(&nv12, state.config.target_fps, force_input_keyframe);
 
         let (payload, is_keyframe, backend, next_pending_keyframe) = match encode_attempt {
             Ok(MfEncodeStepOutcome::NeedMoreInput) => {
@@ -1882,5 +1895,104 @@ mod tests {
             }
         );
         assert!(!pipeline.reopened_without_clean_point());
+    }
+
+    #[test]
+    fn test_mf_keyframe_pipeline_suppresses_repeated_force_keyframe_while_draining_window() {
+        let mut pipeline = MfKeyframePipelineState::new();
+        pipeline.on_mft_opened(false);
+
+        // Before any request, forcing is allowed only when a keyframe is needed.
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(pipeline.should_force_keyframe_on_input(true));
+
+        // Depth-2 warm-up: first input requests a keyframe; subsequent warm-up inputs must not
+        // re-assert force_keyframe while awaiting_keyframe_window is active.
+        pipeline.on_need_more_input(true);
+        assert_eq!(pipeline.buffered_in_flight(), 1);
+        assert!(pipeline.awaiting_keyframe_window().is_some());
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(!pipeline.should_force_keyframe_on_input(true));
+
+        pipeline.on_need_more_input(true);
+        assert_eq!(pipeline.buffered_in_flight(), 2);
+        assert!(pipeline.awaiting_keyframe_window().is_some());
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(!pipeline.should_force_keyframe_on_input(true));
+
+        // Initial CleanPoint clears awaiting_keyframe_window; forcing is allowed again.
+        assert_eq!(
+            pipeline.on_produced(true, true),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: true,
+                keep_pending_keyframe: false,
+            }
+        );
+        assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(pipeline.should_force_keyframe_on_input(true));
+
+        // Steady-state P-frame leaves awaiting_keyframe_window as None.
+        assert_eq!(
+            pipeline.on_produced(false, false),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: false,
+                keep_pending_keyframe: false,
+            }
+        );
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(pipeline.should_force_keyframe_on_input(true));
+
+        // Mid-stream keyframe request: first 2 outputs are buffered pre-keyframe P-frames.
+        // Force is suppressed on every draining frame while awaiting_keyframe_window.is_some().
+        assert_eq!(
+            pipeline.on_produced(true, false),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: false,
+                keep_pending_keyframe: true,
+            }
+        );
+        assert_eq!(pipeline.awaiting_keyframe_window(), Some(1));
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(!pipeline.should_force_keyframe_on_input(true));
+
+        assert_eq!(
+            pipeline.on_produced(true, false),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: false,
+                keep_pending_keyframe: true,
+            }
+        );
+        assert_eq!(pipeline.awaiting_keyframe_window(), Some(0));
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(!pipeline.should_force_keyframe_on_input(true));
+
+        // Requested CleanPoint arrives -> window clears and future requests can force again.
+        assert_eq!(
+            pipeline.on_produced(true, true),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: true,
+                keep_pending_keyframe: false,
+            }
+        );
+        assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(pipeline.should_force_keyframe_on_input(true));
+
+        // Reopening the MFT also clears an active window and re-enables forcing.
+        assert_eq!(
+            pipeline.on_produced(true, false),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: false,
+                keep_pending_keyframe: true,
+            }
+        );
+        assert!(pipeline.awaiting_keyframe_window().is_some());
+        assert!(!pipeline.should_force_keyframe_on_input(true));
+
+        pipeline.on_mft_opened(true);
+        assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        assert!(!pipeline.should_force_keyframe_on_input(false));
+        assert!(pipeline.should_force_keyframe_on_input(true));
     }
 }
