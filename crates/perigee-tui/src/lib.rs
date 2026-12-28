@@ -6,14 +6,21 @@
 
 pub mod app;
 pub mod forms;
+pub mod runner;
 pub mod terminal;
+pub mod ui;
 
 pub use app::{FocusArea, SessionOutcome, StatusBanner, StatusKind, TuiAction, TuiApp};
 pub use forms::{
     ModalState, PairFormField, PairFormState, PairSubmission, ProfileFormField, ProfileFormState,
     TrustManagerFocus, TrustManagerState, ZeroizingSecret,
 };
+pub use runner::{
+    LiveSessionLauncher, SessionLaunchRequest, SessionLauncher, run_tui,
+    run_tui_action_with_launcher,
+};
 pub use terminal::{CrosstermLifecycle, TerminalLifecycle, TerminalModeGuard};
+pub use ui::{MIN_TUI_HEIGHT, MIN_TUI_WIDTH, WIDE_LAYOUT_BREAKPOINT, render};
 
 /// Phosphor Black / CRT Amber palette and semantic style helpers.
 ///
