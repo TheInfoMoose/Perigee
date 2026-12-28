@@ -332,28 +332,7 @@ impl HostSessionEngine {
                         Box::new(crate::encoder::RawVideoEncoder::new(encoder_config))
                     }
                     HostCodec::Av1 | HostCodec::H264 => {
-                        encoder_config.codec = match codec {
-                            HostCodec::Av1 => VideoCodec::AV1,
-                            HostCodec::H264 => VideoCodec::H264,
-                            HostCodec::Raw => unreachable!(),
-                        };
-                        #[cfg(target_os = "linux")]
-                        {
-                            encoder_config.enable_hardware_accel = false;
-                            Box::new(GstreamerVideoEncoder::new(encoder_config)?)
-                        }
-                        #[cfg(target_os = "windows")]
-                        {
-                            Box::new(crate::encoder_mf::MediaFoundationVideoEncoder::new(
-                                encoder_config,
-                            )?)
-                        }
-                        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                        {
-                            anyhow::bail!(
-                                "Compressed video encoding ({codec:?}) is only available on Linux (GStreamer) and Windows (Media Foundation); use --codec raw for stand-in sessions on this OS"
-                            );
-                        }
+                        Self::build_standin_compressed_encoder(encoder_config, codec)?
                     }
                 };
                 let injector: Arc<dyn HostInputInjector> =
@@ -393,6 +372,41 @@ impl HostSessionEngine {
             screen_sink,
             capture_stop,
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn build_standin_compressed_encoder(
+        mut encoder_config: EncoderConfig,
+        codec: HostCodec,
+    ) -> Result<Box<dyn VideoEncoder>> {
+        encoder_config.codec = match codec {
+            HostCodec::Av1 => VideoCodec::AV1,
+            HostCodec::H264 => VideoCodec::H264,
+            HostCodec::Raw => anyhow::bail!(
+                "build_standin_compressed_encoder requires HostCodec::Av1 or HostCodec::H264"
+            ),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            encoder_config.enable_hardware_accel = false;
+            Ok(Box::new(GstreamerVideoEncoder::new(encoder_config)?))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Box::new(
+                crate::encoder_mf::MediaFoundationVideoEncoder::new(encoder_config)?,
+            ))
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    fn build_standin_compressed_encoder(
+        _encoder_config: EncoderConfig,
+        codec: HostCodec,
+    ) -> Result<Box<dyn VideoEncoder>> {
+        anyhow::bail!(
+            "Compressed video encoding ({codec:?}) is only available on Linux (GStreamer) and Windows (Media Foundation); use --codec raw for stand-in sessions on this OS"
+        )
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -2723,6 +2737,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_build_standin_compressed_encoder_rejects_raw_codec() {
+        let result = HostSessionEngine::build_standin_compressed_encoder(
+            EncoderConfig::default(),
+            HostCodec::Raw,
+        );
+        assert!(
+            result.is_err(),
+            "build_standin_compressed_encoder must return Err for HostCodec::Raw"
+        );
     }
 
     #[tokio::test]
