@@ -41,7 +41,7 @@ async fn send_datagram_until_confirmed(
                 _ = &mut confirmed_rx => break,
                 _ = interval.tick() => {
                     conn.send_datagram(msg)
-                        .expect("Failed to send datagram");
+                        .unwrap_or_else(|e| panic!("Failed to send datagram: {e}"));
                 }
             }
         }
@@ -97,21 +97,24 @@ async fn connect_raw_without_client_cert(
     alpn: &[u8],
 ) -> Result<quinn::Connection, quinn::ConnectionError> {
     let std_socket = VpnSocketFactory::create_bound_udp_socket(
-        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0"
+            .parse()
+            .unwrap_or_else(|e| panic!("Failed to parse loopback bind address: {e}")),
         &VpnInterfaceBinding::DefaultSystemRoute,
     )
-    .expect("Failed to bind client UDP socket");
+    .unwrap_or_else(|e| panic!("Failed to bind client UDP socket: {e}"));
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .unwrap()
+    .unwrap_or_else(|e| panic!("Failed to configure TLS protocol versions: {e}"))
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
     .with_no_client_auth();
     crypto.alpn_protocols = vec![alpn.to_vec()];
     let client_config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
+            .unwrap_or_else(|e| panic!("Failed to build QUIC client config: {e}")),
     ));
     let mut endpoint = Endpoint::new(
         EndpointConfig::default(),
@@ -119,11 +122,11 @@ async fn connect_raw_without_client_cert(
         std_socket,
         Arc::new(quinn::TokioRuntime),
     )
-    .expect("Failed to create client endpoint");
+    .unwrap_or_else(|e| panic!("Failed to create client endpoint: {e}"));
     endpoint.set_default_client_config(client_config);
     endpoint
         .connect(server_addr, "perigee.host")
-        .expect("Failed to initiate connection")
+        .unwrap_or_else(|e| panic!("Failed to initiate connection: {e}"))
         .await
 }
 

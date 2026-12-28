@@ -11,3 +11,6 @@ description = "Cross-platform OS volume enumeration and snapshot drivers for Per
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
+
+[lints]
+workspace = true

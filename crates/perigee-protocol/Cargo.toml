@@ -12,3 +12,6 @@ description = "Zero-copy binary wire envelope and postcard serialization frames 
 postcard = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -31,7 +31,6 @@ perigee-net = { path = "crates/perigee-net", version = "0.1.0" }
 perigee-channels = { path = "crates/perigee-channels", version = "0.1.0" }
 perigee-client = { path = "crates/perigee-client", version = "0.1.0" }
 perigee-host = { path = "crates/perigee-host", version = "0.1.0" }
-perigee-cli = { path = "crates/perigee-cli", version = "0.1.0" }
 perigee-tui = { path = "crates/perigee-tui", version = "0.1.0" }
 
 # Rendering Engine (wgpu + winit)
@@ -111,6 +110,10 @@ tempfile = "3.27.0"
 # Structured Logging & Diagnostics
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
 
 [profile.release]
 opt-level = 3

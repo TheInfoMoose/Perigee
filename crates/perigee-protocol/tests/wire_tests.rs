@@ -14,14 +14,17 @@ use perigee_protocol::{
 /// and 4-byte little-endian stream (`encode_length_prefixed` / `decode_length_prefixed`)
 /// roundtrip serialization for a given [`WireMessage`].
 fn assert_wire_and_framed_roundtrip(msg: &WireMessage) {
-    let raw_bytes = encode_wire_message(msg).expect("encode_wire_message should succeed");
+    let raw_bytes = encode_wire_message(msg)
+        .unwrap_or_else(|e| panic!("encode_wire_message should succeed: {e}"));
     assert!(!raw_bytes.is_empty());
     assert!(raw_bytes.len() <= MAX_WIRE_FRAME_BYTES);
 
-    let decoded_raw = decode_wire_message(&raw_bytes).expect("decode_wire_message should succeed");
+    let decoded_raw = decode_wire_message(&raw_bytes)
+        .unwrap_or_else(|e| panic!("decode_wire_message should succeed: {e}"));
     assert_eq!(&decoded_raw, msg);
 
-    let framed_bytes = encode_length_prefixed(msg).expect("encode_length_prefixed should succeed");
+    let framed_bytes = encode_length_prefixed(msg)
+        .unwrap_or_else(|e| panic!("encode_length_prefixed should succeed: {e}"));
     assert_eq!(framed_bytes.len(), 4 + raw_bytes.len());
 
     let declared_len = u32::from_le_bytes([
@@ -33,15 +36,16 @@ fn assert_wire_and_framed_roundtrip(msg: &WireMessage) {
     assert_eq!(declared_len, raw_bytes.len());
     assert_eq!(&framed_bytes[4..], raw_bytes.as_slice());
 
-    let decoded_framed =
-        decode_length_prefixed(&framed_bytes).expect("decode_length_prefixed should succeed");
+    let decoded_framed = decode_length_prefixed(&framed_bytes)
+        .unwrap_or_else(|e| panic!("decode_length_prefixed should succeed: {e}"));
     assert_eq!(&decoded_framed, msg);
 
     // Ensure trailing stream bytes after a complete frame do not corrupt decoding of the first frame
     let mut with_trailing = framed_bytes.clone();
     with_trailing.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
-    let decoded_with_trailing = decode_length_prefixed(&with_trailing)
-        .expect("decode_length_prefixed should ignore trailing stream bytes");
+    let decoded_with_trailing = decode_length_prefixed(&with_trailing).unwrap_or_else(|e| {
+        panic!("decode_length_prefixed should ignore trailing stream bytes: {e}")
+    });
     assert_eq!(&decoded_with_trailing, msg);
 }
 

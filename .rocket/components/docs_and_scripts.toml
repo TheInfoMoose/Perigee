@@ -37,6 +37,7 @@ files = [
     "scripts/validate-step.sh",
     "README.md",
     "Cargo.toml",
+    "clippy.toml",
     "deny.toml",
     ".cargo/audit.toml",
 ]
