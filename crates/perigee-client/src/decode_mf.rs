@@ -103,7 +103,36 @@ pub enum MfDecodeStepOutcome {
 pub enum MfDecoderWorkerDisposition {
     KeepActive,
     FallbackToSoftware,
+    /// Disable hardware (`*allow_hardware = false`) and drop `*active = None` without trying
+    /// to decode a non-keyframe delta frame on a brand-new software MFT, so the next LossReport
+    /// keyframe opens the software MFT cleanly instead of reopening the failing hardware MFT.
+    DisableHardwareAndReset,
     ResetActive,
+}
+
+/// Classifies how the Media Foundation decoder worker should handle an error or buffering signal,
+/// accounting for whether a keyframe has already been submitted since the active MFT was opened.
+pub fn classify_mf_decode_error_with_history(
+    allow_hardware: bool,
+    has_decoded_frame: bool,
+    frame_is_keyframe: bool,
+    saw_keyframe_since_open: bool,
+    active_is_hardware: bool,
+    is_need_more_input: bool,
+) -> MfDecoderWorkerDisposition {
+    if is_need_more_input {
+        MfDecoderWorkerDisposition::KeepActive
+    } else if allow_hardware && active_is_hardware && !has_decoded_frame {
+        if frame_is_keyframe {
+            MfDecoderWorkerDisposition::FallbackToSoftware
+        } else if saw_keyframe_since_open {
+            MfDecoderWorkerDisposition::DisableHardwareAndReset
+        } else {
+            MfDecoderWorkerDisposition::ResetActive
+        }
+    } else {
+        MfDecoderWorkerDisposition::ResetActive
+    }
 }
 
 /// Classifies how the Media Foundation decoder worker should handle an error or buffering signal.
@@ -114,13 +143,14 @@ pub fn classify_mf_decode_error(
     active_is_hardware: bool,
     is_need_more_input: bool,
 ) -> MfDecoderWorkerDisposition {
-    if is_need_more_input {
-        MfDecoderWorkerDisposition::KeepActive
-    } else if allow_hardware && !has_decoded_frame && frame_is_keyframe && active_is_hardware {
-        MfDecoderWorkerDisposition::FallbackToSoftware
-    } else {
-        MfDecoderWorkerDisposition::ResetActive
-    }
+    classify_mf_decode_error_with_history(
+        allow_hardware,
+        has_decoded_frame,
+        frame_is_keyframe,
+        false,
+        active_is_hardware,
+        is_need_more_input,
+    )
 }
 
 /// Candidate Media Foundation video decoder discovered via `MFTEnumEx`.
@@ -396,7 +426,7 @@ mod win_mf {
     use super::{
         MAX_MF_ASYNC_EVENT_POLLS, MF_E_NO_EVENTS_AVAILABLE_RAW, MfDecodeStepOutcome,
         MfDecoderAsyncEventState, MfDecoderBackendKind, MfDecoderCandidate,
-        MfDecoderWorkerDisposition, classify_mf_decode_error, nv12_to_bgra8,
+        MfDecoderWorkerDisposition, classify_mf_decode_error_with_history, nv12_to_bgra8,
     };
     use crate::render::DecodedFrameSurface;
 
@@ -1244,6 +1274,7 @@ mod win_mf {
         let _ = init_tx.send(Ok(initial_backend));
 
         let mut has_decoded_frame = false;
+        let mut saw_keyframe_since_open = false;
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -1254,6 +1285,7 @@ mod win_mf {
                         &mut active,
                         &mut allow_hardware,
                         &mut has_decoded_frame,
+                        &mut saw_keyframe_since_open,
                         &frame,
                     );
                     let _ = reply.send(result);
@@ -1272,6 +1304,7 @@ mod win_mf {
         active: &mut Option<ActiveDecoderMft>,
         allow_hardware: &mut bool,
         has_decoded_frame: &mut bool,
+        saw_keyframe_since_open: &mut bool,
         frame: &VideoFrameMessage,
     ) -> Result<(Option<DecodedFrameSurface>, MfDecoderBackendKind)> {
         if active.is_none() {
@@ -1284,6 +1317,11 @@ mod win_mf {
                 prefer_hardware,
                 *allow_hardware,
             )?);
+            *saw_keyframe_since_open = false;
+        }
+
+        if frame.is_keyframe {
+            *saw_keyframe_since_open = true;
         }
 
         let active_is_hardware = active
@@ -1311,10 +1349,11 @@ mod win_mf {
                 Ok((None, backend))
             }
             Err(err) => {
-                match classify_mf_decode_error(
+                match classify_mf_decode_error_with_history(
                     *allow_hardware,
                     *has_decoded_frame,
                     frame.is_keyframe,
+                    *saw_keyframe_since_open,
                     active_is_hardware,
                     false,
                 ) {
@@ -1327,10 +1366,12 @@ mod win_mf {
                         );
                         *allow_hardware = false;
                         *active = None;
+                        *saw_keyframe_since_open = false;
                         let init_w = frame.width.max(2) & !1;
                         let init_h = frame.height.max(2) & !1;
                         let mut sw_mft =
                             ActiveDecoderMft::open(codec, init_w, init_h, false, false)?;
+                        *saw_keyframe_since_open = frame.is_keyframe;
                         let outcome = sw_mft.decode_frame(frame)?;
                         let backend = sw_mft.backend;
                         *active = Some(sw_mft);
@@ -1342,8 +1383,20 @@ mod win_mf {
                             MfDecodeStepOutcome::NeedMoreInput => Ok((None, backend)),
                         }
                     }
+                    MfDecoderWorkerDisposition::DisableHardwareAndReset => {
+                        warn!(
+                            codec = ?codec,
+                            error = %err,
+                            "Hardware Media Foundation decoder MFT failed after buffering initial keyframe; disabling hardware for subsequent software fallback"
+                        );
+                        *allow_hardware = false;
+                        *active = None;
+                        *saw_keyframe_since_open = false;
+                        Err(err)
+                    }
                     MfDecoderWorkerDisposition::ResetActive => {
                         *active = None;
+                        *saw_keyframe_since_open = false;
                         Err(err)
                     }
                 }
@@ -1543,6 +1596,59 @@ mod tests {
         assert_eq!(
             classify_mf_decode_error(true, false, true, false, false),
             MfDecoderWorkerDisposition::ResetActive
+        );
+    }
+
+    #[test]
+    fn test_mf_decode_error_with_history_disables_hardware_after_buffered_keyframe() {
+        // Hardware MFT buffered keyframe 1 (NeedMoreInput -> saw_keyframe_since_open == true)
+        // and then failed on delta frame 2 -> disable hardware and reset so LossReport keyframe
+        // opens software cleanly.
+        assert_eq!(
+            classify_mf_decode_error_with_history(true, false, false, true, true, false),
+            MfDecoderWorkerDisposition::DisableHardwareAndReset
+        );
+
+        // Failing directly on a keyframe immediately falls back to software regardless of history.
+        assert_eq!(
+            classify_mf_decode_error_with_history(true, false, true, true, true, false),
+            MfDecoderWorkerDisposition::FallbackToSoftware
+        );
+        assert_eq!(
+            classify_mf_decode_error_with_history(true, false, true, false, true, false),
+            MfDecoderWorkerDisposition::FallbackToSoftware
+        );
+
+        // Orphaned delta frame before any keyframe was submitted does not disable hardware.
+        assert_eq!(
+            classify_mf_decode_error_with_history(true, false, false, false, true, false),
+            MfDecoderWorkerDisposition::ResetActive
+        );
+
+        // Once a frame has already been decoded successfully, hardware is not blamed on errors.
+        assert_eq!(
+            classify_mf_decode_error_with_history(true, true, false, true, true, false),
+            MfDecoderWorkerDisposition::ResetActive
+        );
+        assert_eq!(
+            classify_mf_decode_error_with_history(true, true, true, true, true, false),
+            MfDecoderWorkerDisposition::ResetActive
+        );
+
+        // Software MFT or disallowed hardware resets active.
+        assert_eq!(
+            classify_mf_decode_error_with_history(true, false, false, true, false, false),
+            MfDecoderWorkerDisposition::ResetActive
+        );
+        assert_eq!(
+            classify_mf_decode_error_with_history(false, false, false, true, true, false),
+            MfDecoderWorkerDisposition::ResetActive
+        );
+
+        // NeedMoreInput always preserves active.
+        assert_eq!(
+            classify_mf_decode_error_with_history(true, false, false, true, true, true),
+            MfDecoderWorkerDisposition::KeepActive
         );
     }
 }

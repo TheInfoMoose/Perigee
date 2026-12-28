@@ -125,6 +125,140 @@ pub fn resolve_mf_clean_point(clean_point_attr: Option<u32>) -> bool {
     matches!(clean_point_attr, Some(v) if v != 0)
 }
 
+/// Maximum tracked pipeline depth for Media Foundation encoder keyframe lookahead.
+pub const MAX_MF_KEYFRAME_PIPELINE_DEPTH: u32 = 8;
+
+/// Action the Media Foundation encoder worker should take on a produced sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfEncodeOutcomeAction {
+    /// Emit the produced sample as-is (either a real CleanPoint keyframe, a normal delta frame,
+    /// an earlier buffered pre-keyframe P-frame still within the pipeline window, or a frame
+    /// accepted after the one-shot reopen guard was already spent).
+    EmitFrame {
+        is_keyframe: bool,
+        keep_pending_keyframe: bool,
+    },
+    /// The MFT failed to emit a CleanPoint after the buffered pipeline window drained and has
+    /// not yet been reopened once since the last CleanPoint; reopen the MFT once and retry.
+    ReopenOnce,
+}
+
+/// Tracks Media Foundation encoder MFT pipeline depth and keyframe-wait window so pipelined
+/// MFTs can emit earlier buffered pre-keyframe delta frames without tearing down the MFT,
+/// while preventing livelock if an MFT never emits `MFSampleExtension_CleanPoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MfKeyframePipelineState {
+    buffered_in_flight: u32,
+    awaiting_keyframe_window: Option<u32>,
+    reopened_without_clean_point: bool,
+}
+
+impl MfKeyframePipelineState {
+    /// Creates a fresh pipeline state for a newly opened MFT.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets pipeline depth and keyframe-wait window after opening or reopening an MFT.
+    ///
+    /// Pass `preserve_reopen_guard = false` on initial open, resolution change, or HW→SW
+    /// fallback; pass `preserve_reopen_guard = true` on a one-shot `ReopenOnce` reopen.
+    pub fn on_mft_opened(&mut self, preserve_reopen_guard: bool) {
+        self.buffered_in_flight = 0;
+        self.awaiting_keyframe_window = None;
+        if !preserve_reopen_guard {
+            self.reopened_without_clean_point = false;
+        }
+    }
+
+    /// Records a `NeedMoreInput` step (1 input submitted, 0 outputs pulled: +1 pipeline depth).
+    pub fn on_need_more_input(&mut self, requested_keyframe: bool) {
+        self.buffered_in_flight = self
+            .buffered_in_flight
+            .saturating_add(1)
+            .min(MAX_MF_KEYFRAME_PIPELINE_DEPTH);
+        if requested_keyframe && self.awaiting_keyframe_window.is_none() {
+            self.awaiting_keyframe_window = Some(self.buffered_in_flight.saturating_sub(1));
+        }
+    }
+
+    /// Evaluates a `Produced` sample against the current pipeline depth and keyframe-wait window.
+    ///
+    /// `buffered_in_flight` is intentionally preserved on `Produced` because `encode_nv12`
+    /// submits 1 input and pulls at most 1 output per call (+1 in / -1 out = 0 net depth change).
+    pub fn on_produced(
+        &mut self,
+        requested_keyframe: bool,
+        is_keyframe: bool,
+    ) -> MfEncodeOutcomeAction {
+        if is_keyframe {
+            self.awaiting_keyframe_window = None;
+            self.reopened_without_clean_point = false;
+            return MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: true,
+                keep_pending_keyframe: false,
+            };
+        }
+
+        if requested_keyframe && self.awaiting_keyframe_window.is_none() {
+            if self.buffered_in_flight > 0 {
+                self.awaiting_keyframe_window = Some(self.buffered_in_flight - 1);
+                MfEncodeOutcomeAction::EmitFrame {
+                    is_keyframe: false,
+                    keep_pending_keyframe: true,
+                }
+            } else if !self.reopened_without_clean_point {
+                self.reopened_without_clean_point = true;
+                MfEncodeOutcomeAction::ReopenOnce
+            } else {
+                MfEncodeOutcomeAction::EmitFrame {
+                    is_keyframe: false,
+                    keep_pending_keyframe: false,
+                }
+            }
+        } else if let Some(remaining) = self.awaiting_keyframe_window {
+            if remaining > 0 {
+                self.awaiting_keyframe_window = Some(remaining - 1);
+                MfEncodeOutcomeAction::EmitFrame {
+                    is_keyframe: false,
+                    keep_pending_keyframe: true,
+                }
+            } else {
+                self.awaiting_keyframe_window = None;
+                if !self.reopened_without_clean_point {
+                    self.reopened_without_clean_point = true;
+                    MfEncodeOutcomeAction::ReopenOnce
+                } else {
+                    MfEncodeOutcomeAction::EmitFrame {
+                        is_keyframe: false,
+                        keep_pending_keyframe: false,
+                    }
+                }
+            }
+        } else {
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: false,
+                keep_pending_keyframe: false,
+            }
+        }
+    }
+
+    /// Returns the tracked number of input frames currently buffered inside the active MFT.
+    pub fn buffered_in_flight(&self) -> u32 {
+        self.buffered_in_flight
+    }
+
+    /// Returns the remaining pre-keyframe outputs expected before a requested keyframe emerges.
+    pub fn awaiting_keyframe_window(&self) -> Option<u32> {
+        self.awaiting_keyframe_window
+    }
+
+    /// Returns whether the one-shot reopen guard has already been spent without seeing a CleanPoint.
+    pub fn reopened_without_clean_point(&self) -> bool {
+        self.reopened_without_clean_point
+    }
+}
+
 /// Candidate Media Foundation video encoder discovered via `MFTEnumEx`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MfEncoderCandidate {
@@ -366,8 +500,8 @@ mod win_mf {
 
     use super::{
         MAX_MF_ASYNC_EVENT_POLLS, MF_E_NO_EVENTS_AVAILABLE_RAW, MfAsyncEventState, MfBackendKind,
-        MfEncodeStepOutcome, MfEncoderCandidate, MfWorkerDisposition, classify_mf_encode_error,
-        resolve_mf_clean_point,
+        MfEncodeOutcomeAction, MfEncodeStepOutcome, MfEncoderCandidate, MfKeyframePipelineState,
+        MfWorkerDisposition, classify_mf_encode_error, resolve_mf_clean_point,
     };
     use crate::CapturedFrame;
     use crate::encoder::{EncoderConfig, bgra_or_rgba_to_nv12};
@@ -1193,8 +1327,17 @@ mod win_mf {
         }
     }
 
+    struct EncoderWorkerState {
+        config: EncoderConfig,
+        active: Option<ActiveMft>,
+        allow_hardware: bool,
+        frame_counter: u64,
+        pending_keyframe: bool,
+        keyframe_pipeline: MfKeyframePipelineState,
+    }
+
     fn worker_main(
-        mut config: EncoderConfig,
+        config: EncoderConfig,
         init_tx: mpsc::Sender<Result<MfBackendKind>>,
         cmd_rx: mpsc::Receiver<WorkerCmd>,
     ) {
@@ -1208,15 +1351,14 @@ mod win_mf {
 
         let init_w = config.width.max(2) & !1;
         let init_h = config.height.max(2) & !1;
-        let mut active =
-            match ActiveMft::open(&config, init_w, init_h, config.enable_hardware_accel) {
-                Ok(mft) => Some(mft),
-                Err(err) => {
-                    let _ = init_tx.send(Err(err));
-                    return;
-                }
-            };
-        let mut allow_hardware = active
+        let active = match ActiveMft::open(&config, init_w, init_h, config.enable_hardware_accel) {
+            Ok(mft) => Some(mft),
+            Err(err) => {
+                let _ = init_tx.send(Err(err));
+                return;
+            }
+        };
+        let allow_hardware = active
             .as_ref()
             .map(|m| m.backend == MfBackendKind::Hardware)
             .unwrap_or(false);
@@ -1226,8 +1368,17 @@ mod win_mf {
             .unwrap_or(MfBackendKind::Software);
         let _ = init_tx.send(Ok(initial_backend));
 
-        let mut frame_counter: u64 = 0;
-        let mut pending_keyframe = false;
+        let mut keyframe_pipeline = MfKeyframePipelineState::new();
+        keyframe_pipeline.on_mft_opened(false);
+
+        let mut state = EncoderWorkerState {
+            config,
+            active,
+            allow_hardware,
+            frame_counter: 0,
+            pending_keyframe: false,
+            keyframe_pipeline,
+        };
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -1236,26 +1387,18 @@ mod win_mf {
                     force_keyframe,
                     reply,
                 } => {
-                    let result = encode_on_worker(
-                        &mut config,
-                        &mut active,
-                        &mut allow_hardware,
-                        &mut frame_counter,
-                        &mut pending_keyframe,
-                        &frame,
-                        force_keyframe,
-                    );
+                    let result = encode_on_worker(&mut state, &frame, force_keyframe);
                     let _ = reply.send(result);
                 }
                 WorkerCmd::UpdateBitrate { kbps, reply } => {
-                    config.target_bitrate_kbps = kbps;
-                    if let Some(mft) = &active {
+                    state.config.target_bitrate_kbps = kbps;
+                    if let Some(mft) = &state.active {
                         mft.set_bitrate(kbps);
                     }
                     let _ = reply.send(Ok(()));
                 }
                 WorkerCmd::UpdateFramerate { fps, reply } => {
-                    config.target_fps = fps;
+                    state.config.target_fps = fps;
                     let _ = reply.send(Ok(()));
                 }
                 WorkerCmd::Shutdown => break,
@@ -1263,114 +1406,193 @@ mod win_mf {
         }
 
         // Explicitly drop ActiveMft before `_com_mf_guard` runs `MFShutdown` + `CoUninitialize`.
-        drop(active);
+        drop(state.active);
+    }
+
+    fn fallback_to_software_on_worker(
+        state: &mut EncoderWorkerState,
+        nv12: &[u8],
+        width: u32,
+        height: u32,
+        err: &anyhow::Error,
+    ) -> Result<(MfEncodeStepOutcome, MfBackendKind)> {
+        warn!(
+            codec = ?state.config.codec,
+            error = %err,
+            "Hardware Media Foundation MFT failed; falling back to software MFT"
+        );
+        state.allow_hardware = false;
+        state.active = None;
+        state.keyframe_pipeline.on_mft_opened(false);
+        let mut sw_mft = ActiveMft::open(&state.config, width, height, false)?;
+        let sw_backend = sw_mft.backend;
+        let sw_outcome = sw_mft.encode_nv12(nv12, state.config.target_fps, true)?;
+        state.active = Some(sw_mft);
+        Ok((sw_outcome, sw_backend))
     }
 
     fn encode_on_worker(
-        config: &mut EncoderConfig,
-        active: &mut Option<ActiveMft>,
-        allow_hardware: &mut bool,
-        frame_counter: &mut u64,
-        pending_keyframe: &mut bool,
+        state: &mut EncoderWorkerState,
         frame: &CapturedFrame,
         force_keyframe: bool,
     ) -> Result<(Option<VideoFrameMessage>, MfBackendKind)> {
         let nv12 = bgra_or_rgba_to_nv12(frame)?;
-        let next_frame_number = *frame_counter + 1;
-        let keyframe_interval = u64::from(config.keyframe_interval.max(1));
-        let need_keyframe = *pending_keyframe
+        let next_frame_number = state.frame_counter + 1;
+        let keyframe_interval = u64::from(state.config.keyframe_interval.max(1));
+        let need_keyframe = state.pending_keyframe
             || next_frame_number == 1
             || force_keyframe
             || next_frame_number.is_multiple_of(keyframe_interval);
 
-        let needs_reopen = match active.as_ref() {
+        let needs_reopen = match state.active.as_ref() {
             Some(mft) => mft.width != frame.width || mft.height != frame.height,
             None => true,
         };
         if needs_reopen {
-            *active = None;
-            *active = Some(ActiveMft::open(
-                config,
+            state.active = None;
+            state.keyframe_pipeline.on_mft_opened(false);
+            state.active = Some(ActiveMft::open(
+                &state.config,
                 frame.width,
                 frame.height,
-                *allow_hardware,
+                state.allow_hardware,
             )?);
         }
 
-        let active_backend = active
+        let active_backend = state
+            .active
             .as_ref()
             .map(|m| m.backend)
             .unwrap_or(MfBackendKind::Software);
         let active_is_hardware = active_backend == MfBackendKind::Hardware;
 
-        let encode_attempt = active
+        let encode_attempt = state
+            .active
             .as_mut()
             .ok_or_else(|| anyhow!("Media Foundation MFT not initialized"))?
-            .encode_nv12(&nv12, config.target_fps, need_keyframe);
+            .encode_nv12(&nv12, state.config.target_fps, need_keyframe);
 
-        let (payload, is_keyframe, backend) = match encode_attempt {
+        let (payload, is_keyframe, backend, next_pending_keyframe) = match encode_attempt {
             Ok(MfEncodeStepOutcome::NeedMoreInput) => {
+                state.keyframe_pipeline.on_need_more_input(need_keyframe);
                 if need_keyframe {
-                    *pending_keyframe = true;
+                    state.pending_keyframe = true;
                 }
                 return Ok((None, active_backend));
             }
             Ok(MfEncodeStepOutcome::Produced {
                 payload,
                 is_keyframe,
-            }) => {
-                if need_keyframe && !is_keyframe {
+            }) => match state
+                .keyframe_pipeline
+                .on_produced(need_keyframe, is_keyframe)
+            {
+                MfEncodeOutcomeAction::EmitFrame {
+                    is_keyframe,
+                    keep_pending_keyframe,
+                } => (payload, is_keyframe, active_backend, keep_pending_keyframe),
+                MfEncodeOutcomeAction::ReopenOnce => {
                     debug!(
-                        codec = ?config.codec,
+                        codec = ?state.config.codec,
                         "Media Foundation encoder MFT did not set MFSampleExtension_CleanPoint on forced keyframe; reopening MFT once"
                     );
-                    *active = None;
-                    let mut reopened =
-                        ActiveMft::open(config, frame.width, frame.height, *allow_hardware)?;
-                    let reopened_backend = reopened.backend;
-                    let retry = reopened.encode_nv12(&nv12, config.target_fps, true)?;
-                    *active = Some(reopened);
+                    state.active = None;
+                    state.keyframe_pipeline.on_mft_opened(true);
+
+                    let reopen_result: Result<(MfEncodeStepOutcome, MfBackendKind)> =
+                        match ActiveMft::open(
+                            &state.config,
+                            frame.width,
+                            frame.height,
+                            state.allow_hardware,
+                        ) {
+                            Ok(mut reopened) => {
+                                let reopened_backend = reopened.backend;
+                                let reopened_is_hardware =
+                                    reopened_backend == MfBackendKind::Hardware;
+                                match reopened.encode_nv12(&nv12, state.config.target_fps, true) {
+                                    Ok(retry) => {
+                                        state.active = Some(reopened);
+                                        Ok((retry, reopened_backend))
+                                    }
+                                    Err(err) => {
+                                        if state.allow_hardware && reopened_is_hardware {
+                                            fallback_to_software_on_worker(
+                                                state,
+                                                &nv12,
+                                                frame.width,
+                                                frame.height,
+                                                &err,
+                                            )
+                                        } else {
+                                            Err(err)
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if state.allow_hardware {
+                                    fallback_to_software_on_worker(
+                                        state,
+                                        &nv12,
+                                        frame.width,
+                                        frame.height,
+                                        &err,
+                                    )
+                                } else {
+                                    Err(err)
+                                }
+                            }
+                        };
+
+                    let (retry, retry_backend) = reopen_result?;
                     match retry {
                         MfEncodeStepOutcome::Produced {
                             payload,
                             is_keyframe,
-                        } => (payload, is_keyframe, reopened_backend),
+                        } => {
+                            if is_keyframe {
+                                let _ = state.keyframe_pipeline.on_produced(true, true);
+                            }
+                            (payload, is_keyframe, retry_backend, false)
+                        }
                         MfEncodeStepOutcome::NeedMoreInput => {
-                            *pending_keyframe = true;
-                            return Ok((None, reopened_backend));
+                            state.keyframe_pipeline.on_need_more_input(true);
+                            state.pending_keyframe = true;
+                            return Ok((None, retry_backend));
                         }
                     }
-                } else {
-                    (payload, is_keyframe, active_backend)
                 }
-            }
+            },
             Err(err) => {
-                match classify_mf_encode_error(*allow_hardware, active_is_hardware, false) {
+                match classify_mf_encode_error(state.allow_hardware, active_is_hardware, false) {
                     MfWorkerDisposition::FallbackToSoftware => {
-                        warn!(
-                            codec = ?config.codec,
-                            error = %err,
-                            "Hardware Media Foundation MFT failed; falling back to software MFT"
-                        );
-                        *allow_hardware = false;
-                        *active = None;
-                        let mut sw_mft = ActiveMft::open(config, frame.width, frame.height, false)?;
-                        let sw_backend = sw_mft.backend;
-                        let sw_outcome = sw_mft.encode_nv12(&nv12, config.target_fps, true)?;
-                        *active = Some(sw_mft);
+                        let (sw_outcome, sw_backend) = fallback_to_software_on_worker(
+                            state,
+                            &nv12,
+                            frame.width,
+                            frame.height,
+                            &err,
+                        )?;
                         match sw_outcome {
                             MfEncodeStepOutcome::Produced {
                                 payload,
                                 is_keyframe,
-                            } => (payload, is_keyframe, sw_backend),
+                            } => {
+                                if is_keyframe {
+                                    let _ = state.keyframe_pipeline.on_produced(true, true);
+                                }
+                                (payload, is_keyframe, sw_backend, false)
+                            }
                             MfEncodeStepOutcome::NeedMoreInput => {
-                                *pending_keyframe = true;
+                                state.keyframe_pipeline.on_need_more_input(true);
+                                state.pending_keyframe = true;
                                 return Ok((None, sw_backend));
                             }
                         }
                     }
                     MfWorkerDisposition::ResetActive => {
-                        *active = None;
+                        state.active = None;
                         return Err(err);
                     }
                     MfWorkerDisposition::KeepActive => {
@@ -1380,15 +1602,15 @@ mod win_mf {
             }
         };
 
-        *pending_keyframe = false;
-        *frame_counter = next_frame_number;
+        state.pending_keyframe = next_pending_keyframe;
+        state.frame_counter = next_frame_number;
 
         Ok((
             Some(VideoFrameMessage {
-                frame_id: *frame_counter,
+                frame_id: state.frame_counter,
                 monitor_id: frame.display_id,
                 timestamp_us: frame.timestamp_us,
-                codec: config.codec,
+                codec: state.config.codec,
                 is_keyframe,
                 width: frame.width,
                 height: frame.height,
@@ -1539,5 +1761,126 @@ mod tests {
         assert!(!resolve_mf_clean_point(None));
         assert!(!resolve_mf_clean_point(Some(0)));
         assert!(resolve_mf_clean_point(Some(1)));
+    }
+
+    #[test]
+    fn test_mf_keyframe_pipeline_allows_buffered_p_frames_without_reopen() {
+        let mut pipeline = MfKeyframePipelineState::new();
+        pipeline.on_mft_opened(false);
+        assert_eq!(pipeline.buffered_in_flight(), 0);
+        assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        assert!(!pipeline.reopened_without_clean_point());
+
+        // 2 warm-up NeedMoreInput frames fill the MFT pipeline to depth 2.
+        pipeline.on_need_more_input(true);
+        assert_eq!(pipeline.buffered_in_flight(), 1);
+        assert_eq!(pipeline.awaiting_keyframe_window(), Some(0));
+
+        pipeline.on_need_more_input(true);
+        assert_eq!(pipeline.buffered_in_flight(), 2);
+        assert_eq!(pipeline.awaiting_keyframe_window(), Some(0));
+
+        // Initial keyframe emerges, clearing the awaiting window while preserving depth 2.
+        assert_eq!(
+            pipeline.on_produced(true, true),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: true,
+                keep_pending_keyframe: false,
+            }
+        );
+        assert_eq!(pipeline.buffered_in_flight(), 2);
+        assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        assert!(!pipeline.reopened_without_clean_point());
+
+        // 10 steady-state Produced P-frames preserve buffered_in_flight == 2.
+        for _ in 0..10 {
+            assert_eq!(
+                pipeline.on_produced(false, false),
+                MfEncodeOutcomeAction::EmitFrame {
+                    is_keyframe: false,
+                    keep_pending_keyframe: false,
+                }
+            );
+            assert_eq!(pipeline.buffered_in_flight(), 2);
+            assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        }
+
+        // Periodic keyframe_interval / LossReport forced-keyframe call:
+        // first 2 outputs are earlier buffered P-frames -> emitted without ReopenOnce.
+        assert_eq!(
+            pipeline.on_produced(true, false),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: false,
+                keep_pending_keyframe: true,
+            }
+        );
+        assert_eq!(pipeline.awaiting_keyframe_window(), Some(1));
+        assert!(!pipeline.reopened_without_clean_point());
+
+        assert_eq!(
+            pipeline.on_produced(true, false),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: false,
+                keep_pending_keyframe: true,
+            }
+        );
+        assert_eq!(pipeline.awaiting_keyframe_window(), Some(0));
+        assert!(!pipeline.reopened_without_clean_point());
+
+        // 3rd output is the forced keyframe -> clears window and pending_keyframe.
+        assert_eq!(
+            pipeline.on_produced(true, true),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: true,
+                keep_pending_keyframe: false,
+            }
+        );
+        assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        assert_eq!(pipeline.buffered_in_flight(), 2);
+        assert!(!pipeline.reopened_without_clean_point());
+    }
+
+    #[test]
+    fn test_mf_keyframe_pipeline_one_shot_reopen_prevents_livelock() {
+        let mut pipeline = MfKeyframePipelineState::new();
+        pipeline.on_mft_opened(false);
+
+        // Forced keyframe with 0 buffered frames producing is_keyframe == false -> ReopenOnce.
+        assert_eq!(
+            pipeline.on_produced(true, false),
+            MfEncodeOutcomeAction::ReopenOnce
+        );
+        assert!(pipeline.reopened_without_clean_point());
+
+        // Reopen preserves the one-shot guard.
+        pipeline.on_mft_opened(true);
+        assert_eq!(pipeline.buffered_in_flight(), 0);
+        assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        assert!(pipeline.reopened_without_clean_point());
+
+        // After NeedMoreInput, a Produced { is_keyframe: false } must NOT trigger a second reopen.
+        pipeline.on_need_more_input(true);
+        assert_eq!(pipeline.buffered_in_flight(), 1);
+        assert_eq!(pipeline.awaiting_keyframe_window(), Some(0));
+
+        assert_eq!(
+            pipeline.on_produced(true, false),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: false,
+                keep_pending_keyframe: false,
+            }
+        );
+        assert_eq!(pipeline.awaiting_keyframe_window(), None);
+        assert!(pipeline.reopened_without_clean_point());
+
+        // Once a true CleanPoint keyframe arrives later, the reopen guard resets to false.
+        assert_eq!(
+            pipeline.on_produced(false, true),
+            MfEncodeOutcomeAction::EmitFrame {
+                is_keyframe: true,
+                keep_pending_keyframe: false,
+            }
+        );
+        assert!(!pipeline.reopened_without_clean_point());
     }
 }
