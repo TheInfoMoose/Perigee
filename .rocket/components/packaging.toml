@@ -94,3 +94,13 @@ status = "pending"
 external_id = "BUG-0076"
 title = "Windows MSI LocalService Session-0 isolation and macOS _perigee LaunchDaemon prevent desktop capture and input injection"
 status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0119"
+title = "Add cross-platform cargo clippy -- -D warnings to windows-latest and macos-latest CI matrix"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0233"
+title = "Retire legacy rFerram v0.0.3-rc1 GitHub Release/tag and cut Perigee v0.1.0-rc1 via release.yml"
+status = "pending"

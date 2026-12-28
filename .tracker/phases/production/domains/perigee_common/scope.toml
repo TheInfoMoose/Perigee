@@ -53,3 +53,10 @@ title = "Normalize trimmed profile IDs in ProfileStore::set_favorite and Profile
 status = "closed"
 severity = "medium"
 created_at = "2026-12-21T03:30:51Z"
+
+[[items.tasks]]
+id = "TASK-0232"
+title = "Remove unused perigee-cli from [workspace.dependencies] and adopt [workspace.lints.clippy] (unwrap_used/expect_used denied outside tests)"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-28T12:06:04Z"

@@ -12,8 +12,21 @@ tracked_files = [
 ]
 
 [items]
-bugs = []
 features = []
+
+[[items.bugs]]
+id = "BUG-0120"
+title = "perigee-tui clips connection details at documented minimum viewports (60x18 narrow, 84x18..21 wide)"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-28T05:57:17Z"
+
+[[items.bugs]]
+id = "BUG-0121"
+title = "perigee-tui clips 64-char hex keys and modal errors in TrustManager/PairForm, Search lacks horizontal scroll, and ui.rs tests miss 84x18/64-hex coverage"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-28T12:04:24Z"
 
 [[items.tasks]]
 id = "TASK-0196"

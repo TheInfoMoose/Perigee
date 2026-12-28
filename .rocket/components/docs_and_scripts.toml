@@ -51,3 +51,8 @@ row = 3
 external_id = "STEPS-docs_and_scripts"
 title = "Completed 16 implementation steps"
 status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0122"
+title = "Qualify README.md Windows Capture/Encode/Decode/Input status as CI-tested pending live hardware verification"
+status = "pending"

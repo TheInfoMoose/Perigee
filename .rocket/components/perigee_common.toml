@@ -57,3 +57,8 @@ status = "complete"
 external_id = "BUG-0096"
 title = "ProfileStore::set_favorite(id, false) fails to unfavorite whitespace-padded profile IDs loaded from disk"
 status = "complete"
+
+[[external_tasks]]
+external_id = "TASK-0232"
+title = "Remove unused perigee-cli from [workspace.dependencies] and adopt [workspace.lints.clippy] (unwrap_used/expect_used denied outside tests)"
+status = "pending"

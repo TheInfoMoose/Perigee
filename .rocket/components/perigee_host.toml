@@ -168,6 +168,11 @@ title = "Pipelined MF encoder keyframe check destroys active MFT, bypasses HW->S
 status = "pending"
 
 [[external_tasks]]
+external_id = "BUG-0118"
+title = "Pipelined MF encoder re-asserts CODECAPI_AVEncVideoForceKeyFrame on every draining frame"
+status = "pending"
+
+[[external_tasks]]
 external_id = "TASK-0103"
 title = "Investigate low frame rate and slow first frame under follow-seat"
 status = "pending"

@@ -27,5 +27,15 @@ row = 3
 
 [[external_tasks]]
 external_id = "STEPS-perigee_cli"
-title = "Completed 10 implementation steps"
+title = "Completed 11 implementation steps"
 status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0120"
+title = "perigee-tui clips connection details at documented minimum viewports (60x18 narrow, 84x18..21 wide)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0121"
+title = "perigee-tui clips 64-char hex keys and modal errors in TrustManager/PairForm, Search lacks horizontal scroll, and ui.rs tests miss 84x18/64-hex coverage"
+status = "pending"
