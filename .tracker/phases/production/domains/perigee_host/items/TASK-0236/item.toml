@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0236"
 type = "task"
 title = "Eliminate all 4 non-test .unwrap()/.expect()/.expect_err() call sites across perigee-common, perigee-host, and perigee-snapshots with unit tests (TASK-0232)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-28T12:53:35Z"
-updated_at = "2026-12-28T12:53:35Z"
+updated_at = "2026-12-28T20:01:37Z"
 source_ref = "STEP 18BC"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 2
 iteration_count = 1
+last_timer_session = "TASK-0236@2026-12-28T19:59:15Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "76c0589"
+summary = "STEP 18BC: Eliminate all 4 non-test `.unwrap()`/`.expect()`/`.expect_err()` call sites across the workspace (phased check PASS)"
