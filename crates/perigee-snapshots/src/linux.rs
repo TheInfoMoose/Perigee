@@ -21,13 +21,11 @@ impl SnapshotDriver for LinuxSnapshotDriver {
     }
 
     fn create_snapshot(&self, volume_path: &Path) -> Result<Snapshot, SnapshotError> {
-        let snap_id = format!(
-            "st_snap_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        );
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| SnapshotError::CreationFailed(format!("System clock error: {e}")))?
+            .as_secs();
+        let snap_id = format!("st_snap_{}", timestamp);
         let mount_point = PathBuf::from(format!("/mnt/{}", snap_id));
 
         // Create mount directory

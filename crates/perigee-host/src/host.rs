@@ -110,9 +110,7 @@ pub struct HostOptions {
 impl Default for HostOptions {
     fn default() -> Self {
         Self {
-            bind_addr: DEFAULT_BIND_ADDR
-                .parse()
-                .expect("DEFAULT_BIND_ADDR is a valid SocketAddr"),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 4433)),
             interface: None,
             node_name: DEFAULT_NODE_NAME.to_string(),
             config_dir: None,
@@ -2352,6 +2350,14 @@ mod tests {
         assert_eq!(
             &ppm[header.len()..],
             &[30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100]
+        );
+    }
+
+    #[test]
+    fn test_host_options_default_bind_addr_matches_constant() {
+        assert_eq!(
+            HostOptions::default().bind_addr.to_string(),
+            DEFAULT_BIND_ADDR
         );
     }
 }

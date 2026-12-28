@@ -257,19 +257,24 @@ pub fn read_worker_message(reader: &mut impl Read) -> Result<WorkerMessage> {
         reader
             .read_exact(&mut header)
             .context("capture worker sent a truncated raw frame header")?;
-        let frame_index = u64::from_le_bytes(header[0..8].try_into().expect("8-byte slice"));
-        let timestamp_us = u64::from_le_bytes(header[8..16].try_into().expect("8-byte slice"));
-        let display_id = u32::from_le_bytes(header[16..20].try_into().expect("4-byte slice"));
-        let width = u32::from_le_bytes(header[20..24].try_into().expect("4-byte slice"));
-        let height = u32::from_le_bytes(header[24..28].try_into().expect("4-byte slice"));
-        let stride = u32::from_le_bytes(header[28..32].try_into().expect("4-byte slice"));
+        let frame_index = u64::from_le_bytes([
+            header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
+        ]);
+        let timestamp_us = u64::from_le_bytes([
+            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+            header[15],
+        ]);
+        let display_id = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
+        let width = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
+        let height = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+        let stride = u32::from_le_bytes([header[28], header[29], header[30], header[31]]);
         let pixel_format = match header[32] {
             0 => PixelFormat::Bgra8,
             1 => PixelFormat::Rgba8,
             tag => bail!("capture worker sent an unknown pixel format tag {tag}"),
         };
         let payload_len =
-            u32::from_le_bytes(header[33..37].try_into().expect("4-byte slice")) as usize;
+            u32::from_le_bytes([header[33], header[34], header[35], header[36]]) as usize;
         validate_worker_frame_geometry(width, height, stride, payload_len)?;
         let mut data = vec![0u8; payload_len];
         reader

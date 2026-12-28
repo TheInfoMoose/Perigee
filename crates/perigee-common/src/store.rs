@@ -320,11 +320,13 @@ impl ProfileStore {
                 validate_schema_version(imported_catalog.version)?;
                 (imported_catalog.profiles, imported_catalog.favorite_ids)
             }
-            _ => {
-                let err = serde_json::from_str::<ProfileCatalog>(json)
-                    .expect_err("non-object/non-array JSON cannot deserialize as ProfileCatalog");
-                return Err(ProfileStoreError::ImportParse { source: err });
-            }
+            _ => match serde_json::from_str::<ProfileCatalog>(json) {
+                Ok(imported_catalog) => {
+                    validate_schema_version(imported_catalog.version)?;
+                    (imported_catalog.profiles, imported_catalog.favorite_ids)
+                }
+                Err(source) => return Err(ProfileStoreError::ImportParse { source }),
+            },
         };
 
         let incoming: Vec<ConnectionProfile> = incoming
@@ -994,6 +996,24 @@ mod tests {
         let reloaded = store.load().expect("reload after remove");
         assert!(reloaded.profiles.is_empty());
         assert!(reloaded.favorite_ids.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_import_json_rejects_scalar_values_without_panicking() {
+        let dir = temp_dir("import-scalar-reject");
+        let store = ProfileStore::in_config_dir(&dir);
+
+        for scalar in ["\"scalar\"", "42", "null"] {
+            let err = store
+                .import_json(scalar)
+                .expect_err("scalar JSON must fail import without panicking");
+            assert!(
+                matches!(err, ProfileStoreError::ImportParse { .. }),
+                "expected ImportParse for {scalar}, got {err:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
