@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0229"
 type = "task"
 title = "Implement top-down Phosphor Black / CRT Amber ratatui renderer (60x18 narrow + 84+ wide + modals), live ViewerEventLoop + connect_with_reconnect session handoff (runner.rs), and headless TestBackend layout/event tests (FEAT-0005)"
-status = "open"
+status = "pending"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-28T03:26:49Z"
-updated_at = "2026-12-28T03:26:49Z"
+updated_at = "2026-12-28T04:03:47Z"
 source_ref = "STEP 18E"
 
 [effort]
