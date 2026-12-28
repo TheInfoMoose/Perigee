@@ -10,7 +10,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use perigee_client::canonical_target;
 use perigee_common::{ConnectionProfile, ProfileCatalog, ProfileStore};
 use perigee_net::{
-    IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NodeIdentity, TrustedKey, TrustedKeys,
+    IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NODE_KEY_LEN, NodeIdentity, TrustedKey, TrustedKeys,
+};
+
+use crate::forms::{
+    ModalState, PairFormEvent, PairFormState, PairSubmission, ProfileFormEvent, ProfileFormState,
+    TrustManagerEvent, TrustManagerFocus, TrustManagerState,
 };
 
 const PAGE_STEP: usize = 10;
@@ -52,6 +57,7 @@ pub enum TuiAction {
     None,
     Quit,
     Connect(ConnectionProfile),
+    PairHost(PairSubmission),
 }
 
 /// Core state machine for the Perigee terminal UI.
@@ -65,6 +71,7 @@ pub struct TuiApp {
     search_query: String,
     favorites_only: bool,
     selected_index: usize,
+    modal: ModalState,
     status: StatusBanner,
 }
 
@@ -101,6 +108,7 @@ impl TuiApp {
             search_query: String::new(),
             favorites_only: false,
             selected_index: 0,
+            modal: ModalState::None,
             status,
         })
     }
@@ -191,9 +199,81 @@ impl TuiApp {
             return TuiAction::Quit;
         }
 
+        if !matches!(self.modal, ModalState::None) {
+            return self.handle_modal_key(key);
+        }
+
         match self.focus {
             FocusArea::ProfileList => self.handle_profile_list_key(key),
             FocusArea::Search => self.handle_search_key(key),
+        }
+    }
+
+    /// Applies the result of an asynchronous SSH host-pairing operation.
+    ///
+    /// On `Ok(())`, pins `host_key` for the canonical target in `known_hosts`, reloads
+    /// `known_hosts`, closes the pairing modal, and sets a [`StatusKind::Ok`] banner.
+    /// On `Err(err)`, surfaces an error status without logging any pairing secret.
+    pub fn apply_pair_result(
+        &mut self,
+        target: &str,
+        host_key: [u8; NODE_KEY_LEN],
+        result: Result<()>,
+    ) {
+        match result {
+            Ok(()) => {
+                let canonical = match canonical_target(target) {
+                    Ok(label) => label,
+                    Err(err) => {
+                        self.status = StatusBanner {
+                            kind: StatusKind::Error,
+                            message: format!(
+                                "Pairing succeeded, but target '{target}' is invalid: {err}"
+                            ),
+                        };
+                        return;
+                    }
+                };
+                if let Err(err) = self.known_hosts.pin(host_key, &canonical) {
+                    self.status = StatusBanner {
+                        kind: StatusKind::Error,
+                        message: format!(
+                            "Pairing succeeded, but pinning host key for {canonical} failed: {err}"
+                        ),
+                    };
+                    return;
+                }
+                match TrustedKeys::load(self.config_dir.join(KNOWN_HOSTS_FILE_NAME)) {
+                    Ok(reloaded) => {
+                        self.known_hosts = reloaded;
+                    }
+                    Err(err) => {
+                        self.status = StatusBanner {
+                            kind: StatusKind::Error,
+                            message: format!(
+                                "Paired and pinned {canonical}, but reloading known_hosts failed: {err}"
+                            ),
+                        };
+                        return;
+                    }
+                }
+                if matches!(self.modal, ModalState::PairForm(_)) {
+                    self.modal = ModalState::None;
+                }
+                self.status = StatusBanner {
+                    kind: StatusKind::Ok,
+                    message: format!("Paired and pinned host key for {canonical}."),
+                };
+            }
+            Err(err) => {
+                if let ModalState::PairForm(ref mut form) = self.modal {
+                    form.error = Some(format!("Pairing failed: {err}"));
+                }
+                self.status = StatusBanner {
+                    kind: StatusKind::Error,
+                    message: format!("Pairing with {target} failed: {err}"),
+                };
+            }
         }
     }
 
@@ -238,6 +318,11 @@ impl TuiApp {
     /// Returns the total number of saved profiles before filtering.
     pub fn total_profile_count(&self) -> usize {
         self.catalog.profiles.len()
+    }
+
+    /// Returns the currently active modal dialog state.
+    pub fn modal(&self) -> &ModalState {
+        &self.modal
     }
 
     /// Returns the current footer status banner.
@@ -335,6 +420,39 @@ impl TuiApp {
                         String::from("Showing all saved connections.")
                     },
                 };
+                TuiAction::None
+            }
+            KeyCode::Char('n' | 'N') if !has_alt => {
+                self.modal = ModalState::ProfileForm(ProfileFormState::new_create());
+                TuiAction::None
+            }
+            KeyCode::Char('e' | 'E') if no_ctrl_alt => {
+                if let Some(profile) = self.selected_profile().cloned() {
+                    self.modal = ModalState::ProfileForm(ProfileFormState::new_edit(&profile));
+                } else {
+                    self.status = StatusBanner {
+                        kind: StatusKind::Warn,
+                        message: String::from("No connection selected to edit."),
+                    };
+                }
+                TuiAction::None
+            }
+            KeyCode::Char('d' | 'D') if no_ctrl_alt => {
+                self.open_delete_confirm();
+                TuiAction::None
+            }
+            KeyCode::Delete => {
+                self.open_delete_confirm();
+                TuiAction::None
+            }
+            KeyCode::Char('p' | 'P') if no_ctrl_alt => {
+                let selected = self.selected_profile().cloned();
+                self.modal = ModalState::PairForm(PairFormState::for_profile(selected.as_ref()));
+                TuiAction::None
+            }
+            KeyCode::Char('t' | 'T') if no_ctrl_alt => {
+                let entries = self.known_hosts.entries();
+                self.modal = ModalState::TrustManager(TrustManagerState::from_entries(entries));
                 TuiAction::None
             }
             KeyCode::Char('r' | 'R') if no_ctrl_alt => {
@@ -465,6 +583,222 @@ impl TuiApp {
             self.selected_index = 0;
         } else if self.selected_index >= len {
             self.selected_index = len - 1;
+        }
+    }
+
+    fn open_delete_confirm(&mut self) {
+        if let Some(profile) = self.selected_profile().cloned() {
+            self.modal = ModalState::ConfirmDelete {
+                profile_id: profile.id,
+                friendly_name: profile.friendly_name,
+                host_address: profile.host_address,
+            };
+        } else {
+            self.status = StatusBanner {
+                kind: StatusKind::Warn,
+                message: String::from("No connection selected to delete."),
+            };
+        }
+    }
+
+    fn confirm_delete_profile(&mut self, profile_id: &str, friendly_name: &str) {
+        self.modal = ModalState::None;
+        match self.profile_store.remove(profile_id) {
+            Ok(_) => {
+                if let Err(err) = self.reload() {
+                    self.status = StatusBanner {
+                        kind: StatusKind::Error,
+                        message: format!(
+                            "Deleted connection '{friendly_name}', but reload failed: {err}"
+                        ),
+                    };
+                    return;
+                }
+                self.status = StatusBanner {
+                    kind: StatusKind::Ok,
+                    message: format!("Deleted connection '{friendly_name}'."),
+                };
+            }
+            Err(err) => {
+                self.status = StatusBanner {
+                    kind: StatusKind::Error,
+                    message: format!("Failed to delete connection '{friendly_name}': {err}"),
+                };
+            }
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) -> TuiAction {
+        match &mut self.modal {
+            ModalState::None => TuiAction::None,
+            ModalState::ProfileForm(form) => {
+                let event = form.handle_key(key);
+                match event {
+                    ProfileFormEvent::None => TuiAction::None,
+                    ProfileFormEvent::Cancel => {
+                        self.modal = ModalState::None;
+                        TuiAction::None
+                    }
+                    ProfileFormEvent::Submit(profile) => {
+                        let is_edit = form.is_edit;
+                        match self.profile_store.upsert(profile) {
+                            Ok(saved) => {
+                                self.modal = ModalState::None;
+                                if let Err(err) = self.reload() {
+                                    self.status = StatusBanner {
+                                        kind: StatusKind::Error,
+                                        message: format!(
+                                            "Saved connection '{}', but reload failed: {err}",
+                                            saved.friendly_name
+                                        ),
+                                    };
+                                    return TuiAction::None;
+                                }
+                                if let Some(new_idx) = self
+                                    .visible_profiles()
+                                    .iter()
+                                    .position(|candidate| candidate.id == saved.id)
+                                {
+                                    self.selected_index = new_idx;
+                                }
+                                self.status = StatusBanner {
+                                    kind: StatusKind::Ok,
+                                    message: if is_edit {
+                                        format!("Updated connection '{}'.", saved.friendly_name)
+                                    } else {
+                                        format!("Added connection '{}'.", saved.friendly_name)
+                                    },
+                                };
+                            }
+                            Err(err) => {
+                                form.error = Some(err.to_string());
+                            }
+                        }
+                        TuiAction::None
+                    }
+                }
+            }
+            ModalState::ConfirmDelete {
+                profile_id,
+                friendly_name,
+                ..
+            } => {
+                let no_ctrl_alt = !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = ModalState::None;
+                        TuiAction::None
+                    }
+                    KeyCode::Char('n' | 'N') if no_ctrl_alt => {
+                        self.modal = ModalState::None;
+                        TuiAction::None
+                    }
+                    KeyCode::Enter => {
+                        let id = profile_id.clone();
+                        let name = friendly_name.clone();
+                        self.confirm_delete_profile(&id, &name);
+                        TuiAction::None
+                    }
+                    KeyCode::Char('y' | 'Y') if no_ctrl_alt => {
+                        let id = profile_id.clone();
+                        let name = friendly_name.clone();
+                        self.confirm_delete_profile(&id, &name);
+                        TuiAction::None
+                    }
+                    _ => TuiAction::None,
+                }
+            }
+            ModalState::PairForm(form) => match form.handle_key(key) {
+                PairFormEvent::None => TuiAction::None,
+                PairFormEvent::Cancel => {
+                    self.modal = ModalState::None;
+                    TuiAction::None
+                }
+                PairFormEvent::Submit(submission) => TuiAction::PairHost(submission),
+            },
+            ModalState::TrustManager(state) => {
+                let event = state.handle_key(key);
+                match event {
+                    TrustManagerEvent::None => TuiAction::None,
+                    TrustManagerEvent::Close => {
+                        self.modal = ModalState::None;
+                        TuiAction::None
+                    }
+                    TrustManagerEvent::AddPin {
+                        canonical_label,
+                        host_key,
+                    } => {
+                        match self.known_hosts.pin(host_key, &canonical_label) {
+                            Ok(()) => {
+                                match TrustedKeys::load(self.config_dir.join(KNOWN_HOSTS_FILE_NAME))
+                                {
+                                    Ok(reloaded) => {
+                                        let entries = reloaded.entries();
+                                        self.known_hosts = reloaded;
+                                        state.refresh_entries(entries);
+                                        state.pin_target.clear();
+                                        state.pin_host_key_hex.clear();
+                                        state.error = None;
+                                        state.focus = TrustManagerFocus::List;
+                                        self.status = StatusBanner {
+                                            kind: StatusKind::Ok,
+                                            message: format!(
+                                                "Pinned host key for {canonical_label}."
+                                            ),
+                                        };
+                                    }
+                                    Err(err) => {
+                                        state.error = Some(format!(
+                                            "Pinned host key, but reload failed: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                state.error = Some(format!("Failed to pin host key: {err}"));
+                            }
+                        }
+                        TuiAction::None
+                    }
+                    TrustManagerEvent::RemoveSelected { label } => {
+                        match self.known_hosts.remove_label(&label) {
+                            Ok(true) => {
+                                match TrustedKeys::load(self.config_dir.join(KNOWN_HOSTS_FILE_NAME))
+                                {
+                                    Ok(reloaded) => {
+                                        let entries = reloaded.entries();
+                                        self.known_hosts = reloaded;
+                                        state.refresh_entries(entries);
+                                        state.error = None;
+                                        self.status = StatusBanner {
+                                            kind: StatusKind::Ok,
+                                            message: format!(
+                                                "Removed pinned host key for {label}."
+                                            ),
+                                        };
+                                    }
+                                    Err(err) => {
+                                        state.error = Some(format!(
+                                            "Removed host key, but reload failed: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                state.error =
+                                    Some(format!("Pinned host key for '{label}' was not found."));
+                            }
+                            Err(err) => {
+                                state.error =
+                                    Some(format!("Failed to remove pinned host key: {err}"));
+                            }
+                        }
+                        TuiAction::None
+                    }
+                }
+            }
         }
     }
 }
@@ -645,5 +979,234 @@ mod tests {
         assert_eq!(app.status().kind, StatusKind::Error);
         assert!(app.status().message.contains("Charlie Host"));
         assert!(app.status().message.contains("host key not pinned"));
+    }
+
+    fn type_text(app: &mut TuiApp, text: &str) {
+        for ch in text.chars() {
+            assert_eq!(app.handle_key(press(KeyCode::Char(ch))), TuiAction::None);
+        }
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn test_profile_form_create_edit_delete_and_validation() {
+        let dir = tempdir().expect("create temp config dir");
+        let store = ProfileStore::in_config_dir(dir.path());
+        let mut app = TuiApp::load(dir.path().to_path_buf()).expect("load TuiApp");
+
+        // Open create form via 'n'.
+        assert_eq!(app.handle_key(press(KeyCode::Char('n'))), TuiAction::None);
+        assert!(matches!(app.modal(), ModalState::ProfileForm(f) if !f.is_edit));
+
+        // Submit with empty name -> stays open with inline validation error.
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), TuiAction::None);
+        match app.modal() {
+            ModalState::ProfileForm(form) => {
+                assert!(form.error.is_some(), "expected inline validation error");
+            }
+            other => panic!("expected ProfileForm to stay open, got {other:?}"),
+        }
+
+        // Fill FriendlyName, HostAddress, GroupName, VpnBinding, and toggle AutoReconnect.
+        type_text(&mut app, "Office Workstation");
+        app.handle_key(press(KeyCode::Tab));
+        type_text(&mut app, "192.0.2.10:4433");
+        app.handle_key(press(KeyCode::Tab));
+        type_text(&mut app, "Work");
+        app.handle_key(press(KeyCode::Tab));
+        type_text(&mut app, "wg0");
+        app.handle_key(press(KeyCode::Tab));
+        // AutoReconnect defaults to true; Space toggles it to false.
+        app.handle_key(press(KeyCode::Char(' ')));
+
+        // Submit -> modal closes and profile persists in ProfileStore.
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), TuiAction::None);
+        assert_eq!(app.modal(), &ModalState::None);
+        assert_eq!(app.status().kind, StatusKind::Ok);
+
+        let saved = store.list().expect("list persisted profiles");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].friendly_name, "Office Workstation");
+        assert_eq!(saved[0].host_address, "192.0.2.10:4433");
+        assert_eq!(saved[0].group_name, "Work");
+        assert_eq!(saved[0].vpn_binding.as_deref(), Some("wg0"));
+        assert!(!saved[0].auto_reconnect);
+        let original_id = saved[0].id.clone();
+
+        // Open edit ('e') and rename -> persists in-place without duplicate.
+        assert_eq!(app.handle_key(press(KeyCode::Char('e'))), TuiAction::None);
+        assert!(matches!(app.modal(), ModalState::ProfileForm(f) if f.is_edit));
+        app.handle_key(ctrl('u'));
+        type_text(&mut app, "Office Primary");
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), TuiAction::None);
+        assert_eq!(app.modal(), &ModalState::None);
+
+        let after_edit = store.list().expect("list after edit");
+        assert_eq!(after_edit.len(), 1);
+        assert_eq!(after_edit[0].id, original_id);
+        assert_eq!(after_edit[0].friendly_name, "Office Primary");
+
+        // Attempt creating a second profile with duplicate friendly name -> rejected inline
+        // without losing entered form state.
+        assert_eq!(app.handle_key(press(KeyCode::Char('n'))), TuiAction::None);
+        type_text(&mut app, "office primary");
+        app.handle_key(press(KeyCode::Tab));
+        type_text(&mut app, "192.0.2.20:4433");
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), TuiAction::None);
+        match app.modal() {
+            ModalState::ProfileForm(form) => {
+                assert!(
+                    form.error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains("duplicate"),
+                    "expected duplicate error, got {:?}",
+                    form.error
+                );
+                assert_eq!(form.friendly_name, "office primary");
+                assert_eq!(form.host_address, "192.0.2.20:4433");
+            }
+            other => panic!("expected ProfileForm to stay open on duplicate, got {other:?}"),
+        }
+
+        // Cancel duplicate modal via Esc.
+        assert_eq!(app.handle_key(press(KeyCode::Esc)), TuiAction::None);
+        assert_eq!(app.modal(), &ModalState::None);
+
+        // Delete ('d' -> 'Enter') -> removed from ProfileStore and selection clamped.
+        assert_eq!(app.handle_key(press(KeyCode::Char('d'))), TuiAction::None);
+        assert!(matches!(app.modal(), ModalState::ConfirmDelete { .. }));
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), TuiAction::None);
+        assert_eq!(app.modal(), &ModalState::None);
+        assert_eq!(app.total_profile_count(), 0);
+        assert_eq!(app.selected_index(), 0);
+        assert!(store.list().expect("list after delete").is_empty());
+    }
+
+    #[test]
+    fn test_pair_form_validation_secret_redaction_and_apply_pair_result() {
+        let dir = tempdir().expect("create temp config dir");
+        let store = ProfileStore::in_config_dir(dir.path());
+        store
+            .upsert(make_profile("p1", "Lab Host", "Lab", "192.0.2.42:4433"))
+            .expect("upsert profile");
+
+        let mut app = TuiApp::load(dir.path().to_path_buf()).expect("load TuiApp");
+
+        // Open pair form ('p') -> pre-filled from selected profile.
+        assert_eq!(app.handle_key(press(KeyCode::Char('p'))), TuiAction::None);
+        match app.modal() {
+            ModalState::PairForm(form) => {
+                assert_eq!(form.target, "192.0.2.42:4433");
+                assert_eq!(form.pairing_port, "4434");
+                assert_eq!(form.label, "perigee-tui");
+            }
+            other => panic!("expected PairForm, got {other:?}"),
+        }
+
+        // Navigate to HostKeyHex and enter an invalid hex key -> submit shows inline error.
+        app.handle_key(press(KeyCode::Tab)); // PairingPort
+        app.handle_key(press(KeyCode::Tab)); // HostKeyHex
+        type_text(&mut app, "not-valid-hex");
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), TuiAction::None);
+        match app.modal() {
+            ModalState::PairForm(form) => {
+                assert!(form.error.is_some(), "expected invalid host key error");
+            }
+            other => panic!("expected PairForm to stay open, got {other:?}"),
+        }
+
+        // Fix HostKeyHex to valid 64-char hex, fill Secret and Label.
+        let expected_key = [0xABu8; NODE_KEY_LEN];
+        let valid_hex = perigee_net::node_key_to_hex(&expected_key);
+        app.handle_key(ctrl('u'));
+        type_text(&mut app, &valid_hex);
+
+        app.handle_key(press(KeyCode::Tab)); // Secret
+        let raw_secret = "test-one-time-secret";
+        type_text(&mut app, raw_secret);
+
+        // Verify masked() renders '*' characters only and Debug never reveals the secret.
+        match app.modal() {
+            ModalState::PairForm(form) => {
+                let masked = form.secret_masked();
+                assert_eq!(masked.len(), raw_secret.len());
+                assert!(masked.chars().all(|c| c == '*'));
+                assert!(!format!("{form:?}").contains(raw_secret));
+            }
+            other => panic!("expected PairForm, got {other:?}"),
+        }
+
+        app.handle_key(press(KeyCode::Tab)); // Label
+        app.handle_key(ctrl('u'));
+        type_text(&mut app, "laptop");
+
+        // Submit -> emits TuiAction::PairHost(submission).
+        let submission = match app.handle_key(press(KeyCode::Enter)) {
+            TuiAction::PairHost(sub) => sub,
+            other => panic!("expected TuiAction::PairHost, got {other:?}"),
+        };
+        assert_eq!(submission.target, "192.0.2.42:4433");
+        assert_eq!(submission.pairing_port, 4434);
+        assert_eq!(submission.host_key, expected_key);
+        assert_eq!(submission.label, "laptop");
+        assert_eq!(submission.secret.as_str(), raw_secret);
+        assert_eq!(submission.secret.masked(), "*".repeat(raw_secret.len()));
+        assert!(!format!("{submission:?}").contains(raw_secret));
+
+        // Applying Ok(()) pins key in known_hosts, closes modal, and sets StatusKind::Ok.
+        app.apply_pair_result(&submission.target, submission.host_key, Ok(()));
+        assert_eq!(app.modal(), &ModalState::None);
+        assert_eq!(app.status().kind, StatusKind::Ok);
+        let pinned = app
+            .pinned_key_for_host("192.0.2.42:4433")
+            .expect("host key should be pinned");
+        assert_eq!(pinned.key, expected_key);
+        assert_eq!(pinned.label, "192.0.2.42:4433");
+    }
+
+    #[test]
+    fn test_trust_manager_pin_and_remove_known_host() {
+        let dir = tempdir().expect("create temp config dir");
+        let mut app = TuiApp::load(dir.path().to_path_buf()).expect("load TuiApp");
+
+        // Open trust manager ('t').
+        assert_eq!(app.handle_key(press(KeyCode::Char('t'))), TuiAction::None);
+        assert!(matches!(app.modal(), ModalState::TrustManager(_)));
+        assert!(app.known_hosts_entries().is_empty());
+
+        // Tab to PinTarget, type "host.example.com", Tab to PinHostKeyHex, type valid 64-hex key.
+        let key_bytes = [0x42u8; NODE_KEY_LEN];
+        let key_hex = perigee_net::node_key_to_hex(&key_bytes);
+        app.handle_key(press(KeyCode::Tab));
+        type_text(&mut app, "host.example.com");
+        app.handle_key(press(KeyCode::Tab));
+        type_text(&mut app, &key_hex);
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), TuiAction::None);
+
+        // Persisted to known_hosts as "host.example.com:4433" and visible in known_hosts_entries().
+        let entries = app.known_hosts_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "host.example.com:4433");
+        assert_eq!(entries[0].key, key_bytes);
+        assert_eq!(
+            app.pinned_key_for_host("host.example.com")
+                .expect("pinned key")
+                .key,
+            key_bytes
+        );
+
+        // Focus returned to List; press Delete to remove selected pin.
+        assert_eq!(app.handle_key(press(KeyCode::Delete)), TuiAction::None);
+        assert!(app.known_hosts_entries().is_empty());
+        assert!(app.pinned_key_for_host("host.example.com").is_none());
+
+        // Close trust manager via Esc.
+        assert_eq!(app.handle_key(press(KeyCode::Esc)), TuiAction::None);
+        assert_eq!(app.modal(), &ModalState::None);
     }
 }

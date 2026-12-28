@@ -5,9 +5,14 @@
 //! saved [`perigee_common::ConnectionProfile`] entries using strictly standard (non-Vim) bindings.
 
 pub mod app;
+pub mod forms;
 pub mod terminal;
 
 pub use app::{FocusArea, SessionOutcome, StatusBanner, StatusKind, TuiAction, TuiApp};
+pub use forms::{
+    ModalState, PairFormField, PairFormState, PairSubmission, ProfileFormField, ProfileFormState,
+    TrustManagerFocus, TrustManagerState, ZeroizingSecret,
+};
 pub use terminal::{CrosstermLifecycle, TerminalLifecycle, TerminalModeGuard};
 
 /// Phosphor Black / CRT Amber palette and semantic style helpers.
