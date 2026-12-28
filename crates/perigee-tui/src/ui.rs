@@ -99,28 +99,35 @@ fn render_search(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let fav_suffix = if app.favorites_only() { " [FAV]" } else { "" };
     let title = format!(" Search [/] ({visible_count}/{total_count}){fav_suffix} ");
 
-    let content = if app.search_query().is_empty() && !is_focused {
-        Line::from(Span::styled(
-            "Type / or Tab to filter by name, host, or group...",
-            theme::style_muted(),
-        ))
-    } else if is_focused {
-        Line::from(vec![
-            Span::styled("> ", theme::style_title()),
-            Span::styled(app.search_query(), theme::style_base()),
-            Span::styled("_", theme::style_title()),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled("> ", theme::style_muted()),
-            Span::styled(app.search_query(), theme::style_base()),
-        ])
-    };
-
     let block = Block::bordered()
         .title(Span::styled(title, theme::style_title()))
         .border_style(border_style)
         .style(theme::style_base());
+    let inner_width = usize::from(block.inner(area).width);
+
+    let content = if app.search_query().is_empty() && !is_focused {
+        let placeholder = window_single_line(
+            "Type / or Tab to filter by name, host, or group...",
+            inner_width,
+            false,
+        );
+        Line::from(Span::styled(placeholder, theme::style_muted()))
+    } else if is_focused {
+        let avail_cols = inner_width.saturating_sub(3);
+        let windowed = window_single_line(app.search_query(), avail_cols, true);
+        Line::from(vec![
+            Span::styled("> ", theme::style_title()),
+            Span::styled(windowed, theme::style_base()),
+            Span::styled("_", theme::style_title()),
+        ])
+    } else {
+        let avail_cols = inner_width.saturating_sub(2);
+        let windowed = window_single_line(app.search_query(), avail_cols, false);
+        Line::from(vec![
+            Span::styled("> ", theme::style_muted()),
+            Span::styled(windowed, theme::style_base()),
+        ])
+    };
 
     frame.render_widget(Paragraph::new(content).block(block), area);
 }
@@ -208,6 +215,9 @@ fn render_details_wide(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .title(Span::styled(" Connection Details ", theme::style_title()))
         .border_style(theme::style_border_inactive())
         .style(theme::style_base());
+    let inner = block.inner(area);
+    let inner_width = usize::from(inner.width);
+    let compact = inner.height <= 8;
 
     let mut lines: Vec<Line<'_>> = Vec::new();
     if let Some(profile) = app.selected_profile() {
@@ -217,6 +227,75 @@ fn render_details_wide(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ""
         };
         let pinned = app.pinned_key_for_host(&profile.host_address);
+        let reconnect_badge = if profile.auto_reconnect {
+            "[ON]"
+        } else {
+            "[OFF]"
+        };
+        let vpn_text = profile.vpn_binding.as_deref().unwrap_or("Default route");
+
+        if compact {
+            let name_budget = inner_width.saturating_sub(6 + fav_suffix.chars().count());
+            let clamped_name = window_single_line(&profile.friendly_name, name_budget, false);
+            lines.push(Line::from(vec![
+                Span::styled("Name: ", theme::style_muted()),
+                Span::styled(format!("{clamped_name}{fav_suffix}"), theme::style_title()),
+            ]));
+
+            let clamped_host =
+                window_single_line(&profile.host_address, inner_width.saturating_sub(6), false);
+            lines.push(Line::from(vec![
+                Span::styled("Host: ", theme::style_muted()),
+                Span::styled(clamped_host, theme::style_base()),
+            ]));
+
+            let clamped_group =
+                window_single_line(&profile.group_name, inner_width.saturating_sub(7), false);
+            lines.push(Line::from(vec![
+                Span::styled("Group: ", theme::style_muted()),
+                Span::styled(clamped_group, theme::style_base()),
+            ]));
+
+            let (trust_badge, trust_detail, trust_style) = match pinned {
+                Some(entry) => {
+                    let key_short = short_hex(&node_key_to_hex(&entry.key), 16);
+                    let detail_budget = inner_width.saturating_sub(7 + "[PINNED]".len());
+                    let detail = window_single_line(&format!(" {key_short}"), detail_budget, false);
+                    ("[PINNED]", detail, theme::style_status(StatusKind::Ok))
+                }
+                None => {
+                    let detail_budget = inner_width.saturating_sub(7 + "[UNPINNED]".len());
+                    let detail = window_single_line(" P:pair / T:pin", detail_budget, false);
+                    ("[UNPINNED]", detail, theme::style_status(StatusKind::Warn))
+                }
+            };
+            lines.push(Line::from(vec![
+                Span::styled("Trust: ", theme::style_muted()),
+                Span::styled(trust_badge, trust_style),
+                Span::styled(trust_detail, theme::style_base()),
+            ]));
+
+            let vpn_budget = inner_width.saturating_sub(16 + reconnect_badge.len() + 7);
+            let clamped_vpn = window_single_line(vpn_text, vpn_budget, false);
+            lines.push(Line::from(vec![
+                Span::styled("Auto-Reconnect: ", theme::style_muted()),
+                Span::styled(reconnect_badge, theme::style_title()),
+                Span::styled("  VPN: ", theme::style_muted()),
+                Span::styled(clamped_vpn, theme::style_base()),
+            ]));
+
+            let local_key = short_hex(app.local_node_key_hex(), 16);
+            let clamped_local_key =
+                window_single_line(&local_key, inner_width.saturating_sub(16), false);
+            lines.push(Line::from(vec![
+                Span::styled("Local Node Key: ", theme::style_muted()),
+                Span::styled(clamped_local_key, theme::style_base()),
+            ]));
+
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+            return;
+        }
+
         let (trust_badge, trust_detail, trust_style) = match pinned {
             Some(entry) => (
                 "[PINNED]",
@@ -229,12 +308,6 @@ fn render_details_wide(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 theme::style_status(StatusKind::Warn),
             ),
         };
-        let reconnect_badge = if profile.auto_reconnect {
-            "[ON]"
-        } else {
-            "[OFF]"
-        };
-        let vpn_text = profile.vpn_binding.as_deref().unwrap_or("Default route");
 
         lines.push(Line::from(vec![
             Span::styled("Name: ", theme::style_muted()),
@@ -268,20 +341,32 @@ fn render_details_wide(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             "No connection selected.",
             theme::style_muted(),
         )));
-        lines.push(Line::from(""));
+        if !compact {
+            lines.push(Line::from(""));
+        }
     }
 
-    lines.push(Line::from(vec![
-        Span::styled("Local Node Key: ", theme::style_muted()),
-        Span::styled(app.local_node_key_hex(), theme::style_base()),
-    ]));
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    if compact {
+        let local_key = short_hex(app.local_node_key_hex(), 16);
+        let clamped_local_key =
+            window_single_line(&local_key, inner_width.saturating_sub(16), false);
+        lines.push(Line::from(vec![
+            Span::styled("Local Node Key: ", theme::style_muted()),
+            Span::styled(clamped_local_key, theme::style_base()),
+        ]));
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("Local Node Key: ", theme::style_muted()),
+            Span::styled(app.local_node_key_hex(), theme::style_base()),
+        ]));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+    }
 }
 
 fn render_details_narrow(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -289,6 +374,8 @@ fn render_details_narrow(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .title(Span::styled(" Selected Details ", theme::style_title()))
         .border_style(theme::style_border_inactive())
         .style(theme::style_base());
+    let inner = block.inner(area);
+    let inner_width = usize::from(inner.width);
 
     let lines = if let Some(profile) = app.selected_profile() {
         let trust_badge = if app.pinned_key_for_host(&profile.host_address).is_some() {
@@ -312,32 +399,65 @@ fn render_details_narrow(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ""
         };
 
-        vec![
-            Line::from(vec![
-                Span::styled(trust_badge, trust_style),
-                Span::styled(" Auto:", theme::style_muted()),
-                Span::styled(reconnect_badge, theme::style_title()),
-                Span::styled(format!(" Grp:{}", profile.group_name), theme::style_muted()),
-            ]),
-            Line::from(vec![
-                Span::styled(fav_badge, theme::style_title()),
-                Span::styled(profile.friendly_name.as_str(), theme::style_base()),
-                Span::styled(format!(" ({})", profile.host_address), theme::style_muted()),
-            ]),
-            Line::from(vec![
-                Span::styled("Key: ", theme::style_muted()),
-                Span::styled(short_hex(app.local_node_key_hex(), 16), theme::style_base()),
-            ]),
-        ]
+        let fav_cols = fav_badge.chars().count();
+        let (clamped_name, clamped_host_suffix) = clamp_name_and_host(
+            &profile.friendly_name,
+            &profile.host_address,
+            inner_width.saturating_sub(fav_cols),
+        );
+        let name_host_line = Line::from(vec![
+            Span::styled(fav_badge, theme::style_title()),
+            Span::styled(clamped_name, theme::style_base()),
+            Span::styled(clamped_host_suffix, theme::style_muted()),
+        ]);
+
+        if inner.height <= 2 {
+            let prefix_cols = trust_badge.len() + 6 + reconnect_badge.len() + 5;
+            let key_short = short_hex(app.local_node_key_hex(), 12);
+            let clamped_key =
+                window_single_line(&key_short, inner_width.saturating_sub(prefix_cols), false);
+            vec![
+                Line::from(vec![
+                    Span::styled(trust_badge, trust_style),
+                    Span::styled(" Auto:", theme::style_muted()),
+                    Span::styled(reconnect_badge, theme::style_title()),
+                    Span::styled(" Key:", theme::style_muted()),
+                    Span::styled(clamped_key, theme::style_base()),
+                ]),
+                name_host_line,
+            ]
+        } else {
+            let grp_prefix_cols = trust_badge.len() + 6 + reconnect_badge.len() + 5;
+            let clamped_group = window_single_line(
+                &profile.group_name,
+                inner_width.saturating_sub(grp_prefix_cols),
+                false,
+            );
+            let key_short = short_hex(app.local_node_key_hex(), 16);
+            let clamped_key = window_single_line(&key_short, inner_width.saturating_sub(5), false);
+            vec![
+                Line::from(vec![
+                    Span::styled(trust_badge, trust_style),
+                    Span::styled(" Auto:", theme::style_muted()),
+                    Span::styled(reconnect_badge, theme::style_title()),
+                    Span::styled(format!(" Grp:{clamped_group}"), theme::style_muted()),
+                ]),
+                name_host_line,
+                Line::from(vec![
+                    Span::styled("Key: ", theme::style_muted()),
+                    Span::styled(clamped_key, theme::style_base()),
+                ]),
+            ]
+        }
     } else {
+        let no_sel = window_single_line("No connection selected.", inner_width, false);
+        let key_short = short_hex(app.local_node_key_hex(), 16);
+        let clamped_key = window_single_line(&key_short, inner_width.saturating_sub(11), false);
         vec![
-            Line::from(Span::styled(
-                "No connection selected.",
-                theme::style_muted(),
-            )),
+            Line::from(Span::styled(no_sel, theme::style_muted())),
             Line::from(vec![
                 Span::styled("Local Key: ", theme::style_muted()),
-                Span::styled(short_hex(app.local_node_key_hex(), 16), theme::style_base()),
+                Span::styled(clamped_key, theme::style_base()),
             ]),
         ]
     };
@@ -395,6 +515,9 @@ fn render_profile_form_modal(frame: &mut Frame<'_>, area: Rect, form: &ProfileFo
         .title(Span::styled(title, theme::style_title()))
         .border_style(theme::style_border_active())
         .style(theme::style_base());
+    let inner = block.inner(modal_area);
+    let inner_width = usize::from(inner.width);
+    let inner_height = usize::from(inner.height);
 
     let auto_value = if form.auto_reconnect { "[ON]" } else { "[OFF]" };
     let mut lines = vec![
@@ -402,42 +525,50 @@ fn render_profile_form_modal(frame: &mut Frame<'_>, area: Rect, form: &ProfileFo
             "Friendly Name",
             &form.friendly_name,
             form.active_field == ProfileFormField::FriendlyName,
+            inner_width,
         ),
         form_field_line(
             "Host Address",
             &form.host_address,
             form.active_field == ProfileFormField::HostAddress,
+            inner_width,
         ),
         form_field_line(
             "Group",
             &form.group_name,
             form.active_field == ProfileFormField::GroupName,
+            inner_width,
         ),
         form_field_line(
             "VPN Binding",
             &form.vpn_binding,
             form.active_field == ProfileFormField::VpnBinding,
+            inner_width,
         ),
         form_field_line(
             "Auto-Reconnect",
             auto_value,
             form.active_field == ProfileFormField::AutoReconnect,
+            inner_width,
         ),
     ];
 
+    let hint = "Tab/Up/Down: Field | Space: Toggle | Enter: Save | Esc: Cancel";
+    let hint_rows = hint.chars().count().div_ceil(inner_width.max(1));
+
     if let Some(ref err) = form.error {
-        lines.push(Line::from(""));
+        let err_rows = inner_height.saturating_sub(lines.len() + hint_rows).max(1);
+        let err_budget = err_rows.saturating_mul(inner_width).saturating_sub(6);
+        let err_text = window_single_line(err, err_budget, false);
         lines.push(Line::from(Span::styled(
-            format!("[ERR] {err}"),
+            format!("[ERR] {err_text}"),
             theme::style_status(StatusKind::Error),
         )));
+    } else if lines.len() + 1 + hint_rows <= inner_height {
+        lines.push(Line::from(""));
     }
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Tab/Up/Down: Field | Space: Toggle | Enter: Save | Esc: Cancel",
-        theme::style_muted(),
-    )));
+    lines.push(Line::from(Span::styled(hint, theme::style_muted())));
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -497,6 +628,9 @@ fn render_pair_form_modal(frame: &mut Frame<'_>, area: Rect, form: &PairFormStat
         .title(Span::styled(" Pair With Host (SSH) ", theme::style_title()))
         .border_style(theme::style_border_active())
         .style(theme::style_base());
+    let inner = block.inner(modal_area);
+    let inner_width = usize::from(inner.width);
+    let inner_height = usize::from(inner.height);
 
     let masked_secret = form.secret_masked();
     let mut lines = vec![
@@ -504,42 +638,50 @@ fn render_pair_form_modal(frame: &mut Frame<'_>, area: Rect, form: &PairFormStat
             "Target",
             &form.target,
             form.active_field == PairFormField::Target,
+            inner_width,
         ),
         form_field_line(
             "Pairing Port",
             &form.pairing_port,
             form.active_field == PairFormField::PairingPort,
+            inner_width,
         ),
         form_field_line(
             "Host Key Hex",
             &form.host_key_hex,
             form.active_field == PairFormField::HostKeyHex,
+            inner_width,
         ),
         form_field_line(
             "Pairing Secret",
             &masked_secret,
             form.active_field == PairFormField::Secret,
+            inner_width,
         ),
         form_field_line(
             "Client Label",
             &form.label,
             form.active_field == PairFormField::Label,
+            inner_width,
         ),
     ];
 
+    let hint = "Tab/Up/Down: Field | Enter: Pair | Esc: Cancel";
+    let hint_rows = hint.chars().count().div_ceil(inner_width.max(1));
+
     if let Some(ref err) = form.error {
-        lines.push(Line::from(""));
+        let err_rows = inner_height.saturating_sub(lines.len() + hint_rows).max(1);
+        let err_budget = err_rows.saturating_mul(inner_width).saturating_sub(6);
+        let err_text = window_single_line(err, err_budget, false);
         lines.push(Line::from(Span::styled(
-            format!("[ERR] {err}"),
+            format!("[ERR] {err_text}"),
             theme::style_status(StatusKind::Error),
         )));
+    } else if lines.len() + 1 + hint_rows <= inner_height {
+        lines.push(Line::from(""));
     }
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Tab/Up/Down: Field | Enter: Pair | Esc: Cancel",
-        theme::style_muted(),
-    )));
+    lines.push(Line::from(Span::styled(hint, theme::style_muted())));
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -592,12 +734,17 @@ fn render_trust_manager_modal(frame: &mut Frame<'_>, area: Rect, state: &TrustMa
             sections[0],
         );
     } else {
+        let list_inner_width = usize::from(sections[0].width.saturating_sub(2));
         let items: Vec<ListItem<'_>> = state
             .entries
             .iter()
             .map(|entry| {
                 let key_hex = node_key_to_hex(&entry.key);
-                let display_key = if sections[0].width >= 72 {
+                let full_len = "> [PINNED] ".chars().count()
+                    + entry.label.chars().count()
+                    + 2
+                    + key_hex.chars().count();
+                let display_key = if full_len <= list_inner_width {
                     key_hex
                 } else {
                     short_hex(&key_hex, 16)
@@ -631,22 +778,30 @@ fn render_trust_manager_modal(frame: &mut Frame<'_>, area: Rect, state: &TrustMa
         .title(Span::styled(" Pin Host Key ", theme::style_title()))
         .border_style(pin_border)
         .style(theme::style_base());
+    let pin_inner = pin_block.inner(sections[1]);
+    let pin_inner_width = usize::from(pin_inner.width);
+    let pin_inner_height = usize::from(pin_inner.height);
 
     let mut pin_lines = vec![
         form_field_line(
             "Target",
             &state.pin_target,
             state.focus == TrustManagerFocus::PinTarget,
+            pin_inner_width,
         ),
         form_field_line(
             "Host Key",
             &state.pin_host_key_hex,
             state.focus == TrustManagerFocus::PinHostKeyHex,
+            pin_inner_width,
         ),
     ];
     if let Some(ref err) = state.error {
+        let err_rows = pin_inner_height.saturating_sub(2).max(1);
+        let err_budget = err_rows.saturating_mul(pin_inner_width).saturating_sub(6);
+        let err_text = window_single_line(err, err_budget, false);
         pin_lines.push(Line::from(Span::styled(
-            format!("[ERR] {err}"),
+            format!("[ERR] {err_text}"),
             theme::style_status(StatusKind::Error),
         )));
     } else {
@@ -664,19 +819,79 @@ fn render_trust_manager_modal(frame: &mut Frame<'_>, area: Rect, state: &TrustMa
     );
 }
 
-fn form_field_line<'a>(label: &'a str, value: &'a str, active: bool) -> Line<'a> {
+fn form_field_line(label: &str, value: &str, active: bool, inner_width: usize) -> Line<'static> {
     if active {
+        let prefix = format!("> {label}: ");
+        let avail_cols = inner_width.saturating_sub(prefix.chars().count() + 1);
+        let display_value = window_single_line(value, avail_cols, true);
         Line::from(vec![
-            Span::styled(format!("> {label}: "), theme::style_selection()),
-            Span::styled(value, theme::style_selection().add_modifier(Modifier::BOLD)),
+            Span::styled(prefix, theme::style_selection()),
+            Span::styled(
+                display_value,
+                theme::style_selection().add_modifier(Modifier::BOLD),
+            ),
             Span::styled("_", theme::style_title()),
         ])
     } else {
+        let prefix = format!("  {label}: ");
+        let avail_cols = inner_width.saturating_sub(prefix.chars().count());
+        let display_value = window_single_line(value, avail_cols, false);
         Line::from(vec![
-            Span::styled(format!("  {label}: "), theme::style_muted()),
-            Span::styled(value, theme::style_base()),
+            Span::styled(prefix, theme::style_muted()),
+            Span::styled(display_value, theme::style_base()),
         ])
     }
+}
+
+/// Windows or truncates a single-line string on UTF-8 `char` boundaries to fit within `avail_cols`.
+fn window_single_line(value: &str, avail_cols: usize, active: bool) -> String {
+    let char_count = value.chars().count();
+    if char_count <= avail_cols {
+        return value.to_string();
+    }
+    if active {
+        if avail_cols > 2 {
+            let keep = avail_cols - 2;
+            let suffix: String = value.chars().skip(char_count - keep).collect();
+            format!("..{suffix}")
+        } else {
+            value.chars().skip(char_count - avail_cols).collect()
+        }
+    } else if avail_cols > 2 {
+        let keep = avail_cols - 2;
+        let prefix: String = value.chars().take(keep).collect();
+        format!("{prefix}..")
+    } else {
+        value.chars().take(avail_cols).collect()
+    }
+}
+
+/// Clamps `name` and `" (" + host + ")"` so their combined character length fits within `avail_cols`.
+fn clamp_name_and_host(name: &str, host: &str, avail_cols: usize) -> (String, String) {
+    let name_len = name.chars().count();
+    let host_len = host.chars().count();
+    if name_len + 3 + host_len <= avail_cols {
+        return (name.to_string(), format!(" ({host})"));
+    }
+    if avail_cols < 10 {
+        let combined = format!("{name} ({host})");
+        return (
+            window_single_line(&combined, avail_cols, false),
+            String::new(),
+        );
+    }
+    let content_budget = avail_cols - 3;
+    let half = content_budget / 2;
+    let (name_budget, host_budget) = if host_len <= half {
+        (content_budget - host_len, host_len)
+    } else if name_len <= half {
+        (name_len, content_budget - name_len)
+    } else {
+        (half, content_budget - half)
+    };
+    let clamped_name = window_single_line(name, name_budget, false);
+    let clamped_host = window_single_line(host, host_budget, false);
+    (clamped_name, format!(" ({clamped_host})"))
 }
 
 fn status_badge(kind: StatusKind) -> &'static str {
@@ -727,15 +942,38 @@ mod tests {
     }
 
     fn buffer_to_text(terminal: &Terminal<TestBackend>) -> String {
+        buffer_rect_to_text(terminal, terminal.backend().buffer().area)
+    }
+
+    fn buffer_rect_to_text(terminal: &Terminal<TestBackend>, rect: Rect) -> String {
         let buf = terminal.backend().buffer();
         let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
+        for y in rect.y..rect.y.saturating_add(rect.height).min(buf.area.height) {
+            for x in rect.x..rect.x.saturating_add(rect.width).min(buf.area.width) {
                 out.push_str(buf[(x, y)].symbol());
             }
             out.push('\n');
         }
         out
+    }
+
+    fn details_pane_rect(width: u16, height: u16) -> Rect {
+        let area = Rect::new(0, 0, width, height);
+        let root = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(3),
+        ])
+        .split(area);
+        if width >= WIDE_LAYOUT_BREAKPOINT {
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .split(root[2])[1]
+        } else {
+            let details_height = if root[2].height >= 10 { 5 } else { 4 };
+            Layout::vertical([Constraint::Min(5), Constraint::Length(details_height)])
+                .split(root[2])[1]
+        }
     }
 
     #[test]
@@ -872,5 +1110,231 @@ mod tests {
                 "pinned badge missing at {width}x{height}:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn test_ui_narrow_and_wide_minimum_viewports_show_all_detail_fields() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = ProfileStore::in_config_dir(tmp.path());
+
+        let long_name = "Workstation-Alpha-".to_string() + &"W".repeat(64);
+        let long_host = "very-long-workstation-name.subdomain.example.com:4433";
+        let profile = ConnectionProfile {
+            friendly_name: long_name,
+            host_address: long_host.to_string(),
+            group_name: String::from("Engineering"),
+            auto_reconnect: true,
+            ..Default::default()
+        };
+        let saved = store.upsert(profile).expect("save profile");
+        store.set_favorite(&saved.id, true).expect("set favorite");
+
+        let mut app = TuiApp::load(tmp.path().to_path_buf()).expect("load app");
+
+        for pinned in [false, true] {
+            let expected_trust = if pinned { "[PINNED]" } else { "[UNPINNED]" };
+            if pinned {
+                TrustedKeys::load(tmp.path().join(KNOWN_HOSTS_FILE_NAME))
+                    .expect("load known_hosts")
+                    .pin([0xAB; 32], long_host)
+                    .expect("pin host key");
+                app.reload().expect("reload after pin");
+            }
+
+            // Narrow minimum viewport (60x18): assert inside Selected Details pane rows only.
+            let mut narrow =
+                Terminal::new(TestBackend::new(MIN_TUI_WIDTH, MIN_TUI_HEIGHT)).expect("terminal");
+            narrow
+                .draw(|frame| render(frame, &app))
+                .expect("render narrow");
+            let narrow_details =
+                buffer_rect_to_text(&narrow, details_pane_rect(MIN_TUI_WIDTH, MIN_TUI_HEIGHT));
+            assert!(
+                narrow_details.contains("Selected Details"),
+                "Selected Details title missing:\n{narrow_details}"
+            );
+            assert!(
+                narrow_details.contains(expected_trust),
+                "{expected_trust} missing in narrow Selected Details:\n{narrow_details}"
+            );
+            assert!(
+                narrow_details.contains("Auto:"),
+                "Auto: missing in narrow Selected Details:\n{narrow_details}"
+            );
+            assert!(
+                narrow_details.contains("Key:"),
+                "Key: missing in narrow Selected Details:\n{narrow_details}"
+            );
+            assert!(
+                narrow_details.contains("[★]"),
+                "[★] missing in narrow Selected Details:\n{narrow_details}"
+            );
+
+            // Wide minimum (84x18) and large (120x36) viewports: assert inside Connection Details pane.
+            for (width, height) in [(WIDE_LAYOUT_BREAKPOINT, MIN_TUI_HEIGHT), (120, 36)] {
+                let mut wide = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+                wide.draw(|frame| render(frame, &app)).expect("render wide");
+                let wide_details = buffer_rect_to_text(&wide, details_pane_rect(width, height));
+                for required in [
+                    "Connection Details",
+                    "Name:",
+                    "Host:",
+                    "Group:",
+                    "Trust:",
+                    expected_trust,
+                    "Auto-Reconnect:",
+                    "VPN:",
+                    "Local Node Key:",
+                    "[★]",
+                ] {
+                    assert!(
+                        wide_details.contains(required),
+                        "'{required}' missing in Connection Details at {width}x{height} (pinned={pinned}):\n{wide_details}"
+                    );
+                }
+                if pinned && height > 18 {
+                    let full_key = node_key_to_hex(&[0xAB; 32]);
+                    assert!(
+                        wide_details.contains(&full_key[..32]),
+                        "full pinned key prefix missing at {width}x{height}:\n{wide_details}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_ui_windows_long_search_and_64_hex_modal_inputs_without_clipping_errors() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = ProfileStore::in_config_dir(tmp.path());
+
+        let host = "workstation.example.com:4433";
+        let profile = ConnectionProfile {
+            friendly_name: String::from("Alpha"),
+            host_address: host.to_string(),
+            group_name: String::from("Core"),
+            auto_reconnect: true,
+            ..Default::default()
+        };
+        store.upsert(profile).expect("save profile");
+        TrustedKeys::load(tmp.path().join(KNOWN_HOSTS_FILE_NAME))
+            .expect("load known_hosts")
+            .pin([0xCD; 32], host)
+            .expect("pin host key");
+
+        let mut app = TuiApp::load(tmp.path().to_path_buf()).expect("load app");
+
+        // (a) Focused Search at (60, 18) with >70-char multi-byte UTF-8 query.
+        let _ = app.handle_key(key(KeyCode::Char('/')));
+        let utf8_query = format!("café—{}—endmarker", "x".repeat(60));
+        assert!(utf8_query.chars().count() > 70);
+        type_text(&mut app, &utf8_query);
+
+        let mut narrow =
+            Terminal::new(TestBackend::new(MIN_TUI_WIDTH, MIN_TUI_HEIGHT)).expect("terminal");
+        narrow
+            .draw(|frame| render(frame, &app))
+            .expect("render focused search");
+        let search_text = buffer_rect_to_text(&narrow, Rect::new(0, 3, MIN_TUI_WIDTH, 3));
+        assert!(
+            search_text.contains(".."),
+            "focused search ellipsis missing at 60x18:\n{search_text}"
+        );
+        assert!(
+            search_text.contains("—endmarker_"),
+            "focused search trailing suffix + cursor missing at 60x18:\n{search_text}"
+        );
+        let _ = app.handle_key(key(KeyCode::Esc));
+
+        // (b) PairForm with 64-char hex key, masked secret, and active [ERR] across all 3 viewports.
+        let _ = app.handle_key(key(KeyCode::Char('p')));
+        // Target -> PairingPort
+        let _ = app.handle_key(key(KeyCode::Tab));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "99999");
+        // PairingPort -> HostKeyHex
+        let _ = app.handle_key(key(KeyCode::Tab));
+        let pair_hex = format!("{}deadbeef", "a".repeat(56));
+        assert_eq!(pair_hex.len(), 64);
+        type_text(&mut app, &pair_hex);
+        // HostKeyHex -> Secret
+        let _ = app.handle_key(key(KeyCode::Tab));
+        type_text(&mut app, "super-secret-value");
+        // Trigger validation error on Enter (invalid pairing port 99999), then focus HostKeyHex.
+        let _ = app.handle_key(key(KeyCode::Enter));
+        let _ = app.handle_key(key(KeyCode::Up));
+
+        for (width, height) in [
+            (MIN_TUI_WIDTH, MIN_TUI_HEIGHT),
+            (WIDE_LAYOUT_BREAKPOINT, MIN_TUI_HEIGHT),
+            (120, 36),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal
+                .draw(|frame| render(frame, &app))
+                .expect("render pair form with error");
+            let text = buffer_to_text(&terminal);
+            assert!(
+                text.contains(".."),
+                "PairForm Host Key Hex window ellipsis missing at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("deadbeef_"),
+                "PairForm Host Key Hex trailing suffix + cursor missing at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("[ERR]"),
+                "PairForm [ERR] clipped at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("Enter: Pair"),
+                "PairForm hint line clipped at {width}x{height}:\n{text}"
+            );
+            assert!(
+                !text.contains("super-secret-value"),
+                "raw pairing secret leaked at {width}x{height}!"
+            );
+        }
+        let _ = app.handle_key(key(KeyCode::Esc));
+
+        // (c) TrustManager with pinned entry, 64-char hex Host Key, and active [ERR].
+        let _ = app.handle_key(key(KeyCode::Char('t')));
+        // List -> PinTarget (leave empty) -> PinHostKeyHex
+        let _ = app.handle_key(key(KeyCode::Tab));
+        let _ = app.handle_key(key(KeyCode::Tab));
+        let trust_hex = format!("{}cafebabe", "b".repeat(56));
+        assert_eq!(trust_hex.len(), 64);
+        type_text(&mut app, &trust_hex);
+        // Trigger validation error (empty target) while PinHostKeyHex remains focused.
+        let _ = app.handle_key(key(KeyCode::Enter));
+
+        for (width, height) in [
+            (MIN_TUI_WIDTH, MIN_TUI_HEIGHT),
+            (WIDE_LAYOUT_BREAKPOINT, MIN_TUI_HEIGHT),
+            (120, 36),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal
+                .draw(|frame| render(frame, &app))
+                .expect("render trust manager with error");
+            let text = buffer_to_text(&terminal);
+            assert!(
+                text.contains("[PINNED]"),
+                "TrustManager pinned entry missing at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains(".."),
+                "TrustManager Host Key window ellipsis missing at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("cafebabe_"),
+                "TrustManager Host Key trailing suffix + cursor missing at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("[ERR]"),
+                "TrustManager [ERR] clipped at {width}x{height}:\n{text}"
+            );
+        }
+        let _ = app.handle_key(key(KeyCode::Esc));
     }
 }
