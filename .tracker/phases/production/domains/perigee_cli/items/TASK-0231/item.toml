@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0231"
 type = "task"
 title = "Install cargo-audit in container or drop cargo audit from STEP 18C POST_GATE"
-status = "pending"
+status = "closed"
 severity = "high"
 scope_ref = "perigee_cli"
 created_at = "2026-12-28T04:00:26Z"
-updated_at = "2026-12-28T04:00:30Z"
+updated_at = "2026-12-28T04:27:59Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "2cc400f"
+summary = "Installed cargo-audit 0.23.0 into orrery-cli-agents:cc2.1.337-agy1.5.25-rs1.100.1-trixie-neb-rktb-cache1-mold1 via ~/.config/orrery/docker/Dockerfile.cache1-mold1 (/home/agent/.cargo/bin/cargo-audit), marked STEP 18C Restaged: 1 (contract and POST_GATE unchanged), and restaged STEP 18C, 18D, and 18E in Orrery."
