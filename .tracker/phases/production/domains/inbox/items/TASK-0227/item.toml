@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0227"
 type = "task"
 title = "Scaffold crates/perigee-tui workspace member (ratatui + crossterm), Phosphor Black / CRT Amber theme, RAII TerminalModeGuard, and non-blocking TuiApp profile list / search / favorites state machine with Cargo.lock + cargo audit / cargo deny verification (FEAT-0005)"
-status = "pending"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-28T03:26:49Z"
-updated_at = "2026-12-28T04:03:47Z"
+updated_at = "2026-12-28T04:53:59Z"
 source_ref = "STEP 18C"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 57
 iteration_count = 1
+last_timer_session = "TASK-0227@2026-12-28T03:56:24Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "c23b7f5"
+summary = "STEP 18C: Scaffold `crates/perigee-tui`, Phosphor Black / CRT Amber theme, RAII terminal guard, and profile list/search/favorites state machine (phased check PASS)"
