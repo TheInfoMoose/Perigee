@@ -84,7 +84,7 @@ external_id = "FEAT-0012"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_host"
-title = "Completed 42 implementation steps"
+title = "Completed 44 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -170,6 +170,11 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0118"
 title = "Pipelined MF encoder re-asserts CODECAPI_AVEncVideoForceKeyFrame on every draining frame"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0124"
+title = "macOS Clippy unused_assignments error in HostSessionEngine::with_session_options (daemon.rs:335)"
 status = "pending"
 
 [[external_tasks]]

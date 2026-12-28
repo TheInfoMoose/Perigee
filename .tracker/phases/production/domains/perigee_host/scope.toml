@@ -103,6 +103,13 @@ status = "pending"
 severity = "high"
 created_at = "2026-12-28T05:56:04Z"
 
+[[items.bugs]]
+id = "BUG-0124"
+title = "macOS Clippy unused_assignments error in HostSessionEngine::with_session_options (daemon.rs:335)"
+status = "pending"
+severity = "high"
+created_at = "2026-12-28T21:03:55Z"
+
 [[items.features]]
 id = "FEAT-0008"
 title = "Headless virtual display provisioning and client-native dynamic resolution scaling via TopologyMessage::ResizeRequest (R6)"

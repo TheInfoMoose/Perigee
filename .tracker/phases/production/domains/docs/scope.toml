@@ -27,7 +27,7 @@ features = []
 [[items.bugs]]
 id = "BUG-0122"
 title = "Qualify README.md Windows Capture/Encode/Decode/Input status as CI-tested pending live hardware verification"
-status = "pending"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-28T12:05:03Z"
 

@@ -59,6 +59,6 @@ title = "ProfileStore::set_favorite(id, false) fails to unfavorite whitespace-pa
 status = "complete"
 
 [[external_tasks]]
-external_id = "TASK-0232"
-title = "Remove unused perigee-cli from [workspace.dependencies] and adopt [workspace.lints.clippy] (unwrap_used/expect_used denied outside tests)"
+external_id = "TASK-0240"
+title = "Remove unused Cargo manifest dependencies (zeroize in perigee-common, tracing in perigee-cli/perigee-tui, Windows-unused tracing in perigee-snapshots)"
 status = "pending"
