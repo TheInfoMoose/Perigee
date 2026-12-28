@@ -117,12 +117,18 @@ jobs:
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust Cache Setup
         uses: Swatinem/rust-cache@v2
 
       - name: Verify Workspace Cargo.lock Reproducibility
         run: cargo check --workspace --all-targets --locked
+
+      - name: Run Cross-Platform Clippy Linter
+        if: runner.os != 'Linux'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Execute Workspace Unit & Integration Tests
         run: cargo test --workspace --all-targets --locked -- --nocapture
