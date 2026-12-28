@@ -22,6 +22,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::{Window, WindowId};
 
 use crate::render::{DecodedFrameSurface, WgpuRenderPipeline};
@@ -1096,6 +1097,32 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
+    fn new(
+        config: ViewerWindowConfig,
+        frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+        input_tx: tokio::sync::mpsc::Sender<InputEvent>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
+    ) -> Self {
+        let base_title = config.title.clone();
+        let initial_surface_size = (
+            config.initial_width.max(MIN_VIEWER_WIDTH),
+            config.initial_height.max(MIN_VIEWER_HEIGHT),
+        );
+        Self {
+            config,
+            frame_rx,
+            input_tx,
+            shutdown_tx,
+            status_rx,
+            gpu: None,
+            pending_frame: None,
+            state: ViewerViewportState::new(base_title, initial_surface_size),
+            disconnected: false,
+            fatal_error: None,
+        }
+    }
+
     fn signal_shutdown_and_exit(&self, event_loop: &ActiveEventLoop) {
         let _ = self.shutdown_tx.send(true);
         event_loop.exit();
@@ -1337,6 +1364,97 @@ impl ApplicationHandler for ViewerApp {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL));
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.gpu = None;
+        self.pending_frame = None;
+    }
+}
+
+fn finish_viewer_app(
+    mut app: ViewerApp,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    run_result: Result<()>,
+) -> Result<()> {
+    app.state.log_telemetry_summary("exit");
+    let fatal_error = app.fatal_error.take();
+    // Explicitly drop `app` before returning control so OS window-destroy requests
+    // flush promptly on Wayland/X11/Win32/macOS.
+    drop(app);
+    let _ = shutdown_tx.send(true);
+
+    if let Some(err) = fatal_error {
+        return Err(err);
+    }
+    run_result
+}
+
+/// Reusable main-thread `winit` event loop wrapper supporting multiple sequential viewer
+/// sessions in a single process via [`EventLoopExtRunOnDemand::run_app_on_demand`].
+///
+/// The underlying [`EventLoop`] is initialized lazily on the first viewport launch so headless
+/// sessions (such as TUI profile/trust editing over SSH) never fail when no GUI display server
+/// exists.
+#[derive(Default)]
+pub struct ViewerEventLoop {
+    inner: Option<EventLoop<()>>,
+}
+
+impl std::fmt::Debug for ViewerEventLoop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewerEventLoop")
+            .field("initialized", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl ViewerEventLoop {
+    /// Creates an uninitialized reusable event loop handle (succeeds headlessly).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` once the underlying OS `winit::event_loop::EventLoop` has been created.
+    pub fn is_initialized(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Runs a viewer window session on the calling (main) thread, creating or reusing the
+    /// underlying [`EventLoop`] via `run_app_on_demand`.
+    pub fn run_viewer_window(
+        &mut self,
+        config: ViewerWindowConfig,
+        frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+        input_tx: tokio::sync::mpsc::Sender<InputEvent>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+    ) -> Result<()> {
+        self.run_viewer_window_with_status(config, frame_rx, input_tx, shutdown_tx, None)
+    }
+
+    /// Same as [`Self::run_viewer_window`] with live [`ViewerConnectionState`] title feedback.
+    pub fn run_viewer_window_with_status(
+        &mut self,
+        config: ViewerWindowConfig,
+        frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+        input_tx: tokio::sync::mpsc::Sender<InputEvent>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
+    ) -> Result<()> {
+        let event_loop = match self.inner.as_mut() {
+            Some(el) => el,
+            None => {
+                let el = EventLoop::new().context("Failed to create winit event loop")?;
+                self.inner.insert(el)
+            }
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL));
+
+        let mut app = ViewerApp::new(config, frame_rx, input_tx, shutdown_tx.clone(), status_rx);
+        let run_result = event_loop
+            .run_app_on_demand(&mut app)
+            .context("winit event loop exited with error");
+        finish_viewer_app(app, &shutdown_tx, run_result)
+    }
 }
 
 /// Runs the bare `wgpu` + `winit` viewer window on the calling thread until the user closes it,
@@ -1363,34 +1481,11 @@ pub fn run_viewer_window_with_status(
     let event_loop = EventLoop::new().context("Failed to create winit event loop")?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL));
 
-    let base_title = config.title.clone();
-    let initial_surface_size = (
-        config.initial_width.max(MIN_VIEWER_WIDTH),
-        config.initial_height.max(MIN_VIEWER_HEIGHT),
-    );
-    let mut app = ViewerApp {
-        config,
-        frame_rx,
-        input_tx,
-        shutdown_tx: shutdown_tx.clone(),
-        status_rx,
-        gpu: None,
-        pending_frame: None,
-        state: ViewerViewportState::new(base_title, initial_surface_size),
-        disconnected: false,
-        fatal_error: None,
-    };
-
+    let mut app = ViewerApp::new(config, frame_rx, input_tx, shutdown_tx.clone(), status_rx);
     let run_result = event_loop
         .run_app(&mut app)
         .context("winit event loop exited with error");
-    app.state.log_telemetry_summary("exit");
-    let _ = shutdown_tx.send(true);
-
-    if let Some(err) = app.fatal_error {
-        return Err(err);
-    }
-    run_result
+    finish_viewer_app(app, &shutdown_tx, run_result)
 }
 
 #[cfg(test)]
@@ -1976,5 +2071,14 @@ mod tests {
         assert!(!state.record_frame_presented(start + Duration::from_secs(1)));
         assert_eq!(state.telemetry.frames_presented, 2);
         assert!((state.telemetry.last_fps - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_viewer_event_loop_new_is_lazy_and_headless_safe() {
+        let from_new = ViewerEventLoop::new();
+        assert!(!from_new.is_initialized());
+
+        let from_default = ViewerEventLoop::default();
+        assert!(!from_default.is_initialized());
     }
 }
