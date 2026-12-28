@@ -10,6 +10,7 @@ members = [
     "crates/perigee-client",
     "crates/perigee-host",
     "crates/perigee-cli",
+    "crates/perigee-tui",
 ]
 
 [workspace.package]
@@ -31,6 +32,7 @@ perigee-channels = { path = "crates/perigee-channels", version = "0.1.0" }
 perigee-client = { path = "crates/perigee-client", version = "0.1.0" }
 perigee-host = { path = "crates/perigee-host", version = "0.1.0" }
 perigee-cli = { path = "crates/perigee-cli", version = "0.1.0" }
+perigee-tui = { path = "crates/perigee-tui", version = "0.1.0" }
 
 # Rendering Engine (wgpu + winit)
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "dx12", "wgsl"] }
