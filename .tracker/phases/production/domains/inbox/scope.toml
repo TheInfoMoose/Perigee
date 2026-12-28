@@ -102,6 +102,6 @@ created_at = "2026-12-28T12:53:35Z"
 [[items.tasks]]
 id = "TASK-0239"
 title = "Qualify README.md Windows Capture/Encode/Decode/Input status and Phases 17 & 17b roadmap as CI-tested pending live hardware verification (BUG-0122)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-28T12:53:35Z"

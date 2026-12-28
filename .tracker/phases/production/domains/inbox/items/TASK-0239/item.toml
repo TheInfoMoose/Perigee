@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0239"
 type = "task"
 title = "Qualify README.md Windows Capture/Encode/Decode/Input status and Phases 17 & 17b roadmap as CI-tested pending live hardware verification (BUG-0122)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-28T12:53:35Z"
-updated_at = "2026-12-28T12:53:35Z"
+updated_at = "2026-12-28T20:08:11Z"
 source_ref = "STEP 18BF"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 1
 iteration_count = 1
+last_timer_session = "TASK-0239@2026-12-28T20:06:29Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-28"
+commit = "008c105"
+summary = "STEP 18BF: Qualify `README.md` Windows media/input status pending live hardware verification (phased check PASS)"
