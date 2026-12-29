@@ -33,9 +33,14 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0120"
 title = "perigee-tui clips connection details at documented minimum viewports (60x18 narrow, 84x18..21 wide)"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0121"
 title = "perigee-tui clips 64-char hex keys and modal errors in TrustManager/PairForm, Search lacks horizontal scroll, and ui.rs tests miss 84x18/64-hex coverage"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0244"
+title = "Harden wide Connection Details test with 84x22 boundary and Local Node Key hex tail check"
 status = "pending"

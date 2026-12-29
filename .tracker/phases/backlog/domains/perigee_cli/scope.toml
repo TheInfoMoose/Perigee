@@ -19,3 +19,24 @@ title = "perigee-tui modal word-wrap [ERR] budget overrun and unclamped Pinned H
 status = "pending"
 severity = "low"
 created_at = "2026-12-28T21:03:57Z"
+
+[[items.bugs]]
+id = "BUG-0126"
+title = "estimate_wrapped_rows underestimates double-width Unicode tokens on odd widths"
+status = "pending"
+severity = "low"
+created_at = "2026-12-28T23:03:19Z"
+
+[[items.bugs]]
+id = "BUG-0127"
+title = "Confirm Delete modal clips action hint on long profile name or host"
+status = "pending"
+severity = "low"
+created_at = "2026-12-28T23:03:20Z"
+
+[[items.tasks]]
+id = "TASK-0244"
+title = "Harden wide Connection Details test with 84x22 boundary and Local Node Key hex tail check"
+status = "pending"
+severity = "low"
+created_at = "2026-12-28T23:03:20Z"

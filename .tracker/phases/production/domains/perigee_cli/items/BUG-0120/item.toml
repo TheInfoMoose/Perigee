@@ -2,11 +2,11 @@
 id = "BUG-0120"
 type = "bug"
 title = "perigee-tui clips connection details at documented minimum viewports (60x18 narrow, 84x18..21 wide)"
-status = "pending"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_cli"
 created_at = "2026-12-28T05:57:17Z"
-updated_at = "2026-12-28T12:08:25Z"
+updated_at = "2026-12-29T11:53:56Z"
 
 [effort]
 logged_time_minutes = 0
@@ -14,4 +14,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-29"
+commit = "57fa778"
+summary = "Replaced hardcoded inner.height <= 8 threshold in render_details_wide with dynamic estimate_wrapped_rows fit check and expanded TestBackend coverage across 60x18, 84x18..24, and 120x36 (STEP 18CB)"
