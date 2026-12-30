@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0255"
 type = "task"
 title = "Add ScalingMode (Letterbox/Native) + ScalingModeParseError to ConnectionProfile (perigee-common) and update TopologyMessage docstrings to active FEAT-0008 usage (perigee-protocol) (FEAT-0008)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-30T15:32:28Z"
-updated_at = "2026-12-30T15:32:28Z"
+updated_at = "2026-12-30T16:50:43Z"
 source_ref = "STEP 20A"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0255@2026-12-30T16:46:10Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-30"
+commit = "970c4ed"
+summary = "STEP 20A: Add `ScalingMode` to `ConnectionProfile` (`perigee-common`) and activate `TopologyMessage` docstrings (`perigee-protocol`) (phased check PASS)"
