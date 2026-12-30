@@ -30,8 +30,3 @@ row = 0
 external_id = "STEPS-perigee_protocol"
 title = "Completed 3 implementation steps"
 status = "complete"
-
-[[external_tasks]]
-external_id = "TASK-0175"
-title = "Add bounded timeouts to unit-test channel waits and audit unwired perigee-protocol WireMessage variants before v1 freeze"
-status = "pending"

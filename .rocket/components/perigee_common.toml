@@ -57,8 +57,3 @@ status = "complete"
 external_id = "BUG-0096"
 title = "ProfileStore::set_favorite(id, false) fails to unfavorite whitespace-padded profile IDs loaded from disk"
 status = "complete"
-
-[[external_tasks]]
-external_id = "TASK-0240"
-title = "Remove unused Cargo manifest dependencies (zeroize in perigee-common, tracing in perigee-cli/perigee-tui, Windows-unused tracing in perigee-snapshots)"
-status = "pending"

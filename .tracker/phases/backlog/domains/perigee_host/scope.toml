@@ -62,6 +62,20 @@ status = "pending"
 severity = "medium"
 created_at = "2026-12-30T04:34:34Z"
 
+[[items.bugs]]
+id = "BUG-0132"
+title = "Bound Windows capture-worker connect_live-Ok / capture_next_frame-Err reconnect loop"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-30T11:38:59Z"
+
+[[items.bugs]]
+id = "BUG-0133"
+title = "Exit cleanly via std::process::exit(0) on closed stdout pipe in Windows capture-worker"
+status = "pending"
+severity = "low"
+created_at = "2026-12-30T11:39:16Z"
+
 [[items.tasks]]
 id = "TASK-0188"
 title = "Proxy host clipboard read/write through per-seat capture-worker/capture-broker under MediaMode::FollowSeat (FEAT-0006)"

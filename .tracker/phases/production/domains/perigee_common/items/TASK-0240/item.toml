@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0240"
 type = "task"
 title = "Remove unused Cargo manifest dependencies (zeroize in perigee-common, tracing in perigee-cli/perigee-tui, Windows-unused tracing in perigee-snapshots)"
-status = "pending"
+status = "closed"
 severity = "low"
 scope_ref = "perigee_common"
 created_at = "2026-12-28T21:03:56Z"
-updated_at = "2026-12-28T21:05:08Z"
+updated_at = "2026-12-30T11:41:00Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-30"
+commit = "39195ff"
+summary = "Removed unused Cargo manifest dependencies in STEP 18CC and verified zero cargo::unused_dependencies warnings across all CI targets"

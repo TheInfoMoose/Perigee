@@ -98,7 +98,7 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0119"
 title = "Add cross-platform cargo clippy -- -D warnings to windows-latest and macos-latest CI matrix"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "TASK-0233"

@@ -64,6 +64,6 @@ created_at = "2026-12-28T12:06:04Z"
 [[items.tasks]]
 id = "TASK-0240"
 title = "Remove unused Cargo manifest dependencies (zeroize in perigee-common, tracing in perigee-cli/perigee-tui, Windows-unused tracing in perigee-snapshots)"
-status = "pending"
+status = "closed"
 severity = "low"
 created_at = "2026-12-28T21:03:56Z"
