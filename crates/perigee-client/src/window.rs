@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use perigee_protocol::{
-    ElementState as ProtocolElementState, InputEvent, KeyModifiers, MouseButtonCode, PixelFormat,
-    WheelUnit,
+    ElementState as ProtocolElementState, InputEvent, KeyModifiers, MonitorInfo, MouseButtonCode,
+    PixelFormat, WheelUnit,
 };
 use tokio::sync::mpsc::error::TryRecvError;
 use tracing::{debug, warn};
@@ -32,6 +32,16 @@ pub const MIN_VIEWER_WIDTH: u32 = 320;
 
 /// Minimum inner height in logical pixels enforced on the viewer window.
 pub const MIN_VIEWER_HEIGHT: u32 = 240;
+
+/// Debounce window applied to rapid window resize bursts before emitting a
+/// [`ViewerResizeCommand`].
+pub const RESIZE_REQUEST_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// Minimum sanitized display DPI scale factor accepted for native resize requests.
+const MIN_VIEWER_SCALE_FACTOR: f32 = 0.5;
+
+/// Maximum sanitized display DPI scale factor accepted for native resize requests.
+const MAX_VIEWER_SCALE_FACTOR: f32 = 4.0;
 
 /// Maximum number of characters retained from the caller-supplied base window title.
 const MAX_TITLE_BASE_CHARS: usize = 120;
@@ -79,6 +89,40 @@ pub struct ViewerTelemetry {
     pub last_fps: f32,
 }
 
+/// Resolution scaling mode for the `wgpu` + `winit` viewer window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewerScalingMode {
+    /// Preserve remote monitor resolution and aspect-fit (letterbox) inside the local viewport.
+    #[default]
+    Letterbox,
+    /// Emit debounced [`ViewerResizeCommand`] updates matching local viewport geometry and DPI.
+    Native,
+}
+
+/// Outbound display resize request emitted by the viewer in [`ViewerScalingMode::Native`] mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewerResizeCommand {
+    /// Target remote monitor ID.
+    pub monitor_id: u32,
+    /// Requested width in physical pixels.
+    pub width: u32,
+    /// Requested height in physical pixels.
+    pub height: u32,
+    /// Sanitized display DPI scale factor (`0.5..=4.0`).
+    pub scale_factor: f32,
+}
+
+/// Optional session side-channels wired into [`run_viewer_window_with_channels`].
+#[derive(Debug, Default)]
+pub struct ViewerSessionChannels {
+    /// Live connection lifecycle status updates for the window title bar and reconnect re-sync.
+    pub status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
+    /// Non-blocking outbound channel for debounced native-scaling resize requests.
+    pub resize_tx: Option<tokio::sync::mpsc::Sender<ViewerResizeCommand>>,
+    /// Live remote monitor topology updates used to select the active remote `monitor_id`.
+    pub topology_rx: Option<tokio::sync::watch::Receiver<Vec<MonitorInfo>>>,
+}
+
 /// Configuration for the bare `wgpu` + `winit` viewer window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerWindowConfig {
@@ -88,6 +132,8 @@ pub struct ViewerWindowConfig {
     pub initial_width: u32,
     /// Initial inner window height in logical pixels.
     pub initial_height: u32,
+    /// Resolution scaling behavior for the viewer viewport.
+    pub scaling_mode: ViewerScalingMode,
 }
 
 impl Default for ViewerWindowConfig {
@@ -96,6 +142,7 @@ impl Default for ViewerWindowConfig {
             title: "Perigee Viewer".to_string(),
             initial_width: 1280,
             initial_height: 720,
+            scaling_mode: ViewerScalingMode::Letterbox,
         }
     }
 }
@@ -487,10 +534,40 @@ struct FrameDrainOutcome {
     title_changed: bool,
 }
 
+/// Sanitizes a `winit` DPI scale factor, replacing non-finite or non-positive values with `1.0`
+/// and clamping the result to `[0.5, 4.0]`.
+fn sanitize_scale_factor(scale_factor: f64) -> f32 {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        1.0
+    } else {
+        (scale_factor as f32).clamp(MIN_VIEWER_SCALE_FACTOR, MAX_VIEWER_SCALE_FACTOR)
+    }
+}
+
+/// Quantizes a sanitized scale factor into milli-units for resize deduplication.
+fn quantize_scale_factor(scale_factor: f32) -> u32 {
+    (scale_factor * 1000.0).round() as u32
+}
+
+/// Selects the active remote monitor ID from the latest topology snapshot:
+/// primary monitor if present, otherwise the first monitor, otherwise `0`.
+fn select_active_monitor_id(monitors: &[MonitorInfo]) -> u32 {
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .map_or(0, |m| m.monitor_id)
+}
+
 /// Pure non-GPU viewport state machine exercised by both [`ViewerApp`] and headless unit tests.
 struct ViewerViewportState {
     base_title: String,
+    scaling_mode: ViewerScalingMode,
     surface_size: (u32, u32),
+    scale_factor: f32,
+    active_monitor_id: u32,
+    pending_resize_due: Option<Instant>,
+    last_sent_resize: Option<(u32, u32, u32, u32)>,
     is_minimized: bool,
     last_frame_size: Option<(u32, u32)>,
     last_pointer_pos: Option<(f64, f64)>,
@@ -503,16 +580,34 @@ struct ViewerViewportState {
 }
 
 impl ViewerViewportState {
+    #[cfg(test)]
     fn new(base_title: String, initial_surface_size: (u32, u32)) -> Self {
+        Self::new_with_scaling(
+            base_title,
+            initial_surface_size,
+            ViewerScalingMode::Letterbox,
+        )
+    }
+
+    fn new_with_scaling(
+        base_title: String,
+        initial_surface_size: (u32, u32),
+        scaling_mode: ViewerScalingMode,
+    ) -> Self {
         let now = Instant::now();
         let is_minimized = initial_surface_size.0 == 0 || initial_surface_size.1 == 0;
         Self {
             base_title,
+            scaling_mode,
             surface_size: if is_minimized {
                 (0, 0)
             } else {
                 initial_surface_size
             },
+            scale_factor: 1.0,
+            active_monitor_id: 0,
+            pending_resize_due: None,
+            last_sent_resize: None,
             is_minimized,
             last_frame_size: None,
             last_pointer_pos: None,
@@ -525,20 +620,154 @@ impl ViewerViewportState {
         }
     }
 
-    fn handle_resize(&mut self, width: u32, height: u32) -> SurfaceResizeAction {
+    fn handle_initial_viewport_at(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale_factor: f64,
+        now: Instant,
+    ) -> SurfaceResizeAction {
+        self.scale_factor = sanitize_scale_factor(scale_factor);
         if width == 0 || height == 0 {
             self.is_minimized = true;
             self.surface_size = (0, 0);
+            self.pending_resize_due = None;
             SurfaceResizeAction::Minimized
         } else {
             self.is_minimized = false;
             self.surface_size = (width, height);
+            if self.scaling_mode == ViewerScalingMode::Native {
+                self.pending_resize_due = Some(now);
+            }
             SurfaceResizeAction::Reconfigure { width, height }
         }
     }
 
+    fn handle_resize(&mut self, width: u32, height: u32) -> SurfaceResizeAction {
+        self.handle_resize_at(width, height, Instant::now())
+    }
+
+    fn handle_resize_at(&mut self, width: u32, height: u32, now: Instant) -> SurfaceResizeAction {
+        if width == 0 || height == 0 {
+            self.is_minimized = true;
+            self.surface_size = (0, 0);
+            self.pending_resize_due = None;
+            SurfaceResizeAction::Minimized
+        } else {
+            self.is_minimized = false;
+            self.surface_size = (width, height);
+            if self.scaling_mode == ViewerScalingMode::Native {
+                self.pending_resize_due = Some(now + RESIZE_REQUEST_DEBOUNCE);
+            }
+            SurfaceResizeAction::Reconfigure { width, height }
+        }
+    }
+
+    #[cfg(test)]
     fn handle_scale_factor_changed(&mut self, width: u32, height: u32) -> SurfaceResizeAction {
-        self.handle_resize(width, height)
+        self.handle_scale_factor_changed_at(
+            width,
+            height,
+            f64::from(self.scale_factor),
+            Instant::now(),
+        )
+    }
+
+    fn handle_scale_factor_changed_at(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale_factor: f64,
+        now: Instant,
+    ) -> SurfaceResizeAction {
+        self.scale_factor = sanitize_scale_factor(scale_factor);
+        self.handle_resize_at(width, height, now)
+    }
+
+    fn poll_topology_at(
+        &mut self,
+        topology_rx: Option<&mut tokio::sync::watch::Receiver<Vec<MonitorInfo>>>,
+        now: Instant,
+    ) -> bool {
+        let Some(rx) = topology_rx else {
+            return false;
+        };
+        let next_monitor_id = {
+            let monitors = rx.borrow_and_update();
+            select_active_monitor_id(&monitors)
+        };
+        if next_monitor_id != self.active_monitor_id {
+            self.active_monitor_id = next_monitor_id;
+            if self.scaling_mode == ViewerScalingMode::Native
+                && self.can_render()
+                && self.pending_resize_due.is_none()
+            {
+                self.pending_resize_due = Some(now + RESIZE_REQUEST_DEBOUNCE);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn flush_pending_resize_at(
+        &mut self,
+        resize_tx: Option<&tokio::sync::mpsc::Sender<ViewerResizeCommand>>,
+        now: Instant,
+    ) -> bool {
+        if self.scaling_mode != ViewerScalingMode::Native {
+            self.pending_resize_due = None;
+            return false;
+        }
+        let Some(due_at) = self.pending_resize_due else {
+            return false;
+        };
+        if now < due_at {
+            return false;
+        }
+        if !self.can_render() {
+            self.pending_resize_due = None;
+            return false;
+        }
+
+        let (width, height) = self.surface_size;
+        let key = (
+            self.active_monitor_id,
+            width,
+            height,
+            quantize_scale_factor(self.scale_factor),
+        );
+        if self.last_sent_resize == Some(key) {
+            self.pending_resize_due = None;
+            return false;
+        }
+
+        let Some(tx) = resize_tx else {
+            self.pending_resize_due = None;
+            return false;
+        };
+
+        let cmd = ViewerResizeCommand {
+            monitor_id: self.active_monitor_id,
+            width,
+            height,
+            scale_factor: self.scale_factor,
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => {
+                self.last_sent_resize = Some(key);
+                self.pending_resize_due = None;
+                true
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                debug!("Resize command channel full; deferring emit to next event-loop tick");
+                false
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                self.pending_resize_due = None;
+                false
+            }
+        }
     }
 
     fn handle_surface_lost_or_outdated(
@@ -648,16 +877,35 @@ impl ViewerViewportState {
         }
     }
 
+    #[cfg(test)]
     fn poll_connection_state(
         &mut self,
         status_rx: Option<&mut tokio::sync::watch::Receiver<ViewerConnectionState>>,
+    ) -> bool {
+        self.poll_connection_state_at(status_rx, Instant::now())
+    }
+
+    fn poll_connection_state_at(
+        &mut self,
+        status_rx: Option<&mut tokio::sync::watch::Receiver<ViewerConnectionState>>,
+        now: Instant,
     ) -> bool {
         let Some(rx) = status_rx else {
             return false;
         };
         let next = rx.borrow_and_update().clone();
         if next != self.connection_state {
+            let reconnected = matches!(
+                self.connection_state,
+                ViewerConnectionState::Reconnecting { .. }
+            ) && matches!(next, ViewerConnectionState::Connected);
             self.connection_state = next;
+            if reconnected && self.scaling_mode == ViewerScalingMode::Native {
+                self.last_sent_resize = None;
+                if self.can_render() {
+                    self.pending_resize_due = Some(now);
+                }
+            }
             true
         } else {
             false
@@ -1089,6 +1337,8 @@ struct ViewerApp {
     input_tx: tokio::sync::mpsc::Sender<InputEvent>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
+    resize_tx: Option<tokio::sync::mpsc::Sender<ViewerResizeCommand>>,
+    topology_rx: Option<tokio::sync::watch::Receiver<Vec<MonitorInfo>>>,
     gpu: Option<GpuState>,
     pending_frame: Option<DecodedFrameSurface>,
     state: ViewerViewportState,
@@ -1102,9 +1352,10 @@ impl ViewerApp {
         frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
         input_tx: tokio::sync::mpsc::Sender<InputEvent>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
-        status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
+        channels: ViewerSessionChannels,
     ) -> Self {
         let base_title = config.title.clone();
+        let scaling_mode = config.scaling_mode;
         let initial_surface_size = (
             config.initial_width.max(MIN_VIEWER_WIDTH),
             config.initial_height.max(MIN_VIEWER_HEIGHT),
@@ -1114,10 +1365,16 @@ impl ViewerApp {
             frame_rx,
             input_tx,
             shutdown_tx,
-            status_rx,
+            status_rx: channels.status_rx,
+            resize_tx: channels.resize_tx,
+            topology_rx: channels.topology_rx,
             gpu: None,
             pending_frame: None,
-            state: ViewerViewportState::new(base_title, initial_surface_size),
+            state: ViewerViewportState::new_with_scaling(
+                base_title,
+                initial_surface_size,
+                scaling_mode,
+            ),
             disconnected: false,
             fatal_error: None,
         }
@@ -1128,12 +1385,15 @@ impl ViewerApp {
         event_loop.exit();
     }
 
-    fn sync_status_title(&mut self) {
-        if self.state.poll_connection_state(self.status_rx.as_mut())
+    fn sync_session_state(&mut self, now: Instant) {
+        if self
+            .state
+            .poll_connection_state_at(self.status_rx.as_mut(), now)
             && let Some(ref gpu) = self.gpu
         {
             gpu.window.set_title(&self.state.current_title());
         }
+        let _ = self.state.poll_topology_at(self.topology_rx.as_mut(), now);
     }
 
     fn drain_latest_frame(&mut self) -> bool {
@@ -1168,7 +1428,11 @@ impl ApplicationHandler for ViewerApp {
             return;
         }
 
-        let _ = self.state.poll_connection_state(self.status_rx.as_mut());
+        let now = Instant::now();
+        let _ = self
+            .state
+            .poll_connection_state_at(self.status_rx.as_mut(), now);
+        let _ = self.state.poll_topology_at(self.topology_rx.as_mut(), now);
 
         let initial_w = self.config.initial_width.max(MIN_VIEWER_WIDTH);
         let initial_h = self.config.initial_height.max(MIN_VIEWER_HEIGHT);
@@ -1189,9 +1453,13 @@ impl ApplicationHandler for ViewerApp {
         match GpuState::new(Arc::clone(&window)) {
             Ok(mut gpu) => {
                 let inner_size = gpu.window.inner_size();
-                let _ = self
-                    .state
-                    .handle_resize(inner_size.width, inner_size.height);
+                let scale_factor = gpu.window.scale_factor();
+                let _ = self.state.handle_initial_viewport_at(
+                    inner_size.width,
+                    inner_size.height,
+                    scale_factor,
+                    now,
+                );
                 if let Some(frame) = self.pending_frame.take() {
                     self.state.last_frame_size = Some((frame.width, frame.height));
                     gpu.window.set_title(&self.state.current_title());
@@ -1237,13 +1505,16 @@ impl ApplicationHandler for ViewerApp {
                     }
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let now = Instant::now();
                 if let Some(ref mut gpu) = self.gpu {
                     let size = gpu.window.inner_size();
-                    match self
-                        .state
-                        .handle_scale_factor_changed(size.width, size.height)
-                    {
+                    match self.state.handle_scale_factor_changed_at(
+                        size.width,
+                        size.height,
+                        scale_factor,
+                        now,
+                    ) {
                         SurfaceResizeAction::Minimized => {
                             gpu.resize(0, 0);
                         }
@@ -1252,6 +1523,8 @@ impl ApplicationHandler for ViewerApp {
                             gpu.window.request_redraw();
                         }
                     }
+                } else {
+                    self.state.scale_factor = sanitize_scale_factor(scale_factor);
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -1322,7 +1595,7 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.sync_status_title();
+                self.sync_session_state(Instant::now());
                 let _ = self.drain_latest_frame();
                 if self.disconnected {
                     debug!("Viewer frame channel disconnected; closing window");
@@ -1349,7 +1622,11 @@ impl ApplicationHandler for ViewerApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.sync_status_title();
+        let now = Instant::now();
+        self.sync_session_state(now);
+        let _ = self
+            .state
+            .flush_pending_resize_at(self.resize_tx.as_ref(), now);
         let got_frame = self.drain_latest_frame();
         if self.disconnected {
             debug!("Viewer frame channel disconnected; closing window");
@@ -1362,7 +1639,7 @@ impl ApplicationHandler for ViewerApp {
         {
             gpu.window.request_redraw();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(now + FRAME_POLL_INTERVAL));
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -1440,6 +1717,28 @@ impl ViewerEventLoop {
         shutdown_tx: tokio::sync::watch::Sender<bool>,
         status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
     ) -> Result<()> {
+        self.run_viewer_window_with_channels(
+            config,
+            frame_rx,
+            input_tx,
+            shutdown_tx,
+            ViewerSessionChannels {
+                status_rx,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Same as [`Self::run_viewer_window`] with optional status, native-scaling resize, and
+    /// remote topology side-channels.
+    pub fn run_viewer_window_with_channels(
+        &mut self,
+        config: ViewerWindowConfig,
+        frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+        input_tx: tokio::sync::mpsc::Sender<InputEvent>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        channels: ViewerSessionChannels,
+    ) -> Result<()> {
         let event_loop = match self.inner.as_mut() {
             Some(el) => el,
             None => {
@@ -1449,7 +1748,7 @@ impl ViewerEventLoop {
         };
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL));
 
-        let mut app = ViewerApp::new(config, frame_rx, input_tx, shutdown_tx.clone(), status_rx);
+        let mut app = ViewerApp::new(config, frame_rx, input_tx, shutdown_tx.clone(), channels);
         let run_result = event_loop
             .run_app_on_demand(&mut app)
             .context("winit event loop exited with error");
@@ -1478,10 +1777,32 @@ pub fn run_viewer_window_with_status(
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     status_rx: Option<tokio::sync::watch::Receiver<ViewerConnectionState>>,
 ) -> Result<()> {
+    run_viewer_window_with_channels(
+        config,
+        frame_rx,
+        input_tx,
+        shutdown_tx,
+        ViewerSessionChannels {
+            status_rx,
+            ..Default::default()
+        },
+    )
+}
+
+/// Runs the bare `wgpu` + `winit` viewer window on the calling thread with optional status,
+/// native-scaling resize, and remote topology side-channels until the user closes it, presses
+/// `Ctrl+Alt+Shift+Q`, or `frame_rx` disconnects.
+pub fn run_viewer_window_with_channels(
+    config: ViewerWindowConfig,
+    frame_rx: tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+    input_tx: tokio::sync::mpsc::Sender<InputEvent>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    channels: ViewerSessionChannels,
+) -> Result<()> {
     let event_loop = EventLoop::new().context("Failed to create winit event loop")?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL));
 
-    let mut app = ViewerApp::new(config, frame_rx, input_tx, shutdown_tx.clone(), status_rx);
+    let mut app = ViewerApp::new(config, frame_rx, input_tx, shutdown_tx.clone(), channels);
     let run_result = event_loop
         .run_app(&mut app)
         .context("winit event loop exited with error");
@@ -2080,5 +2401,194 @@ mod tests {
 
         let from_default = ViewerEventLoop::default();
         assert!(!from_default.is_initialized());
+    }
+
+    #[test]
+    fn test_viewport_native_scaling_debounce_dedup_and_minimize_guard() {
+        let t0 = Instant::now();
+        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::channel::<ViewerResizeCommand>(8);
+
+        let mut native = ViewerViewportState::new_with_scaling(
+            "Perigee - example.com".to_string(),
+            (1280, 720),
+            ViewerScalingMode::Native,
+        );
+
+        // Rapid drag-resize burst: each resize resets the debounce timer.
+        assert_eq!(
+            native.handle_resize_at(1300, 740, t0),
+            SurfaceResizeAction::Reconfigure {
+                width: 1300,
+                height: 740,
+            }
+        );
+        assert!(!native.flush_pending_resize_at(Some(&resize_tx), t0 + Duration::from_millis(50)));
+
+        let t1 = t0 + Duration::from_millis(50);
+        let _ = native.handle_resize_at(1440, 810, t1);
+        let t2 = t0 + Duration::from_millis(100);
+        let _ = native.handle_resize_at(1600, 900, t2);
+
+        // Still inside debounce window relative to t2 (150ms < 200ms).
+        assert!(!native.flush_pending_resize_at(Some(&resize_tx), t2 + Duration::from_millis(150)));
+        assert!(resize_rx.try_recv().is_err());
+
+        // After RESIZE_REQUEST_DEBOUNCE from the last drag event, exactly 1 command is emitted.
+        let t_due = t2 + RESIZE_REQUEST_DEBOUNCE;
+        assert!(native.flush_pending_resize_at(Some(&resize_tx), t_due));
+        let cmd = resize_rx
+            .try_recv()
+            .expect("expected debounced resize command");
+        assert_eq!(
+            cmd,
+            ViewerResizeCommand {
+                monitor_id: 0,
+                width: 1600,
+                height: 900,
+                scale_factor: 1.0,
+            }
+        );
+        assert!(resize_rx.try_recv().is_err());
+
+        // Identical repeat size is deduplicated and emits 0 commands.
+        let t_repeat = t_due + Duration::from_millis(10);
+        let _ = native.handle_resize_at(1600, 900, t_repeat);
+        assert!(
+            !native.flush_pending_resize_at(Some(&resize_tx), t_repeat + RESIZE_REQUEST_DEBOUNCE)
+        );
+        assert!(resize_rx.try_recv().is_err());
+
+        // Minimizing (0x0) cancels a pending resize and emits nothing.
+        let t_min = t_repeat + Duration::from_secs(1);
+        let _ = native.handle_resize_at(1920, 1080, t_min);
+        assert_eq!(
+            native.handle_resize_at(0, 0, t_min + Duration::from_millis(50)),
+            SurfaceResizeAction::Minimized
+        );
+        assert!(!native.flush_pending_resize_at(Some(&resize_tx), t_min + Duration::from_secs(2)));
+        assert!(resize_rx.try_recv().is_err());
+
+        // Letterbox mode never schedules or emits resize commands.
+        let mut letterbox = ViewerViewportState::new_with_scaling(
+            "Perigee - example.com".to_string(),
+            (1280, 720),
+            ViewerScalingMode::Letterbox,
+        );
+        let _ = letterbox.handle_initial_viewport_at(1280, 720, 2.0, t0);
+        assert!(!letterbox.flush_pending_resize_at(Some(&resize_tx), t0));
+        let _ = letterbox.handle_resize_at(1920, 1080, t0);
+        assert!(!letterbox.flush_pending_resize_at(Some(&resize_tx), t0 + RESIZE_REQUEST_DEBOUNCE));
+        assert!(resize_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_viewport_native_scaling_scale_factor_topology_and_reconnect_resync() {
+        let t0 = Instant::now();
+        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::channel::<ViewerResizeCommand>(8);
+        let (status_tx, mut status_rx) =
+            tokio::sync::watch::channel(ViewerConnectionState::Connected);
+        let (topology_tx, mut topology_rx) = tokio::sync::watch::channel(Vec::<MonitorInfo>::new());
+
+        let mut state = ViewerViewportState::new_with_scaling(
+            "Perigee - example.com".to_string(),
+            (1280, 720),
+            ViewerScalingMode::Native,
+        );
+
+        // Non-primary fallback selects first monitor; empty selects 0.
+        assert_eq!(select_active_monitor_id(&[]), 0);
+        let fallback_monitors = vec![MonitorInfo {
+            monitor_id: 3,
+            name: "DP-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_rate_hz: 60,
+            scale_factor: 1.0,
+            is_primary: false,
+        }];
+        assert_eq!(select_active_monitor_id(&fallback_monitors), 3);
+
+        // Publish topology with a non-zero primary monitor ID.
+        topology_tx
+            .send(vec![
+                MonitorInfo {
+                    monitor_id: 2,
+                    name: "HDMI-1".to_string(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_rate_hz: 60,
+                    scale_factor: 1.0,
+                    is_primary: false,
+                },
+                MonitorInfo {
+                    monitor_id: 7,
+                    name: "DP-2".to_string(),
+                    x: 1920,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    refresh_rate_hz: 120,
+                    scale_factor: 1.5,
+                    is_primary: true,
+                },
+            ])
+            .expect("send topology");
+        assert!(state.poll_topology_at(Some(&mut topology_rx), t0));
+        assert_eq!(state.active_monitor_id, 7);
+
+        // Verify NaN, non-positive, and out-of-range scale factors are sanitized.
+        let _ = state.handle_scale_factor_changed_at(1920, 1080, f64::NAN, t0);
+        assert_eq!(state.scale_factor, 1.0);
+        let _ = state.handle_scale_factor_changed_at(1920, 1080, -1.0, t0);
+        assert_eq!(state.scale_factor, 1.0);
+        let _ = state.handle_scale_factor_changed_at(1920, 1080, 0.2, t0);
+        assert_eq!(state.scale_factor, 0.5);
+        let _ = state.handle_scale_factor_changed_at(1920, 1080, 8.0, t0);
+        assert_eq!(state.scale_factor, 4.0);
+
+        // Valid HiDPI scale factor emits with primary monitor_id after debounce.
+        let _ = state.handle_scale_factor_changed_at(2560, 1440, 1.75, t0);
+        assert_eq!(state.scale_factor, 1.75);
+        let t_emit = t0 + RESIZE_REQUEST_DEBOUNCE;
+        assert!(state.flush_pending_resize_at(Some(&resize_tx), t_emit));
+        assert_eq!(
+            resize_rx.try_recv().expect("initial scaled resize"),
+            ViewerResizeCommand {
+                monitor_id: 7,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.75,
+            }
+        );
+
+        // Transition Reconnecting { attempt: 1 } -> Connected clears dedup and triggers immediate re-sync.
+        let t_reconnecting = t_emit + Duration::from_millis(50);
+        status_tx
+            .send(ViewerConnectionState::Reconnecting { attempt: 1 })
+            .expect("send reconnecting");
+        assert!(state.poll_connection_state_at(Some(&mut status_rx), t_reconnecting));
+
+        let t_reconnected = t_reconnecting + Duration::from_millis(50);
+        status_tx
+            .send(ViewerConnectionState::Connected)
+            .expect("send connected");
+        assert!(state.poll_connection_state_at(Some(&mut status_rx), t_reconnected));
+
+        // Immediate flush at t_reconnected (zero debounce delay) re-emits the same size/scale.
+        assert!(state.flush_pending_resize_at(Some(&resize_tx), t_reconnected));
+        assert_eq!(
+            resize_rx.try_recv().expect("reconnect resync resize"),
+            ViewerResizeCommand {
+                monitor_id: 7,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.75,
+            }
+        );
+        assert!(resize_rx.try_recv().is_err());
     }
 }
