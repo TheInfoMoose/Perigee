@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0248"
 type = "task"
 title = "Bound remaining unbounded async waits in daemon.rs tests and migrate perigee-host / perigee-cli test call sites off dead wire variants VideoCodec::H265 and ControlMessage::KeepAlive (TASK-0175)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-30T00:41:11Z"
-updated_at = "2026-12-30T00:41:11Z"
+updated_at = "2026-12-30T01:45:09Z"
 source_ref = "STEP 19AD"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 2
 iteration_count = 1
+last_timer_session = "TASK-0248@2026-12-30T01:42:25Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-30"
+commit = "e21b34a"
+summary = "STEP 19AD: Bound remaining async waits in `daemon.rs` tests and migrate host/CLI test callers off dead wire variants (phased check PASS)"

@@ -260,6 +260,6 @@ created_at = "2026-12-30T00:41:11Z"
 [[items.tasks]]
 id = "TASK-0248"
 title = "Bound remaining unbounded async waits in daemon.rs tests and migrate perigee-host / perigee-cli test call sites off dead wire variants VideoCodec::H265 and ControlMessage::KeepAlive (TASK-0175)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-30T00:41:11Z"
