@@ -6,9 +6,11 @@
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
+use anyhow::Result;
+#[cfg(not(target_os = "windows"))]
+use anyhow::bail;
 #[cfg(target_os = "linux")]
 use anyhow::{Context, anyhow};
-use anyhow::{Result, bail};
 #[cfg(target_os = "linux")]
 use gstreamer as gst;
 #[cfg(target_os = "linux")]
