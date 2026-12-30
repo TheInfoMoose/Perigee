@@ -34,6 +34,69 @@ pub const WINDOWS_SESSION_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Maximum time to wait for a Windows capture worker to exit politely after closing its stdin pipe.
 pub const WINDOWS_WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum consecutive DXGI connect failures tolerated by a Windows `capture-worker` before
+/// exiting so the Session-0 broker can respawn a fresh worker.
+pub const WINDOWS_WORKER_MAX_CONNECT_RETRIES: u32 = 20;
+
+/// Action for synchronizing a Windows thread to the active input desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopSyncAction {
+    /// Keep the thread's currently attached cached desktop handle and close the newly opened probe.
+    KeepExisting,
+    /// Attach the thread to the newly opened desktop handle and replace any previously cached handle.
+    SwitchAndReplace,
+}
+
+/// Decides whether the calling thread can reuse its cached input desktop handle or must switch.
+///
+/// Returns [`DesktopSyncAction::KeepExisting`] only when both desktop names are present, non-empty,
+/// and match case-insensitively.
+pub fn decide_desktop_sync_action(
+    current_desktop_name: Option<&str>,
+    input_desktop_name: Option<&str>,
+) -> DesktopSyncAction {
+    match (current_desktop_name, input_desktop_name) {
+        (Some(current), Some(input))
+            if !current.is_empty() && !input.is_empty() && current.eq_ignore_ascii_case(input) =>
+        {
+            DesktopSyncAction::KeepExisting
+        }
+        _ => DesktopSyncAction::SwitchAndReplace,
+    }
+}
+
+/// Recovery decision for a Windows `capture-worker` after a capture or connect failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsWorkerRecoveryAction {
+    /// Stay alive and retry connecting within the current active console session.
+    Retry,
+    /// Exit immediately because the active console session moved away or detached.
+    ExitSessionChanged,
+    /// Exit because consecutive connect failures reached [`WINDOWS_WORKER_MAX_CONNECT_RETRIES`].
+    ExitRetryLimitExceeded,
+}
+
+/// Decides whether a Windows `capture-worker` should retry or exit after a DXGI failure.
+///
+/// Always exits with [`WindowsWorkerRecoveryAction::ExitSessionChanged`] when the active console
+/// session is Session `0`, [`WINDOWS_NO_CONSOLE_SESSION`], or no longer matches `worker_session_id`.
+pub fn decide_windows_worker_recovery(
+    worker_session_id: u32,
+    active_console_session_id: u32,
+    consecutive_connect_failures: u32,
+) -> WindowsWorkerRecoveryAction {
+    if active_console_session_id == 0
+        || active_console_session_id == WINDOWS_NO_CONSOLE_SESSION
+        || active_console_session_id != worker_session_id
+    {
+        return WindowsWorkerRecoveryAction::ExitSessionChanged;
+    }
+    if consecutive_connect_failures >= WINDOWS_WORKER_MAX_CONNECT_RETRIES {
+        return WindowsWorkerRecoveryAction::ExitRetryLimitExceeded;
+    }
+    WindowsWorkerRecoveryAction::Retry
+}
+
 /// Action to take for the current Windows WTS console session state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsSessionDecision {
@@ -572,6 +635,7 @@ impl FrameCapturer for WindowsWorkerCapturer {
 
 #[cfg(target_os = "windows")]
 mod win32_wts {
+    use std::cell::RefCell;
     use std::fs::File;
     use std::os::windows::io::FromRawHandle;
     use std::process::{Command, Stdio};
@@ -594,17 +658,20 @@ mod win32_wts {
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW,
         DESKTOP_ENUMERATE, DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
-        DESKTOP_WRITEOBJECTS, GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop,
-        UOI_NAME,
+        DESKTOP_WRITEOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop,
+        SetThreadDesktop, UOI_NAME,
     };
     use windows::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
-        OpenProcessToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
-        TerminateProcess, WaitForSingleObject,
+        GetCurrentThreadId, OpenProcessToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOW, TerminateProcess, WaitForSingleObject,
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{SpawnedWindowsWorker, WindowsWorkerCommand, WindowsWorkerSpawner};
+    use super::{
+        DesktopSyncAction, SpawnedWindowsWorker, WindowsWorkerCommand, WindowsWorkerSpawner,
+        decide_desktop_sync_action,
+    };
     use crate::HostCodec;
 
     /// RAII wrapper around an owned Win32 kernel [`HANDLE`] ensuring zero handle leaks on error.
@@ -910,9 +977,69 @@ mod win32_wts {
         }
     }
 
+    /// Per-thread cached Win32 input desktop handle so repeated `sync_thread_to_input_desktop`
+    /// calls on the same desktop reuse the attached handle without leaking `HDESK` objects, while
+    /// detaching and closing prior handles cleanly on desktop switch or thread exit.
+    struct ThreadDesktopState {
+        initial_desktop: Option<HDESK>,
+        owned_desktop: Option<OwnedDesktop>,
+        desktop_name: Option<String>,
+    }
+
+    impl ThreadDesktopState {
+        fn new() -> Self {
+            // SAFETY: `GetCurrentThreadId` takes no pointers and `GetThreadDesktop` returns the
+            // calling thread's system-owned desktop handle without transferring ownership.
+            let initial_desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.ok();
+            Self {
+                initial_desktop,
+                owned_desktop: None,
+                desktop_name: None,
+            }
+        }
+    }
+
+    impl Drop for ThreadDesktopState {
+        fn drop(&mut self) {
+            if let Some(owned) = self.owned_desktop.take() {
+                if let Some(initial) = self.initial_desktop
+                    && !initial.is_invalid()
+                {
+                    // SAFETY: `initial` is the calling thread's original system-owned desktop
+                    // handle captured via `GetThreadDesktop`; reattaching it detaches `owned` so
+                    // `CloseDesktop` succeeds without `ERROR_BUSY`. `initial` is never closed.
+                    let _ = unsafe { SetThreadDesktop(initial) };
+                }
+                drop(owned);
+            }
+        }
+    }
+
+    thread_local! {
+        static THREAD_DESKTOP: RefCell<ThreadDesktopState> = RefCell::new(ThreadDesktopState::new());
+    }
+
+    /// Queries the calling process's WTS session ID and the active physical console WTS session ID.
+    pub fn query_worker_session_ids() -> Result<(u32, u32)> {
+        let mut worker_sid: u32 = 0;
+        // SAFETY: `GetCurrentProcessId` takes no pointers; `ProcessIdToSessionId` writes into the
+        // valid stack-allocated `worker_sid` out-pointer.
+        unsafe {
+            ProcessIdToSessionId(GetCurrentProcessId(), &mut worker_sid)
+                .context("ProcessIdToSessionId failed for current process")?;
+        }
+        // SAFETY: `WTSGetActiveConsoleSessionId` takes no pointers and is thread-safe.
+        let active_console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        Ok((worker_sid, active_console_sid))
+    }
+
     /// Attaches the calling thread to the currently active Windows input desktop (such as
     /// `WinSta0\Default` or `WinSta0\Winlogon` for lock screen / UAC prompts) and returns its
     /// desktop name when available.
+    ///
+    /// Caches the attached `HDESK` handle per thread so repeated calls on the same desktop close
+    /// the temporary probe handle immediately without calling `SetThreadDesktop` or leaking kernel
+    /// handles.
     pub fn sync_thread_to_input_desktop() -> Result<Option<String>> {
         let access = DESKTOP_ACCESS_FLAGS(
             DESKTOP_READOBJECTS.0
@@ -924,17 +1051,17 @@ mod win32_wts {
         );
         // SAFETY: `OpenInputDesktop` takes only value flags and returns a new desktop handle on
         // success, which is immediately wrapped in `OwnedDesktop` for RAII `CloseDesktop`.
-        let hdesk = OwnedDesktop(
+        let new_hdesk = OwnedDesktop(
             unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) }
                 .context("OpenInputDesktop failed")?,
         );
 
         let mut needed_bytes: u32 = 0;
-        // SAFETY: `hdesk.raw()` is a valid owned desktop handle; passing `None` queries the
+        // SAFETY: `new_hdesk.raw()` is a valid owned desktop handle; passing `None` queries the
         // required byte size into `needed_bytes`.
         let _ = unsafe {
             GetUserObjectInformationW(
-                HANDLE(hdesk.raw().0),
+                HANDLE(new_hdesk.raw().0),
                 UOI_NAME,
                 None,
                 0,
@@ -950,7 +1077,7 @@ mod win32_wts {
             // across `GetUserObjectInformationW`.
             let info_res = unsafe {
                 GetUserObjectInformationW(
-                    HANDLE(hdesk.raw().0),
+                    HANDLE(new_hdesk.raw().0),
                     UOI_NAME,
                     Some(name_buf.as_mut_ptr().cast::<core::ffi::c_void>()),
                     (name_buf.len() * 2) as u32,
@@ -971,14 +1098,36 @@ mod win32_wts {
             None
         };
 
-        // SAFETY: `hdesk.raw()` is a valid desktop handle opened via `OpenInputDesktop`.
-        unsafe { SetThreadDesktop(hdesk.raw()) }.context("SetThreadDesktop failed")?;
-        Ok(desktop_name)
+        let action = THREAD_DESKTOP.with(|cell| {
+            let state = cell.borrow();
+            decide_desktop_sync_action(state.desktop_name.as_deref(), desktop_name.as_deref())
+        });
+
+        match action {
+            DesktopSyncAction::KeepExisting => {
+                drop(new_hdesk);
+                Ok(desktop_name)
+            }
+            DesktopSyncAction::SwitchAndReplace => {
+                // SAFETY: `new_hdesk.raw()` is a valid desktop handle opened via
+                // `OpenInputDesktop`. Calling `SetThreadDesktop` before mutating thread-local
+                // state keeps prior state intact on error and detaches any previously attached
+                // handle on success so closing it does not fail with `ERROR_BUSY`.
+                unsafe { SetThreadDesktop(new_hdesk.raw()) }.context("SetThreadDesktop failed")?;
+                let previous_desktop = THREAD_DESKTOP.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    state.desktop_name = desktop_name.clone();
+                    state.owned_desktop.replace(new_hdesk)
+                });
+                drop(previous_desktop);
+                Ok(desktop_name)
+            }
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
-pub use win32_wts::{Win32WtsSpawner, sync_thread_to_input_desktop};
+pub use win32_wts::{Win32WtsSpawner, query_worker_session_ids, sync_thread_to_input_desktop};
 
 #[cfg(test)]
 mod tests {
@@ -1342,5 +1491,229 @@ mod tests {
         stopper.stop();
         assert!(stopper.is_stopped());
         assert!(capturer.capture_next_frame().is_err());
+    }
+
+    #[test]
+    fn test_decide_desktop_sync_action_reuses_same_desktop_and_switches_on_change() {
+        assert_eq!(
+            decide_desktop_sync_action(None, Some("Default")),
+            DesktopSyncAction::SwitchAndReplace
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some("Default"), Some("Default")),
+            DesktopSyncAction::KeepExisting
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some("Default"), Some("default")),
+            DesktopSyncAction::KeepExisting
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some("Winlogon"), Some("WINLOGON")),
+            DesktopSyncAction::KeepExisting
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some("Default"), Some("Winlogon")),
+            DesktopSyncAction::SwitchAndReplace
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some("Winlogon"), Some("Default")),
+            DesktopSyncAction::SwitchAndReplace
+        );
+        assert_eq!(
+            decide_desktop_sync_action(None, None),
+            DesktopSyncAction::SwitchAndReplace
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some("Default"), None),
+            DesktopSyncAction::SwitchAndReplace
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some("Default"), Some("")),
+            DesktopSyncAction::SwitchAndReplace
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some(""), Some("")),
+            DesktopSyncAction::SwitchAndReplace
+        );
+        assert_eq!(
+            decide_desktop_sync_action(Some(""), Some("Default")),
+            DesktopSyncAction::SwitchAndReplace
+        );
+    }
+
+    #[test]
+    fn test_decide_windows_worker_recovery_exits_on_session_mismatch_or_retry_cap() {
+        assert_eq!(
+            decide_windows_worker_recovery(1, 1, 0),
+            WindowsWorkerRecoveryAction::Retry
+        );
+        assert_eq!(
+            decide_windows_worker_recovery(1, 1, WINDOWS_WORKER_MAX_CONNECT_RETRIES - 1),
+            WindowsWorkerRecoveryAction::Retry
+        );
+        assert_eq!(
+            decide_windows_worker_recovery(1, 1, WINDOWS_WORKER_MAX_CONNECT_RETRIES),
+            WindowsWorkerRecoveryAction::ExitRetryLimitExceeded
+        );
+        assert_eq!(
+            decide_windows_worker_recovery(1, 1, WINDOWS_WORKER_MAX_CONNECT_RETRIES + 5),
+            WindowsWorkerRecoveryAction::ExitRetryLimitExceeded
+        );
+        assert_eq!(
+            decide_windows_worker_recovery(1, 0, 0),
+            WindowsWorkerRecoveryAction::ExitSessionChanged
+        );
+        assert_eq!(
+            decide_windows_worker_recovery(1, WINDOWS_NO_CONSOLE_SESSION, 0),
+            WindowsWorkerRecoveryAction::ExitSessionChanged
+        );
+        assert_eq!(
+            decide_windows_worker_recovery(1, 2, 0),
+            WindowsWorkerRecoveryAction::ExitSessionChanged
+        );
+        assert_eq!(
+            decide_windows_worker_recovery(1, 2, WINDOWS_WORKER_MAX_CONNECT_RETRIES),
+            WindowsWorkerRecoveryAction::ExitSessionChanged
+        );
+    }
+
+    #[test]
+    fn test_windows_worker_capturer_recovers_from_blocking_worker_exit_on_session_switch() {
+        struct BlockingFakeSpawner {
+            active_session: Arc<AtomicU32>,
+            spawned_sessions: Arc<Mutex<Vec<u32>>>,
+            terminated_sessions: Arc<Mutex<Vec<u32>>>,
+            session1_stdout_writer: Arc<Mutex<Option<InMemoryPipeWriter>>>,
+        }
+
+        impl WindowsWorkerSpawner for BlockingFakeSpawner {
+            fn active_console_session_id(&mut self) -> Result<u32> {
+                Ok(self.active_session.load(Ordering::Acquire))
+            }
+
+            fn spawn_worker(
+                &mut self,
+                session_id: u32,
+                _command: &WindowsWorkerCommand,
+                _output: usize,
+                _codec: HostCodec,
+            ) -> Result<SpawnedWindowsWorker> {
+                self.spawned_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(session_id);
+
+                let (_stdin_reader, stdin_writer) = in_memory_pipe();
+                let (stdout_reader, mut stdout_writer) = in_memory_pipe();
+
+                let pixel_fill = (session_id as u8).saturating_mul(41);
+                let frame = CapturedFrame {
+                    frame_index: session_id as u64,
+                    timestamp_us: 10_000 * session_id as u64,
+                    display_id: 1,
+                    width: 4,
+                    height: 2,
+                    stride: 16,
+                    pixel_format: PixelFormat::Bgra8,
+                    data: vec![pixel_fill; 32],
+                    is_dmabuf_or_metal_handle: false,
+                };
+                write_worker_frame(&mut stdout_writer, &frame).expect("write worker frame");
+
+                if session_id == 1 {
+                    // Keep Session 1's stdout write end open so the second `capture_next_frame()`
+                    // blocks in `read_worker_message` until the background thread simulates worker
+                    // exit on `ExitSessionChanged`.
+                    *self
+                        .session1_stdout_writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(stdout_writer);
+                } else {
+                    drop(stdout_writer);
+                }
+
+                let terminated_sessions = self.terminated_sessions.clone();
+                let terminator = Box::new(move |_timeout: Duration| {
+                    terminated_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(session_id);
+                });
+
+                Ok(SpawnedWindowsWorker {
+                    session_id,
+                    stdin: Box::new(stdin_writer),
+                    stdout: Box::new(stdout_reader),
+                    terminator,
+                })
+            }
+        }
+
+        let active_session = Arc::new(AtomicU32::new(1));
+        let spawned_sessions = Arc::new(Mutex::new(Vec::new()));
+        let terminated_sessions = Arc::new(Mutex::new(Vec::new()));
+        let session1_stdout_writer = Arc::new(Mutex::new(None));
+
+        let spawner = BlockingFakeSpawner {
+            active_session: active_session.clone(),
+            spawned_sessions: spawned_sessions.clone(),
+            terminated_sessions: terminated_sessions.clone(),
+            session1_stdout_writer: session1_stdout_writer.clone(),
+        };
+        let command = WindowsWorkerCommand {
+            program: PathBuf::from(r"C:\Program Files\Perigee\perigee-host.exe"),
+            prefix_args: Vec::new(),
+        };
+        let poll_interval = Duration::from_millis(150);
+        let mut capturer = WindowsWorkerCapturer::new_with_spawner(command, 0, Box::new(spawner))
+            .with_codec(HostCodec::Av1)
+            .with_poll_interval(poll_interval);
+
+        // 1. Session 1 spawns and emits its initial frame while leaving stdout open.
+        let frame1 = capturer.capture_next_frame().unwrap();
+        assert_eq!(frame1.data, vec![41u8; 32]);
+        assert_eq!(
+            *spawned_sessions.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![1]
+        );
+
+        // 2. Background thread waits briefly while capture_next_frame() #2 blocks on Session 1's
+        //    open stdout pipe, then switches active_session 1 -> 2 and drops Session 1's stdout
+        //    writer (simulating worker exit on ExitSessionChanged).
+        let bg_active = active_session.clone();
+        let bg_writer = session1_stdout_writer.clone();
+        let switch_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            bg_active.store(2, Ordering::Release);
+            let writer = bg_writer.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(writer);
+        });
+
+        let unblock_start = Instant::now();
+        let frame2 = capturer.capture_next_frame().unwrap();
+        assert!(
+            unblock_start.elapsed() < Duration::from_secs(2),
+            "blocking capture_next_frame() did not unblock within 2s on worker stdout EOF"
+        );
+        switch_thread.join().expect("join session-switch thread");
+
+        assert_eq!(frame2.data, frame1.data);
+        assert_eq!(frame2.frame_index, frame1.frame_index + 1);
+        assert_eq!(
+            *terminated_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            vec![1]
+        );
+
+        // 3. After poll_interval elapses, the next capture_next_frame() spawns Session 2 and
+        //    delivers Session 2's frame.
+        std::thread::sleep(poll_interval + Duration::from_millis(10));
+        let frame3 = capturer.capture_next_frame().unwrap();
+        assert_eq!(frame3.data, vec![82u8; 32]);
+        assert_eq!(
+            *spawned_sessions.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![1, 2]
+        );
     }
 }

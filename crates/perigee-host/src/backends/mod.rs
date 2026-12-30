@@ -132,13 +132,15 @@ pub use windows::{
     translate_input_event_to_win32, translate_input_event_to_win32_in_layout,
 };
 pub use windows_worker::{
-    SpawnedWindowsWorker, WINDOWS_NO_CONSOLE_SESSION, WINDOWS_SESSION_POLL_INTERVAL,
-    WINDOWS_WORKER_EXIT_TIMEOUT, WindowsSessionDecision, WindowsWorkerCapturer,
-    WindowsWorkerCommand, WindowsWorkerInputInjector, WindowsWorkerSpawner, WindowsWorkerStopper,
-    decide_windows_session_action,
+    DesktopSyncAction, SpawnedWindowsWorker, WINDOWS_NO_CONSOLE_SESSION,
+    WINDOWS_SESSION_POLL_INTERVAL, WINDOWS_WORKER_EXIT_TIMEOUT, WINDOWS_WORKER_MAX_CONNECT_RETRIES,
+    WindowsSessionDecision, WindowsWorkerCapturer, WindowsWorkerCommand,
+    WindowsWorkerInputInjector, WindowsWorkerRecoveryAction, WindowsWorkerSpawner,
+    WindowsWorkerStopper, decide_desktop_sync_action, decide_windows_session_action,
+    decide_windows_worker_recovery,
 };
 #[cfg(target_os = "windows")]
-pub use windows_worker::{Win32WtsSpawner, sync_thread_to_input_desktop};
+pub use windows_worker::{Win32WtsSpawner, query_worker_session_ids, sync_thread_to_input_desktop};
 #[cfg(target_os = "linux")]
 pub use worker::{WorkerCapturer, WorkerCommand, WorkerStopper};
 pub use worker_pipe::{
