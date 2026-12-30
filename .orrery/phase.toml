@@ -1,27 +1,19 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "19a"
+phase = "19b"
 
 [[queue]]
-step = "19AA"
-item = "TASK-0245"
+step = "19BA"
+item = "TASK-0252"
 
 [[queue]]
-step = "19AB"
-item = "TASK-0246"
+step = "19BB"
+item = "TASK-0253"
 
 [[queue]]
-step = "19AC"
-item = "TASK-0247"
+step = "19BC"
+item = "TASK-0254"
 
 [[queue]]
-step = "19AD"
-item = "TASK-0248"
-
-[[queue]]
-step = "19AE"
-item = "TASK-0249"
-
-[[queue]]
-user = "19AF"
-title = "Push Phase 19a commits, confirm green CI across Linux/Windows/macOS (including windows-latest & macos-latest Clippy -D warnings and zero cargo::unused_dependencies — BUG-0119, BUG-0124, TASK-0240), and run live Windows PerigeeHost LocalSystem service (WinSta0\\Default + UAC/lock WinSta0\\Winlogon) + Linux/Windows TUI & streaming checks (BUG-0076, BUG-0113, BUG-0114, BUG-0118, BUG-0121, FEAT-0005, FEAT-0010)"
+user = "19BD"
+title = "Push Phase 19b commits, confirm green cross-platform CI/Clippy (BUG-0119, BUG-0124, BUG-0128, TASK-0175, TASK-0240), and run live Windows LocalSystem WTS service (BUG-0076, BUG-0129, BUG-0130, FEAT-0010) + carried-over Linux/Windows TUI & streaming checks (BUG-0113, BUG-0114, BUG-0118, BUG-0121, FEAT-0005, FEAT-0006) per USER_STEPS.md"

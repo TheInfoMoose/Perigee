@@ -86,3 +86,10 @@ title = "Prune dead wire variants (VideoCodec::H265, AudioCodec::Pcm16Le, Contro
 status = "closed"
 severity = "medium"
 created_at = "2026-12-30T00:41:11Z"
+
+[[items.tasks]]
+id = "TASK-0252"
+title = 'Gate use anyhow::bail; under #[cfg(not(target_os = "windows"))] in perigee-client/src/decode.rs to fix Windows Clippy unused_imports (BUG-0128, TASK-0175)'
+status = "open"
+severity = "medium"
+created_at = "2026-12-30T05:03:59Z"

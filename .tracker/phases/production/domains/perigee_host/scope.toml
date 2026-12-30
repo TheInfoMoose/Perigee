@@ -284,3 +284,17 @@ title = "Remove unreachable ControlMessage wildcard arm in daemon.rs"
 status = "closed"
 severity = "high"
 created_at = "2026-12-30T01:47:07Z"
+
+[[items.tasks]]
+id = "TASK-0253"
+title = "Add thread-local Win32 HDESK caching (BUG-0129), cross-platform desktop-sync & worker-recovery decision helpers, query_worker_session_ids, and blocking-pipe session-switch recovery tests in windows_worker.rs and backends/mod.rs (BUG-0129, BUG-0130, BUG-0076, FEAT-0010)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-30T05:03:59Z"
+
+[[items.tasks]]
+id = "TASK-0254"
+title = "Wire session-mismatch & bounded-retry clean exit (BUG-0130) and remove redundant pre-break desktop sync (BUG-0129) in Windows HostTool::CaptureWorker (BUG-0129, BUG-0130, BUG-0076, FEAT-0010)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-30T05:03:59Z"
