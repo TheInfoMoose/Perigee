@@ -31,6 +31,9 @@
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
       <Component Id="HostExecutable" Guid="B52E6C18-5F41-4E2A-9B0D-7A1E8C4D2F02">
         <File Id="PerigeeHostExe" Source="$(var.BinDir)\perigee-host.exe" KeyPath="yes" />
+        <!-- By default perigee-host binds loopback-only (127.0.0.1:4433). To expose it on a
+             VPN or LAN interface, add the interface/bind CLI arguments to the service ImagePath
+             or set the PERIGEE_BIND_INTERFACE / PERIGEE_BIND_ADDR machine environment variables. -->
         <ServiceInstall
           Id="PerigeeHostService"
           Name="PerigeeHost"
@@ -39,8 +42,8 @@
           Type="ownProcess"
           Start="auto"
           ErrorControl="normal"
-          Account="NT AUTHORITY\LocalService"
-          Arguments='--config-dir "[CommonAppDataFolder]Perigee"' />
+          Account="LocalSystem"
+          Arguments='--config-dir "[CommonAppDataFolder]Perigee" --media follow-seat --codec av1' />
         <ServiceControl
           Id="ControlPerigeeHostService"
           Name="PerigeeHost"
@@ -74,7 +77,6 @@
         <CreateFolder>
           <Permission User="SYSTEM" GenericAll="yes" />
           <Permission User="Administrators" GenericAll="yes" />
-          <Permission Domain="NT AUTHORITY" User="LocalService" GenericAll="yes" />
         </CreateFolder>
       </Component>
     </ComponentGroup>

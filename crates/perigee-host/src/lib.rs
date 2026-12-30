@@ -140,9 +140,10 @@ pub enum MediaMode {
     /// (`ext-image-copy-capture-v1`, output 0), inject input through `/dev/uinput`, and send
     /// compressed AV1 frames at [`daemon::LIVE_AV1_FPS`].
     Live,
-    /// Linux only: follow logind's active session on seat0 (greeter → user → greeter) through a
-    /// `capture-worker` running as that session's user; input through `/dev/uinput`. For the
-    /// packaged service.
+    /// Linux (`seat0` via logind) and Windows (active WTS console session): follow the active
+    /// interactive desktop session (greeter/lock screen -> user -> greeter/lock screen) through a
+    /// `capture-worker` subprocess; input via `/dev/uinput` on Linux or `SendInput` over the
+    /// worker's stdin pipe on Windows. For packaged services.
     FollowSeat,
 }
 

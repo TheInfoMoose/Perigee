@@ -57,8 +57,10 @@ Options:
   --config-dir <DIR>    Directory holding identity.key and trusted_clients
                         (default: PERIGEE_CONFIG_DIR, else ~/.config/perigee)
   --media <MODE>        standin (default; synthetic frames, logged input), live (Linux:
-                        capture this Wayland session, inject input via /dev/uinput), or
-                        follow-seat (Linux service: follow seat0's active session, greeter included)
+                        capture this Wayland session, inject input via /dev/uinput; Windows:
+                        DXGI capture and SendInput), or follow-seat (Linux: follow seat0's
+                        active session, greeter included; Windows: follow the active WTS
+                        console session via capture-worker)
   --codec <av1|h264|raw>
                         av1 (default for live/follow-seat; AV1 primary with H.264 fallback,
                         30 fps), h264 (H.264 baseline, 30 fps), or raw
@@ -687,7 +689,7 @@ fn watch_lifeline<R: std::io::Read + Send + 'static>(
 }
 
 /// Returns the `(max_frame_bytes, frame_interval)` budget for `capture-worker` under `codec`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn worker_frame_budget_and_interval(codec: HostCodec) -> (usize, Duration) {
     match codec {
         HostCodec::Raw => (
@@ -695,7 +697,7 @@ fn worker_frame_budget_and_interval(codec: HostCodec) -> (usize, Duration) {
             Duration::from_nanos(1_000_000_000 / u64::from(crate::daemon::LIVE_RAW_FPS)),
         ),
         HostCodec::Av1 | HostCodec::H264 => (
-            crate::backends::worker::WORKER_MAX_PIPE_FRAME_BYTES,
+            crate::backends::worker_pipe::WORKER_MAX_PIPE_FRAME_BYTES,
             Duration::from_nanos(1_000_000_000 / u64::from(crate::daemon::LIVE_AV1_FPS)),
         ),
     }
@@ -704,7 +706,7 @@ fn worker_frame_budget_and_interval(codec: HostCodec) -> (usize, Duration) {
 /// Prepares a captured frame for the `capture-worker` pipe under `codec`: returns tightly packed
 /// frames within the codec's byte budget untouched, and otherwise packs/fits them via
 /// [`crate::fit_raw_frame`].
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn prepare_worker_frame(
     frame: &crate::CapturedFrame,
     codec: HostCodec,
@@ -926,8 +928,132 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
             HostTool::CaptureBroker { .. } => {
                 bail!("capture-broker is only supported on Linux")
             }
-            HostTool::CaptureWorker { .. } => {
-                bail!("capture-worker is only supported on Linux")
+            HostTool::CaptureWorker { output, codec, .. } => {
+                use crate::HostInputInjector;
+                use crate::backends::FrameCapturer;
+                use std::io::Write;
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                let injector = Arc::new(crate::backends::WindowsSendInputInjector::new_live(
+                    1920, 1080,
+                ));
+
+                let input_stop = Arc::clone(&stop_flag);
+                let input_injector = Arc::clone(&injector);
+                let _input_thread = std::thread::spawn(move || {
+                    let mut stdin = std::io::stdin().lock();
+                    loop {
+                        match crate::backends::worker_pipe::read_worker_input_event(&mut stdin) {
+                            Ok(Some(event)) => {
+                                if let Err(err) = crate::backends::sync_thread_to_input_desktop() {
+                                    warn!(
+                                        error = %err,
+                                        "capture-worker: failed to sync input thread to input desktop"
+                                    );
+                                }
+                                if let Err(err) = input_injector.inject_input(&event) {
+                                    warn!(error = %err, "capture-worker: SendInput failed");
+                                }
+                            }
+                            Ok(None) => {
+                                info!("capture-worker: parent closed stdin; exiting");
+                                input_stop.store(true, Ordering::Release);
+                                std::process::exit(0);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "capture-worker: stdin input pipe closed with error; exiting"
+                                );
+                                input_stop.store(true, Ordering::Release);
+                                std::process::exit(0);
+                            }
+                        }
+                    }
+                });
+
+                let mut stdout = std::io::stdout().lock();
+                let (_, frame_interval) = worker_frame_budget_and_interval(*codec);
+                while !stop_flag.load(Ordering::Acquire) {
+                    if let Err(err) = crate::backends::sync_thread_to_input_desktop() {
+                        warn!(
+                            output = *output,
+                            error = %err,
+                            "capture-worker: failed to sync capture thread to input desktop"
+                        );
+                    }
+                    let mut capturer =
+                        match crate::backends::WindowsDxgiCapturer::connect_live(*output) {
+                            Ok(capturer) => capturer,
+                            Err(err) => {
+                                warn!(
+                                    output = *output,
+                                    error = %err,
+                                    "capture-worker: DXGI connect_live failed; retrying"
+                                );
+                                std::thread::sleep(Duration::from_millis(250));
+                                continue;
+                            }
+                        };
+                    if let Ok(monitors) = crate::backends::enumerate_windows_outputs()
+                        && !monitors.is_empty()
+                    {
+                        let active_monitor_id = monitors
+                            .get(*output)
+                            .map(|m| m.monitor_id)
+                            .unwrap_or((*output as u32).saturating_add(1));
+                        injector.set_output_layout(monitors.clone(), active_monitor_id);
+                        let layout_msg = perigee_protocol::WireMessage::Topology(
+                            perigee_protocol::TopologyMessage::DisplayLayout { monitors },
+                        );
+                        let framed = perigee_protocol::encode_length_prefixed(&layout_msg)?;
+                        if stdout
+                            .write_all(&framed)
+                            .and_then(|()| stdout.flush())
+                            .is_err()
+                        {
+                            return Ok("capture-worker: the reader closed the pipe".to_string());
+                        }
+                    }
+                    while !stop_flag.load(Ordering::Acquire) {
+                        let loop_start = std::time::Instant::now();
+                        let frame = match capturer.capture_next_frame() {
+                            Ok(frame) => frame,
+                            Err(err) => {
+                                warn!(
+                                    output = *output,
+                                    error = %err,
+                                    "capture-worker: DXGI capture error; reattaching desktop"
+                                );
+                                if let Err(desktop_err) =
+                                    crate::backends::sync_thread_to_input_desktop()
+                                {
+                                    warn!(
+                                        output = *output,
+                                        error = %desktop_err,
+                                        "capture-worker: failed to reattach capture thread to input desktop"
+                                    );
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                                break;
+                            }
+                        };
+                        injector.set_screen_size(frame.width, frame.height);
+                        let prepared = prepare_worker_frame(&frame, *codec)?;
+                        if crate::backends::worker_pipe::write_worker_frame(&mut stdout, &prepared)
+                            .is_err()
+                            || stdout.flush().is_err()
+                        {
+                            return Ok("capture-worker: the reader closed the pipe".to_string());
+                        }
+                        let remaining = frame_interval.saturating_sub(loop_start.elapsed());
+                        if !remaining.is_zero() {
+                            std::thread::sleep(remaining);
+                        }
+                    }
+                }
+                std::process::exit(0);
             }
             HostTool::InputTest | HostTool::HeadlessCheck => {
                 bail!("input-test and headless-check are Linux only")
@@ -2056,7 +2182,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn test_prepare_worker_frame_preserves_full_res_under_av1_and_fits_raw() {
         let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
@@ -2064,7 +2190,7 @@ mod tests {
         assert_eq!(
             worker_frame_budget_and_interval(HostCodec::Av1),
             (
-                crate::backends::worker::WORKER_MAX_PIPE_FRAME_BYTES,
+                crate::backends::worker_pipe::WORKER_MAX_PIPE_FRAME_BYTES,
                 Duration::from_nanos(1_000_000_000 / 30),
             )
         );
@@ -2312,13 +2438,44 @@ mod tests {
             .is_err()
         );
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             assert_eq!(
                 worker_frame_budget_and_interval(HostCodec::H264),
                 worker_frame_budget_and_interval(HostCodec::Av1)
             );
         }
+    }
+
+    #[test]
+    fn test_follow_seat_cli_parsing_and_usage_mentions_windows() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_host_args(&s(&["--media", "follow-seat"]), HostOptions::default()).unwrap(),
+            HostCommand::Run(HostOptions {
+                media: MediaMode::FollowSeat,
+                codec: HostCodec::Av1,
+                ..HostOptions::default()
+            })
+        );
+        assert_eq!(
+            parse_host_args(
+                &s(&["capture-worker", "--output", "1", "--codec", "h264"]),
+                HostOptions::default(),
+            )
+            .unwrap(),
+            HostCommand::Tool(HostTool::CaptureWorker {
+                output: 1,
+                capture_mode: CaptureMode::Auto,
+                codec: HostCodec::H264,
+            })
+        );
+        assert!(HOST_USAGE.contains("follow-seat"));
+        assert!(HOST_USAGE.contains("Linux"));
+        assert!(HOST_USAGE.contains("seat0"));
+        assert!(HOST_USAGE.contains("Windows"));
+        assert!(HOST_USAGE.contains("WTS"));
     }
 
     #[test]

@@ -570,7 +570,33 @@ impl HostSessionEngine {
         ))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// Windows follow-seat media: a WTS console-session `capture-worker` spawned into the active
+    /// interactive session (DXGI capture + `SendInput` over stdin/stdout pipes), encoded with
+    /// Media Foundation AV1/H.264.
+    #[cfg(target_os = "windows")]
+    fn build_follow_seat_media(
+        encoder_config: EncoderConfig,
+        codec: HostCodec,
+        output_index: usize,
+        _capture_mode: CaptureMode,
+        _broker_socket: Option<PathBuf>,
+    ) -> Result<SessionMedia> {
+        let command = crate::backends::WindowsWorkerCommand::current()?;
+        let worker = crate::backends::WindowsWorkerCapturer::new_with_spawner(
+            command,
+            output_index,
+            Box::new(crate::backends::Win32WtsSpawner),
+        )
+        .with_codec(codec);
+        let stopper = worker.stopper();
+        let capture_stop: CaptureStop = Arc::new(move || stopper.stop());
+        let input_injector: Arc<dyn HostInputInjector> = worker.input_injector();
+        let capturer: Box<dyn FrameCapturer> = Box::new(worker);
+        let encoder = Self::build_live_encoder(encoder_config, codec)?;
+        Ok((capturer, encoder, input_injector, None, Some(capture_stop)))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     fn build_follow_seat_media(
         _encoder_config: EncoderConfig,
         _codec: HostCodec,
@@ -578,7 +604,7 @@ impl HostSessionEngine {
         _capture_mode: CaptureMode,
         _broker_socket: Option<PathBuf>,
     ) -> Result<SessionMedia> {
-        anyhow::bail!("follow-seat media is only implemented on Linux")
+        anyhow::bail!("follow-seat media is only implemented on Linux and Windows")
     }
 
     /// Returns `true` if the session capture engine is currently active.
