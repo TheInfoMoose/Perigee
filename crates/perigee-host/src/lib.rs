@@ -40,32 +40,36 @@ pub use backends::{
     DXGI_FORMAT_R8G8B8A8_UNORM_RAW, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB_RAW, DxgiAcquireOutcome,
     DxgiOutputDesc, DxgiSubresourceLayout, EVDEV_BTN_EXTRA, EVDEV_BTN_LEFT, EVDEV_BTN_MIDDLE,
     EVDEV_BTN_RIGHT, EVDEV_BTN_SIDE, FrameCapturer, IoSurfacePlaneDescriptor,
-    MAX_DXGI_RECOVERY_ATTEMPTS, MacOsCgEventInjector, MacOsIoSurfaceDescriptor,
-    MacOsScreenCaptureKitCapturer, NormalizedPointerCoords, TranslatedCgEvent,
-    TranslatedWin32Input, VK_CONTROL_CODE, VK_LWIN_CODE, VK_MENU_CODE, VK_SHIFT_CODE,
-    WIN32_KEYEVENTF_EXTENDEDKEY, WIN32_KEYEVENTF_KEYUP, WIN32_KEYEVENTF_SCANCODE,
-    WIN32_KEYEVENTF_UNICODE, WIN32_MOUSEEVENTF_ABSOLUTE, WIN32_MOUSEEVENTF_HWHEEL,
-    WIN32_MOUSEEVENTF_LEFTDOWN, WIN32_MOUSEEVENTF_LEFTUP, WIN32_MOUSEEVENTF_MIDDLEDOWN,
-    WIN32_MOUSEEVENTF_MIDDLEUP, WIN32_MOUSEEVENTF_MOVE, WIN32_MOUSEEVENTF_RIGHTDOWN,
-    WIN32_MOUSEEVENTF_RIGHTUP, WIN32_MOUSEEVENTF_VIRTUALDESK, WIN32_MOUSEEVENTF_WHEEL,
-    WIN32_MOUSEEVENTF_XDOWN, WIN32_MOUSEEVENTF_XUP, WIN32_WHEEL_DELTA, WIN32_XBUTTON1,
-    WIN32_XBUTTON2, Win32KeyMapping, Win32OutputLayout, Win32VirtualDesktopBounds,
-    WindowsDxgiCapturer, WindowsDxgiSurfaceDescriptor, WindowsSendInputInjector,
-    build_dxgi_monitor_list, classify_dxgi_acquire_hresult, compute_win32_virtual_desktop_bounds,
-    copy_dxgi_staging_rows, encode_win32_modifier_transitions, enumerate_windows_outputs,
-    format_windows_monitor_list, map_cv_pixel_format_to_wire, map_drm_fourcc_to_pixel_format,
-    map_dxgi_format_to_wire, map_evdev_to_win32_key, map_scancode_to_macos_keycode,
-    map_scancode_to_win32_vk, map_win32_output_pointer_to_virtual_desktop, mouse_button_to_evdev,
+    MAX_DXGI_RECOVERY_ATTEMPTS, MAX_RESIZE_HEIGHT, MAX_RESIZE_SCALE_FACTOR, MAX_RESIZE_WIDTH,
+    MIN_RESIZE_HEIGHT, MIN_RESIZE_SCALE_FACTOR, MIN_RESIZE_WIDTH, MacOsCgEventInjector,
+    MacOsIoSurfaceDescriptor, MacOsScreenCaptureKitCapturer, NormalizedPointerCoords,
+    ResizeOutcome, TranslatedCgEvent, TranslatedWin32Input, VK_CONTROL_CODE, VK_LWIN_CODE,
+    VK_MENU_CODE, VK_SHIFT_CODE, WIN32_KEYEVENTF_EXTENDEDKEY, WIN32_KEYEVENTF_KEYUP,
+    WIN32_KEYEVENTF_SCANCODE, WIN32_KEYEVENTF_UNICODE, WIN32_MOUSEEVENTF_ABSOLUTE,
+    WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_LEFTDOWN, WIN32_MOUSEEVENTF_LEFTUP,
+    WIN32_MOUSEEVENTF_MIDDLEDOWN, WIN32_MOUSEEVENTF_MIDDLEUP, WIN32_MOUSEEVENTF_MOVE,
+    WIN32_MOUSEEVENTF_RIGHTDOWN, WIN32_MOUSEEVENTF_RIGHTUP, WIN32_MOUSEEVENTF_VIRTUALDESK,
+    WIN32_MOUSEEVENTF_WHEEL, WIN32_MOUSEEVENTF_XDOWN, WIN32_MOUSEEVENTF_XUP, WIN32_WHEEL_DELTA,
+    WIN32_XBUTTON1, WIN32_XBUTTON2, Win32DisplayMode, Win32KeyMapping, Win32OutputLayout,
+    Win32VirtualDesktopBounds, WindowsDxgiCapturer, WindowsDxgiSurfaceDescriptor,
+    WindowsSendInputInjector, build_dxgi_monitor_list, classify_dxgi_acquire_hresult,
+    compute_win32_virtual_desktop_bounds, copy_dxgi_staging_rows, diff_monitor_layouts,
+    encode_win32_modifier_transitions, enumerate_windows_outputs, format_windows_monitor_list,
+    map_cv_pixel_format_to_wire, map_drm_fourcc_to_pixel_format, map_dxgi_format_to_wire,
+    map_evdev_to_win32_key, map_scancode_to_macos_keycode, map_scancode_to_win32_vk,
+    map_win32_output_pointer_to_virtual_desktop, mouse_button_to_evdev,
     normalize_pointer_coordinates, normalize_win32_absolute_coords,
-    normalize_win32_virtual_desktop_coords, translate_input_event_to_cg,
-    translate_input_event_to_win32, translate_input_event_to_win32_in_layout,
-    translate_key_to_evdev_scancode, translate_modifiers_to_cg_flags,
+    normalize_win32_virtual_desktop_coords, select_best_win32_display_mode,
+    translate_input_event_to_cg, translate_input_event_to_win32,
+    translate_input_event_to_win32_in_layout, translate_key_to_evdev_scancode,
+    translate_modifiers_to_cg_flags, validate_and_normalize_resize_request,
 };
 
 pub mod daemon;
 pub use daemon::{
     CLIENT_HELLO_TIMEOUT, HostSessionEngine, PerigeeHostDaemon, STANDIN_FRAME_HEIGHT,
-    STANDIN_FRAME_WIDTH, StandInCapturer, host_offered_video_codecs,
+    STANDIN_FRAME_WIDTH, STANDIN_MAX_RESIZE_HEIGHT, STANDIN_MAX_RESIZE_WIDTH, StandInCapturer,
+    host_offered_video_codecs,
 };
 
 pub mod encoder;
@@ -87,9 +91,14 @@ pub use encoder_mf::{
 
 pub mod headless;
 pub use headless::{
-    DrmConnectorStatus, HeadlessProbeReport, format_headless_report, probe_headless_paths,
-    probe_headless_system,
+    DEFAULT_VIRTUAL_DISPLAY_HEIGHT, DEFAULT_VIRTUAL_DISPLAY_REFRESH_HZ,
+    DEFAULT_VIRTUAL_DISPLAY_WIDTH, DEFAULT_VKMS_DEVICE_NAME, DrmConnectorStatus,
+    HeadlessProbeReport, VirtualDisplayConfig, VirtualDisplayHandle, format_headless_report,
+    probe_headless_paths, probe_headless_system, provision_vkms_device_at, teardown_vkms_device_at,
+    validate_virtual_display_config,
 };
+#[cfg(target_os = "linux")]
+pub use headless::{provision_vkms_device, teardown_vkms_device};
 
 pub mod ppm;
 pub use ppm::encode_ppm;
@@ -417,25 +426,34 @@ mod tests {
             }
         }
         if !saw_video {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(2), wire_rx.recv())
-                .await
-                .expect("Timed out waiting for VideoFrameMessage")
-                .expect("wire_rx closed before yielding a frame");
-            match msg {
-                WireMessage::Video(v) => {
-                    assert_eq!(v.width, STANDIN_FRAME_WIDTH);
-                    assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
-                    assert_eq!(v.codec, VideoCodec::RawBgra);
-                    assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
-                    saw_video = true;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !saw_video {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "Timed out waiting for VideoFrameMessage"
+                );
+                let msg = tokio::time::timeout(remaining, wire_rx.recv())
+                    .await
+                    .expect("Timed out waiting for VideoFrameMessage")
+                    .expect("wire_rx closed before yielding a frame");
+                match msg {
+                    WireMessage::Video(v) => {
+                        assert_eq!(v.width, STANDIN_FRAME_WIDTH);
+                        assert_eq!(v.height, STANDIN_FRAME_HEIGHT);
+                        assert_eq!(v.codec, VideoCodec::RawBgra);
+                        assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
+                        saw_video = true;
+                    }
+                    WireMessage::Audio(_) => {
+                        saw_audio = true;
+                    }
+                    WireMessage::Channel(_) => {
+                        saw_channel = true;
+                    }
+                    WireMessage::Topology(_) => {}
+                    _ => {}
                 }
-                WireMessage::Audio(_) => {
-                    saw_audio = true;
-                }
-                WireMessage::Channel(_) => {
-                    saw_channel = true;
-                }
-                _ => {}
             }
         }
         assert!(saw_video, "Capture loop should emit VideoFrameMessage");

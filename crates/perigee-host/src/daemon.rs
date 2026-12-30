@@ -18,12 +18,15 @@ use perigee_channels::VirtualChannelManager;
 use perigee_common::RuntimeEnvironment;
 use perigee_net::{QuicConnectionManager, node_key_to_hex};
 use perigee_protocol::{
-    ControlMessage, HandshakeMessage, MonitorInfo, PixelFormat, VideoCodec, WireMessage,
-    decode_length_prefixed,
+    ControlMessage, HandshakeMessage, MonitorInfo, PixelFormat, TopologyMessage, VideoCodec,
+    WireMessage, decode_length_prefixed,
 };
 
 use crate::audio::HostAudioCapturer;
-use crate::backends::{CaptureMode, FrameCapturer};
+use crate::backends::{
+    CaptureMode, FrameCapturer, LayoutSink, ResizeOutcome, diff_monitor_layouts,
+    validate_and_normalize_resize_request,
+};
 use crate::encoder::{EncoderConfig, VideoEncoder};
 #[cfg(target_os = "linux")]
 use crate::encoder_gst::GstreamerVideoEncoder;
@@ -37,6 +40,12 @@ pub const STANDIN_FRAME_WIDTH: u32 = 320;
 /// Default maximum height for stand-in synthetic frames.
 pub const STANDIN_FRAME_HEIGHT: u32 = 180;
 
+/// Maximum stand-in resize width (`1920x1080x4 = 8.29 MiB < MAX_WIRE_FRAME_BYTES`).
+pub const STANDIN_MAX_RESIZE_WIDTH: u32 = 1920;
+
+/// Maximum stand-in resize height (`1920x1080x4 = 8.29 MiB < MAX_WIRE_FRAME_BYTES`).
+pub const STANDIN_MAX_RESIZE_HEIGHT: u32 = 1080;
+
 /// Non-probing synthetic frame capturer for [`MediaMode::StandIn`].
 ///
 /// Never probes Wayland, X11, CoreGraphics, or DXGI displays; emits deterministic
@@ -46,6 +55,7 @@ pub struct StandInCapturer {
     display_id: u32,
     width: u32,
     height: u32,
+    scale_factor: f32,
     frame_index: u64,
 }
 
@@ -57,6 +67,7 @@ impl StandInCapturer {
             display_id,
             width: width.max(1),
             height: height.max(1),
+            scale_factor: 1.0,
             frame_index: 0,
         }
     }
@@ -79,10 +90,25 @@ impl FrameCapturer for StandInCapturer {
             y: 0,
             width: self.width,
             height: self.height,
-            scale_factor: 1.0,
+            scale_factor: self.scale_factor,
             refresh_rate_hz: 60,
             is_primary: true,
         }])
+    }
+
+    fn apply_resize_request(
+        &mut self,
+        _monitor_id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> Result<ResizeOutcome> {
+        let (validated_w, validated_h, normalized_scale) =
+            validate_and_normalize_resize_request(width, height, scale_factor)?;
+        self.width = validated_w.min(STANDIN_MAX_RESIZE_WIDTH);
+        self.height = validated_h.min(STANDIN_MAX_RESIZE_HEIGHT);
+        self.scale_factor = normalized_scale;
+        Ok(ResizeOutcome::Applied(self.enumerate_monitors()?))
     }
 
     fn capture_next_frame(&mut self) -> Result<CapturedFrame> {
@@ -172,12 +198,23 @@ type ScreenSink = Arc<dyn Fn(u32, u32) + Send + Sync>;
 /// Called when a session stops, to end a capture source the capture thread may be blocked on.
 type CaptureStop = Arc<dyn Fn() + Send + Sync>;
 
-/// A session's capturer, encoder, input injector, optional screen-size sink and optional capture stop.
+/// Latest-wins pending display resize request queued by [`HostSessionEngine::handle_incoming_wire_message`].
+#[derive(Debug, Clone, Copy)]
+struct PendingResizeRequest {
+    monitor_id: u32,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+}
+
+/// A session's capturer, encoder, input injector, optional screen-size sink, optional layout sink,
+/// and optional capture stop.
 type SessionMedia = (
     Box<dyn FrameCapturer>,
     Box<dyn VideoEncoder>,
     Arc<dyn HostInputInjector>,
     Option<ScreenSink>,
+    Option<LayoutSink>,
     Option<CaptureStop>,
 );
 
@@ -206,7 +243,9 @@ pub struct HostSessionEngine {
     stop_tx: Arc<watch::Sender<bool>>,
     frame_interval: Duration,
     screen_sink: Option<ScreenSink>,
+    layout_sink: Option<LayoutSink>,
     capture_stop: Option<CaptureStop>,
+    pending_resize: Arc<std::sync::Mutex<Option<PendingResizeRequest>>>,
 }
 
 impl HostSessionEngine {
@@ -318,38 +357,39 @@ impl HostSessionEngine {
             MediaMode::Live | MediaMode::FollowSeat => LIVE_AV1_FPS,
         };
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)));
-        let (capturer, encoder, input_injector, screen_sink, capture_stop) = match media {
-            MediaMode::StandIn => {
-                let width = encoder_config.width.clamp(1, STANDIN_FRAME_WIDTH);
-                let height = encoder_config.height.clamp(1, STANDIN_FRAME_HEIGHT);
-                encoder_config.width = width;
-                encoder_config.height = height;
-                let capturer: Box<dyn FrameCapturer> =
-                    Box::new(StandInCapturer::new(backend, 1, width, height));
-                let encoder: Box<dyn VideoEncoder> = match codec {
-                    HostCodec::Raw => {
-                        encoder_config.codec = VideoCodec::RawBgra;
-                        Box::new(crate::encoder::RawVideoEncoder::new(encoder_config))
-                    }
-                    HostCodec::Av1 | HostCodec::H264 => {
-                        Self::build_standin_compressed_encoder(encoder_config, codec)?
-                    }
-                };
-                let injector: Arc<dyn HostInputInjector> =
-                    Arc::new(NativeInputInjector::new_standin(backend));
-                (capturer, encoder, injector, None, None)
-            }
-            MediaMode::Live => {
-                Self::build_live_media(encoder_config, codec, output_index, capture_mode)?
-            }
-            MediaMode::FollowSeat => Self::build_follow_seat_media(
-                encoder_config,
-                codec,
-                output_index,
-                capture_mode,
-                broker_socket,
-            )?,
-        };
+        let (capturer, encoder, input_injector, screen_sink, layout_sink, capture_stop) =
+            match media {
+                MediaMode::StandIn => {
+                    let width = encoder_config.width.clamp(1, STANDIN_FRAME_WIDTH);
+                    let height = encoder_config.height.clamp(1, STANDIN_FRAME_HEIGHT);
+                    encoder_config.width = width;
+                    encoder_config.height = height;
+                    let capturer: Box<dyn FrameCapturer> =
+                        Box::new(StandInCapturer::new(backend, 1, width, height));
+                    let encoder: Box<dyn VideoEncoder> = match codec {
+                        HostCodec::Raw => {
+                            encoder_config.codec = VideoCodec::RawBgra;
+                            Box::new(crate::encoder::RawVideoEncoder::new(encoder_config))
+                        }
+                        HostCodec::Av1 | HostCodec::H264 => {
+                            Self::build_standin_compressed_encoder(encoder_config, codec)?
+                        }
+                    };
+                    let injector: Arc<dyn HostInputInjector> =
+                        Arc::new(NativeInputInjector::new_standin(backend));
+                    (capturer, encoder, injector, None, None, None)
+                }
+                MediaMode::Live => {
+                    Self::build_live_media(encoder_config, codec, output_index, capture_mode)?
+                }
+                MediaMode::FollowSeat => Self::build_follow_seat_media(
+                    encoder_config,
+                    codec,
+                    output_index,
+                    capture_mode,
+                    broker_socket,
+                )?,
+            };
         let (stop_tx, _) = watch::channel(false);
         let channel_manager = channel_manager.unwrap_or_else(|| match media {
             MediaMode::StandIn => Arc::new(VirtualChannelManager::new_in_memory()),
@@ -370,7 +410,9 @@ impl HostSessionEngine {
             stop_tx: Arc::new(stop_tx),
             frame_interval,
             screen_sink,
+            layout_sink,
             capture_stop,
+            pending_resize: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -472,6 +514,10 @@ impl HostSessionEngine {
         let screen_sink: ScreenSink = Arc::new(move |width, height| {
             sink_target.set_screen_size(width, height);
         });
+        let layout_target = uinput.clone();
+        let layout_sink: LayoutSink = Arc::new(move |monitors, active_monitor_id| {
+            layout_target.set_output_layout(monitors, active_monitor_id);
+        });
         let capturer: Box<dyn FrameCapturer> = Box::new(wayland_capturer);
         let encoder = Self::build_live_encoder(encoder_config, codec)?;
         let injector: Arc<dyn HostInputInjector> = uinput;
@@ -480,6 +526,7 @@ impl HostSessionEngine {
             encoder,
             injector,
             Some(screen_sink),
+            Some(layout_sink),
             Some(capture_stop),
         ))
     }
@@ -512,10 +559,21 @@ impl HostSessionEngine {
         let screen_sink: ScreenSink = Arc::new(move |width, height| {
             sink_target.set_screen_size(width, height);
         });
+        let layout_target = injector.clone();
+        let layout_sink: LayoutSink = Arc::new(move |monitors, active_monitor_id| {
+            layout_target.set_output_layout(monitors, active_monitor_id);
+        });
         let capturer: Box<dyn FrameCapturer> = Box::new(dxgi_capturer);
         let encoder = Self::build_live_encoder(encoder_config, codec)?;
         let input_injector: Arc<dyn HostInputInjector> = injector;
-        Ok((capturer, encoder, input_injector, Some(screen_sink), None))
+        Ok((
+            capturer,
+            encoder,
+            input_injector,
+            Some(screen_sink),
+            Some(layout_sink),
+            None,
+        ))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -542,13 +600,14 @@ impl HostSessionEngine {
                 .context("failed to create the /dev/uinput devices")?,
         );
         let layout_target = uinput.clone();
+        let layout_sink: LayoutSink = Arc::new(move |monitors, active_monitor_id| {
+            layout_target.set_output_layout(monitors, active_monitor_id);
+        });
         let command = crate::backends::WorkerCommand::current()?;
         let mut worker = crate::backends::WorkerCapturer::new(command, output_index)
             .with_capture_mode(capture_mode)
             .with_codec(codec)
-            .with_layout_sink(Arc::new(move |monitors, active_monitor_id| {
-                layout_target.set_output_layout(monitors, active_monitor_id);
-            }));
+            .with_layout_sink(layout_sink.clone());
         if let Some(path) = broker_socket {
             worker = worker.with_broker_socket(path);
         }
@@ -566,6 +625,7 @@ impl HostSessionEngine {
             encoder,
             injector,
             Some(screen_sink),
+            Some(layout_sink),
             Some(capture_stop),
         ))
     }
@@ -593,7 +653,14 @@ impl HostSessionEngine {
         let input_injector: Arc<dyn HostInputInjector> = worker.input_injector();
         let capturer: Box<dyn FrameCapturer> = Box::new(worker);
         let encoder = Self::build_live_encoder(encoder_config, codec)?;
-        Ok((capturer, encoder, input_injector, None, Some(capture_stop)))
+        Ok((
+            capturer,
+            encoder,
+            input_injector,
+            None,
+            None,
+            Some(capture_stop),
+        ))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -647,7 +714,7 @@ impl HostSessionEngine {
         let _monitor = self
             .channel_manager
             .clipboard_handler
-            .start_clipboard_monitor(outgoing_tx, self.subscribe_stop());
+            .start_clipboard_monitor(outgoing_tx.clone(), self.subscribe_stop());
 
         let session_id = self.session_id.clone();
         let is_active = self.is_active.clone();
@@ -658,23 +725,172 @@ impl HostSessionEngine {
         let force_keyframe = self.force_keyframe_flag.clone();
         let frame_interval = self.frame_interval;
         let screen_sink = self.screen_sink.clone();
+        let layout_sink = self.layout_sink.clone();
+        let pending_resize = self.pending_resize.clone();
 
         tokio::spawn(async move {
             let target_frame_duration = frame_interval;
             let mut sent_size = (0u32, 0u32);
+            let mut last_sent_monitors: Vec<MonitorInfo> = Vec::new();
+
+            // Publish initial authoritative monitor layout before streaming frames.
+            let initial_monitors_task = {
+                let capturer = capturer.clone();
+                tokio::task::spawn_blocking(move || capturer.blocking_lock().enumerate_monitors())
+            };
+            let initial_monitors = tokio::select! {
+                joined = initial_monitors_task => match joined {
+                    Ok(Ok(monitors)) => Some(monitors),
+                    Ok(Err(err)) => {
+                        warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "Initial enumerate_monitors failed; continuing without initial DisplayLayout"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "Initial enumerate_monitors task failed"
+                        );
+                        None
+                    }
+                },
+                _ = stop_rx.changed() => None,
+            };
+            if let Some(monitors) = initial_monitors
+                && !monitors.is_empty()
+            {
+                let layout_msg = WireMessage::Topology(TopologyMessage::DisplayLayout {
+                    monitors: monitors.clone(),
+                });
+                let sent = tokio::select! {
+                    res = outgoing_tx.send(layout_msg) => res.is_ok(),
+                    _ = stop_rx.changed() => false,
+                };
+                if sent {
+                    last_sent_monitors = monitors;
+                } else {
+                    return;
+                }
+            }
 
             while is_active.load(Ordering::Relaxed) && !*stop_rx.borrow() {
                 let loop_start = Instant::now();
+
+                // Drain latest-wins pending resize request asynchronously off the runtime.
+                let next_resize = {
+                    let mut slot = pending_resize
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    slot.take()
+                };
+                if let Some(req) = next_resize {
+                    let resize_task = {
+                        let capturer = capturer.clone();
+                        tokio::task::spawn_blocking(move || {
+                            capturer.blocking_lock().apply_resize_request(
+                                req.monitor_id,
+                                req.width,
+                                req.height,
+                                req.scale_factor,
+                            )
+                        })
+                    };
+                    let resize_res = tokio::select! {
+                        joined = resize_task => match joined {
+                            Ok(res) => Some(res),
+                            Err(err) => {
+                                warn!(
+                                    session_id = %session_id,
+                                    error = %err,
+                                    "Resize worker task failed; continuing session"
+                                );
+                                None
+                            }
+                        },
+                        _ = stop_rx.changed() => break,
+                    };
+                    match resize_res {
+                        Some(Ok(ResizeOutcome::Applied(monitors))) => {
+                            force_keyframe.store(true, Ordering::SeqCst);
+                            if let Some(sink) = &layout_sink
+                                && !monitors.is_empty()
+                            {
+                                let active_id =
+                                    if monitors.iter().any(|m| m.monitor_id == req.monitor_id) {
+                                        req.monitor_id
+                                    } else {
+                                        monitors
+                                            .iter()
+                                            .find(|m| m.is_primary)
+                                            .or_else(|| monitors.first())
+                                            .map(|m| m.monitor_id)
+                                            .unwrap_or(1)
+                                    };
+                                sink(monitors.clone(), active_id);
+                            }
+                            let updates = diff_monitor_layouts(&last_sent_monitors, &monitors);
+                            let mut channel_open = true;
+                            for topo_msg in updates {
+                                let sent = tokio::select! {
+                                    res = outgoing_tx.send(WireMessage::Topology(topo_msg)) => res.is_ok(),
+                                    _ = stop_rx.changed() => {
+                                        channel_open = false;
+                                        break;
+                                    }
+                                };
+                                if !sent {
+                                    channel_open = false;
+                                    break;
+                                }
+                            }
+                            if !channel_open {
+                                break;
+                            }
+                            last_sent_monitors = monitors;
+                        }
+                        Some(Ok(ResizeOutcome::Unsupported(reason))) => {
+                            debug!(
+                                session_id = %session_id,
+                                monitor_id = req.monitor_id,
+                                width = req.width,
+                                height = req.height,
+                                %reason,
+                                "Dynamic display resize unsupported by backend; continuing session"
+                            );
+                        }
+                        Some(Err(err)) => {
+                            warn!(
+                                session_id = %session_id,
+                                monitor_id = req.monitor_id,
+                                width = req.width,
+                                height = req.height,
+                                error = %err,
+                                "Dynamic display resize failed; continuing session"
+                            );
+                        }
+                        None => {}
+                    }
+                }
 
                 let capture_task = {
                     let capturer = capturer.clone();
                     tokio::task::spawn_blocking(move || {
                         let started = Instant::now();
-                        let frame = capturer.blocking_lock().capture_next_frame();
-                        (frame, started.elapsed())
+                        let mut guard = capturer.blocking_lock();
+                        let frame = guard.capture_next_frame();
+                        let monitors = if frame.is_ok() {
+                            guard.enumerate_monitors().ok()
+                        } else {
+                            None
+                        };
+                        (frame, monitors, started.elapsed())
                     })
                 };
-                let (captured, capture_time) = tokio::select! {
+                let (captured, post_capture_monitors, capture_time) = tokio::select! {
                     joined = capture_task => match joined {
                         Ok(result) => result,
                         Err(e) => {
@@ -699,6 +915,31 @@ impl HostSessionEngine {
                         break;
                     }
                 };
+                if let Some(monitors) = post_capture_monitors
+                    && !monitors.is_empty()
+                {
+                    let updates = diff_monitor_layouts(&last_sent_monitors, &monitors);
+                    if !updates.is_empty() {
+                        let mut channel_open = true;
+                        for topo_msg in updates {
+                            let sent = tokio::select! {
+                                res = outgoing_tx.send(WireMessage::Topology(topo_msg)) => res.is_ok(),
+                                _ = stop_rx.changed() => {
+                                    channel_open = false;
+                                    break;
+                                }
+                            };
+                            if !sent {
+                                channel_open = false;
+                                break;
+                            }
+                        }
+                        if !channel_open {
+                            break;
+                        }
+                        last_sent_monitors = monitors;
+                    }
+                }
 
                 let need_keyframe = force_keyframe.swap(false, Ordering::SeqCst);
 
@@ -846,6 +1087,45 @@ impl HostSessionEngine {
                     .route_channel_message(channel_msg)
                     .await?;
             }
+            WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id,
+                width,
+                height,
+                scale_factor,
+            }) => match validate_and_normalize_resize_request(width, height, scale_factor) {
+                Ok((validated_width, validated_height, normalized_scale)) => {
+                    let mut slot = self
+                        .pending_resize
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *slot = Some(PendingResizeRequest {
+                        monitor_id,
+                        width: validated_width,
+                        height: validated_height,
+                        scale_factor: normalized_scale,
+                    });
+                    debug!(
+                        session_id = %self.session_id,
+                        monitor_id,
+                        width = validated_width,
+                        height = validated_height,
+                        scale_factor = normalized_scale,
+                        "Queued non-blocking client ResizeRequest"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        session_id = %self.session_id,
+                        monitor_id,
+                        width,
+                        height,
+                        scale_factor,
+                        error = %err,
+                        "Ignoring invalid client ResizeRequest"
+                    );
+                }
+            },
+            WireMessage::Topology(_) => {}
             _ => {}
         }
         Ok(())
@@ -1685,6 +1965,21 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(16);
             engine.run_capture_loop(tx).await.unwrap();
 
+            let first_msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("Timed out waiting for initial DisplayLayout")
+                .expect("Capture channel closed");
+            match first_msg {
+                WireMessage::Topology(TopologyMessage::DisplayLayout {
+                    monitors: initial_monitors,
+                }) => {
+                    assert_eq!(initial_monitors, monitors);
+                }
+                other => {
+                    panic!("Expected initial TopologyMessage::DisplayLayout, got {other:?}")
+                }
+            }
+
             let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
                 .expect("Timed out waiting for captured frame")
@@ -1785,8 +2080,15 @@ mod tests {
 
         // 3. Receive outbound Video frames pumped over QUIC unidirectional streams and verify zero unsolicited Audio
         let mut video_frames = 0usize;
-        for _ in 0..3 {
-            let msg = tokio::time::timeout(Duration::from_secs(5), client_conn.recv_uni_message())
+        let mut saw_initial_layout = false;
+        let media_deadline = Instant::now() + Duration::from_secs(5);
+        while video_frames < 3 {
+            let remaining = media_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for 3 outbound VideoFrameMessages (saw {video_frames})"
+            );
+            let msg = tokio::time::timeout(remaining, client_conn.recv_uni_message())
                 .await
                 .expect("Timed out waiting for outbound media stream")
                 .expect("Failed to read outbound media stream");
@@ -1798,12 +2100,22 @@ mod tests {
                     assert_eq!(v.payload.len(), (v.stride as usize) * (v.height as usize));
                     video_frames += 1;
                 }
+                WireMessage::Topology(TopologyMessage::DisplayLayout { monitors }) => {
+                    assert_eq!(monitors.len(), 1);
+                    assert_eq!(monitors[0].width, STANDIN_FRAME_WIDTH);
+                    assert_eq!(monitors[0].height, STANDIN_FRAME_HEIGHT);
+                    saw_initial_layout = true;
+                }
                 WireMessage::Audio(a) => {
                     panic!("Unexpected unsolicited WireMessage::Audio over QUIC stream: {a:?}");
                 }
                 _ => {}
             }
         }
+        assert!(
+            saw_initial_layout,
+            "Expected initial TopologyMessage::DisplayLayout over QUIC stream"
+        );
         assert!(
             video_frames >= 3,
             "Expected multiple outbound VideoFrameMessages over QUIC stream"
@@ -2103,11 +2415,24 @@ mod tests {
         assert!(s2.is_running());
         assert_eq!(daemon.active_session_count().await, 1);
 
-        let c2_media = tokio::time::timeout(Duration::from_secs(5), c2.recv_uni_message())
-            .await
-            .expect("Surviving session 2 should continue streaming media")
-            .expect("Failed to receive media on surviving session 2");
-        assert!(matches!(c2_media, WireMessage::Video(_)));
+        let c2_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_c2_video = false;
+        while !saw_c2_video {
+            let remaining = c2_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Surviving session 2 should continue streaming video"
+            );
+            let c2_media = tokio::time::timeout(remaining, c2.recv_uni_message())
+                .await
+                .expect("Surviving session 2 should continue streaming media")
+                .expect("Failed to receive media on surviving session 2");
+            match c2_media {
+                WireMessage::Video(_) => saw_c2_video = true,
+                WireMessage::Topology(TopologyMessage::DisplayLayout { .. }) => {}
+                other => panic!("Unexpected wire message on surviving session 2: {other:?}"),
+            }
+        }
 
         daemon.shutdown_all_sessions().await;
         assert!(!s2.is_running());
@@ -3504,6 +3829,283 @@ mod tests {
             !*session.subscribe_stop().borrow(),
             "stop signal must not fire on Ok(None) buffering"
         );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn test_standin_session_streams_initial_layout_and_applies_resize_request() {
+        let peers = LoopbackPeers::generate().unwrap();
+        let daemon = Arc::new(PerigeeHostDaemon::new(
+            "standin-resize-host".to_string(),
+            CaptureBackendType::WaylandPipeWire,
+        ));
+
+        let listener = QuicServerListener::bind_mtls(
+            "127.0.0.1:0".parse().unwrap(),
+            QuicTransportConfig::default(),
+            peers.server_auth(),
+        )
+        .expect("Failed to bind QUIC listener");
+        let server_addr = listener.local_addr().unwrap();
+
+        let daemon_server = daemon.clone();
+        let server_task = tokio::spawn(async move {
+            let server_conn = listener
+                .accept()
+                .await
+                .expect("Server failed to accept QUIC connection");
+            let session = daemon_server
+                .serve_connection(server_conn)
+                .await
+                .expect("serve_connection should succeed");
+            (listener, session)
+        });
+
+        let client = QuicClientTransport::new(QuicTransportConfig::default());
+        let client_conn = client
+            .connect_mtls(server_addr, peers.client_auth())
+            .await
+            .expect("Client failed to connect");
+
+        client_conn
+            .send_uni_message(&WireMessage::Handshake(HandshakeMessage::ClientHello {
+                protocol_version: 1,
+                client_id: "standin-resize-client".to_string(),
+                client_name: "Resize Test Viewer".to_string(),
+                supported_codecs: vec![VideoCodec::RawBgra],
+            }))
+            .await
+            .expect("Client failed to send ClientHello");
+
+        let auth_resp =
+            tokio::time::timeout(Duration::from_secs(5), client_conn.recv_uni_message())
+                .await
+                .expect("Timed out waiting for AuthResponse")
+                .expect("Failed to receive AuthResponse");
+        assert!(matches!(
+            auth_resp,
+            WireMessage::Handshake(HandshakeMessage::AuthResponse { success: true, .. })
+        ));
+
+        let (_listener, _session) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("Server task timed out")
+            .expect("Server task panicked");
+
+        // 1. Assert initial DisplayLayout reports 320x180.
+        let init_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_initial_layout = false;
+        while !saw_initial_layout {
+            let remaining = init_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for initial 320x180 DisplayLayout"
+            );
+            let msg = tokio::time::timeout(remaining, client_conn.recv_uni_message())
+                .await
+                .expect("Timed out waiting for initial layout")
+                .expect("Failed to read stream");
+            if let WireMessage::Topology(TopologyMessage::DisplayLayout { monitors }) = msg {
+                assert_eq!(monitors.len(), 1);
+                assert_eq!(monitors[0].monitor_id, 1);
+                assert_eq!(monitors[0].width, STANDIN_FRAME_WIDTH);
+                assert_eq!(monitors[0].height, STANDIN_FRAME_HEIGHT);
+                assert_eq!(monitors[0].scale_factor, 1.0);
+                saw_initial_layout = true;
+            }
+        }
+
+        // 2. Send ResizeRequest 800x600 @ 1.5x over a unidirectional stream.
+        client_conn
+            .send_uni_message(&WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 1,
+                width: 800,
+                height: 600,
+                scale_factor: 1.5,
+            }))
+            .await
+            .expect("Client failed to send ResizeRequest");
+
+        // 3. Verify updated DisplayLayout (800x600, scale_factor == 1.5) and subsequent 800x600 keyframe.
+        let resize_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_resized_layout = false;
+        let mut saw_resized_keyframe = false;
+        while !saw_resized_layout || !saw_resized_keyframe {
+            let remaining = resize_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for resized layout ({saw_resized_layout}) and 800x600 keyframe ({saw_resized_keyframe})"
+            );
+            let msg = tokio::time::timeout(remaining, client_conn.recv_uni_message())
+                .await
+                .expect("Timed out waiting for resized media")
+                .expect("Failed to read stream after resize");
+            match msg {
+                WireMessage::Topology(TopologyMessage::DisplayLayout { monitors })
+                    if monitors.len() == 1
+                        && monitors[0].width == 800
+                        && monitors[0].height == 600 =>
+                {
+                    assert_eq!(monitors[0].monitor_id, 1);
+                    assert_eq!(monitors[0].scale_factor, 1.5);
+                    saw_resized_layout = true;
+                }
+                WireMessage::Video(v)
+                    if v.width == 800 && v.height == 600 && !saw_resized_keyframe =>
+                {
+                    assert!(
+                        v.is_keyframe,
+                        "First resized 800x600 VideoFrameMessage must be a keyframe"
+                    );
+                    saw_resized_keyframe = true;
+                }
+                _ => {}
+            }
+        }
+
+        daemon.shutdown_all_sessions().await;
+    }
+
+    #[tokio::test]
+    async fn test_resize_request_rejects_invalid_and_clamps_standin_bounds() {
+        let session = HostSessionEngine::new(
+            "standin-resize-bounds".to_string(),
+            CaptureBackendType::WaylandPipeWire,
+            EncoderConfig {
+                target_fps: 60,
+                ..EncoderConfig::default()
+            },
+        )
+        .expect("HostSessionEngine::new should succeed");
+
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(64);
+        let (video_tx, mut video_rx) = mpsc::channel(64);
+        session
+            .run_capture_loop_with_video(outgoing_tx, video_tx)
+            .await
+            .expect("run_capture_loop_with_video should succeed");
+
+        // Drain initial 320x180 DisplayLayout.
+        let initial = tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
+            .await
+            .expect("Timed out waiting for initial DisplayLayout")
+            .expect("outgoing_rx closed");
+        match initial {
+            WireMessage::Topology(TopologyMessage::DisplayLayout { monitors }) => {
+                assert_eq!(monitors.len(), 1);
+                assert_eq!(monitors[0].width, STANDIN_FRAME_WIDTH);
+                assert_eq!(monitors[0].height, STANDIN_FRAME_HEIGHT);
+            }
+            other => panic!("Expected initial DisplayLayout, got {other:?}"),
+        }
+
+        // Invalid ResizeRequests (0x0 and 99999x99999) must be ignored without stopping the session.
+        session
+            .handle_incoming_wire_message(WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 1,
+                width: 0,
+                height: 0,
+                scale_factor: 1.0,
+            }))
+            .await
+            .expect("Invalid 0x0 ResizeRequest must not fail handle_incoming_wire_message");
+        session
+            .handle_incoming_wire_message(WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 1,
+                width: 99_999,
+                height: 99_999,
+                scale_factor: 2.0,
+            }))
+            .await
+            .expect("Invalid 99999x99999 ResizeRequest must not fail handle_incoming_wire_message");
+        assert!(
+            session.is_running(),
+            "Session must stay active after invalid ResizeRequests"
+        );
+        {
+            let cap = session.capturer.lock().await;
+            let monitors = cap.enumerate_monitors().unwrap();
+            assert_eq!(monitors[0].width, STANDIN_FRAME_WIDTH);
+            assert_eq!(monitors[0].height, STANDIN_FRAME_HEIGHT);
+        }
+
+        // 3840x2160 on StandInCapturer must clamp to 1920x1080 and keep wire frames < MAX_WIRE_FRAME_BYTES.
+        session
+            .handle_incoming_wire_message(WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 1,
+                width: 3840,
+                height: 2160,
+                scale_factor: 2.0,
+            }))
+            .await
+            .expect("3840x2160 ResizeRequest should queue cleanly");
+
+        let clamp_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_clamped_layout = false;
+        while !saw_clamped_layout {
+            let remaining = clamp_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for clamped 1920x1080 DisplayLayout"
+            );
+            let msg = tokio::time::timeout(remaining, outgoing_rx.recv())
+                .await
+                .expect("Timed out waiting for clamped DisplayLayout")
+                .expect("outgoing_rx closed");
+            if let WireMessage::Topology(TopologyMessage::DisplayLayout { monitors }) = msg {
+                assert_eq!(monitors.len(), 1);
+                assert_eq!(monitors[0].width, STANDIN_MAX_RESIZE_WIDTH);
+                assert_eq!(monitors[0].height, STANDIN_MAX_RESIZE_HEIGHT);
+                assert_eq!(monitors[0].scale_factor, 2.0);
+                saw_clamped_layout = true;
+            }
+        }
+
+        // Verify emitted wire video frames after clamping stay strictly below MAX_WIRE_FRAME_BYTES.
+        let frame_msg = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
+            .await
+            .expect("Timed out waiting for clamped video frame")
+            .expect("video_rx closed");
+        let encoded_bytes = perigee_protocol::encode_length_prefixed(&frame_msg)
+            .expect("Clamped frame must encode cleanly");
+        assert!(
+            encoded_bytes.len() < perigee_protocol::MAX_WIRE_FRAME_BYTES,
+            "Encoded frame {} bytes must remain below MAX_WIRE_FRAME_BYTES ({})",
+            encoded_bytes.len(),
+            perigee_protocol::MAX_WIRE_FRAME_BYTES
+        );
+
+        // Verify 800x600 passes un-decimated through RawVideoEncoder.
+        session
+            .handle_incoming_wire_message(WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 1,
+                width: 800,
+                height: 600,
+                scale_factor: 1.0,
+            }))
+            .await
+            .expect("800x600 ResizeRequest should queue cleanly");
+        let un_decimated_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_800x600_frame = false;
+        while !saw_800x600_frame {
+            let remaining = un_decimated_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for un-decimated 800x600 VideoFrameMessage"
+            );
+            let msg = tokio::time::timeout(remaining, video_rx.recv())
+                .await
+                .expect("Timed out waiting for 800x600 video frame")
+                .expect("video_rx closed");
+            if let WireMessage::Video(v) = msg
+                && v.width == 800
+                && v.height == 600
+            {
+                assert_eq!(v.payload.len(), 800 * 600 * 4);
+                saw_800x600_frame = true;
+            }
+        }
+
         session.stop();
     }
 }

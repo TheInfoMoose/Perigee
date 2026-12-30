@@ -34,6 +34,8 @@ Usage: perigee-host [run] [OPTIONS]
        perigee-host input-test
        perigee-host outputs
        perigee-host headless-check
+       perigee-host virtual-display create [--name <NAME>] [--width <W>] [--height <H>] [--refresh <HZ>]
+       perigee-host virtual-display remove [--name <NAME>]
        perigee-host capture-broker [--socket <PATH>]
 
 Key management:
@@ -49,6 +51,7 @@ Live checks (Linux, run inside the Wayland session):
   input-test            Move the pointer to the centre, click, and type \"perigee\" via /dev/uinput
   outputs               List Wayland compositor outputs with geometry, refresh rate, and scale
   headless-check        Inspect kernel/DRM/vkms readiness for headless operation (no root)
+  virtual-display       Provision or tear down a Linux vkms configfs virtual display
 
 Options:
   --bind <ADDR>         UDP socket bind address (default: 127.0.0.1:4433, loopback-only)
@@ -236,6 +239,15 @@ pub enum HostTool {
     Outputs,
     /// Inspect Linux kernel/DRM/`vkms` readiness for headless operation (no root).
     HeadlessCheck,
+    /// Provision a Linux `vkms` configfs virtual display.
+    VirtualDisplayCreate {
+        name: String,
+        width: u32,
+        height: u32,
+        refresh_rate_hz: u32,
+    },
+    /// Tear down a Linux `vkms` configfs virtual display.
+    VirtualDisplayRemove { name: String },
     /// Internal (started by `--media follow-seat`): capture output `output` of the compositor
     /// in `XDG_RUNTIME_DIR` and stream raw frames on stdout.
     CaptureWorker {
@@ -277,6 +289,9 @@ fn parse_host_args_inner(
             return Ok(HostCommand::Tool(HostTool::HeadlessCheck));
         }
         Some("headless-check") => bail!("headless-check takes no arguments"),
+        Some("virtual-display") => {
+            return parse_virtual_display_args(&args[1..]).map(HostCommand::Tool);
+        }
         Some("capture-worker") => {
             return parse_capture_worker_args(&args[1..]).map(HostCommand::Tool);
         }
@@ -587,6 +602,96 @@ fn parse_capture_broker_args(args: &[String]) -> Result<HostTool> {
     Ok(HostTool::CaptureBroker { socket })
 }
 
+fn parse_virtual_display_args(args: &[String]) -> Result<HostTool> {
+    let subcmd = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| anyhow!("virtual-display requires a subcommand ('create' or 'remove')"))?;
+
+    match subcmd {
+        "create" => {
+            let mut config = crate::headless::VirtualDisplayConfig::default();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow!("--name needs a value"))?;
+                        config.device_name = val.clone();
+                        i += 2;
+                    }
+                    "--width" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow!("--width needs a value"))?;
+                        config.width = val
+                            .parse::<u32>()
+                            .with_context(|| format!("invalid --width value '{val}'"))?;
+                        i += 2;
+                    }
+                    "--height" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow!("--height needs a value"))?;
+                        config.height = val
+                            .parse::<u32>()
+                            .with_context(|| format!("invalid --height value '{val}'"))?;
+                        i += 2;
+                    }
+                    "--refresh" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow!("--refresh needs a value"))?;
+                        config.refresh_rate_hz = val
+                            .parse::<u32>()
+                            .with_context(|| format!("invalid --refresh value '{val}'"))?;
+                        i += 2;
+                    }
+                    other => bail!(
+                        "unknown argument '{other}'; usage: perigee-host virtual-display create [--name <NAME>] [--width <W>] [--height <H>] [--refresh <HZ>]"
+                    ),
+                }
+            }
+            crate::headless::validate_virtual_display_config(&config)?;
+            Ok(HostTool::VirtualDisplayCreate {
+                name: config.device_name,
+                width: config.width,
+                height: config.height,
+                refresh_rate_hz: config.refresh_rate_hz,
+            })
+        }
+        "remove" => {
+            let mut name = crate::headless::DEFAULT_VKMS_DEVICE_NAME.to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow!("--name needs a value"))?;
+                        name = val.clone();
+                        i += 2;
+                    }
+                    other => bail!(
+                        "unknown argument '{other}'; usage: perigee-host virtual-display remove [--name <NAME>]"
+                    ),
+                }
+            }
+            crate::headless::validate_virtual_display_config(
+                &crate::headless::VirtualDisplayConfig {
+                    device_name: name.clone(),
+                    ..Default::default()
+                },
+            )?;
+            Ok(HostTool::VirtualDisplayRemove { name })
+        }
+        other => {
+            bail!("unknown virtual-display subcommand '{other}'; expected 'create' or 'remove'")
+        }
+    }
+}
+
 /// Runs a key-management subcommand and returns the text to print.
 pub fn run_host_admin(admin: &HostAdmin) -> Result<String> {
     let dir = |config_dir: &Option<PathBuf>| {
@@ -837,6 +942,32 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
             HostTool::HeadlessCheck => {
                 let report = crate::headless::probe_headless_system();
                 Ok(crate::headless::format_headless_report(&report))
+            }
+            HostTool::VirtualDisplayCreate {
+                name,
+                width,
+                height,
+                refresh_rate_hz,
+            } => {
+                let config = crate::headless::VirtualDisplayConfig {
+                    device_name: name.clone(),
+                    width: *width,
+                    height: *height,
+                    refresh_rate_hz: *refresh_rate_hz,
+                };
+                let handle = crate::headless::provision_vkms_device(&config)?;
+                Ok(format!(
+                    "virtual-display created: {} at {} ({}x{}@{}Hz)",
+                    handle.device_name,
+                    handle.device_dir.display(),
+                    handle.width,
+                    handle.height,
+                    handle.refresh_rate_hz
+                ))
+            }
+            HostTool::VirtualDisplayRemove { name } => {
+                crate::headless::teardown_vkms_device(name)?;
+                Ok(format!("virtual-display removed: {name}"))
             }
             HostTool::CaptureWorker {
                 output,
@@ -1135,14 +1266,32 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
             HostTool::InputTest | HostTool::HeadlessCheck => {
                 bail!("input-test and headless-check are Linux only")
             }
+            HostTool::VirtualDisplayCreate { .. } | HostTool::VirtualDisplayRemove { .. } => {
+                bail!(
+                    "virtual-display requires Linux vkms configfs (Windows headless virtual displays require an IddCx virtual display driver or EDID dummy plug)"
+                )
+            }
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        if matches!(tool, HostTool::CaptureBroker { .. }) {
-            bail!("capture-broker is only supported on Linux");
+        match tool {
+            HostTool::CaptureBroker { .. } => {
+                bail!("capture-broker is only supported on Linux")
+            }
+            HostTool::VirtualDisplayCreate { .. } | HostTool::VirtualDisplayRemove { .. } => {
+                bail!(
+                    "virtual-display requires Linux vkms configfs (not supported on this platform; Windows requires an IddCx driver or dummy plug and macOS virtual displays are not yet implemented)"
+                )
+            }
+            HostTool::Snapshot { .. }
+            | HostTool::InputTest
+            | HostTool::Outputs
+            | HostTool::HeadlessCheck
+            | HostTool::CaptureWorker { .. } => {
+                bail!("snapshot, input-test, outputs, and headless-check are Linux/Windows only")
+            }
         }
-        bail!("snapshot, input-test, outputs, and headless-check are Linux/Windows only")
     }
 }
 
@@ -2593,5 +2742,101 @@ mod tests {
             HostOptions::default().bind_addr.to_string(),
             DEFAULT_BIND_ADDR
         );
+    }
+
+    #[test]
+    fn test_parse_virtual_display_subcommands() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // `virtual-display create` defaults.
+        assert_eq!(
+            parse_host_args(&s(&["virtual-display", "create"]), HostOptions::default()).unwrap(),
+            HostCommand::Tool(HostTool::VirtualDisplayCreate {
+                name: crate::headless::DEFAULT_VKMS_DEVICE_NAME.to_string(),
+                width: crate::headless::DEFAULT_VIRTUAL_DISPLAY_WIDTH,
+                height: crate::headless::DEFAULT_VIRTUAL_DISPLAY_HEIGHT,
+                refresh_rate_hz: crate::headless::DEFAULT_VIRTUAL_DISPLAY_REFRESH_HZ,
+            })
+        );
+
+        // `virtual-display create` with explicit flags.
+        assert_eq!(
+            parse_host_args(
+                &s(&[
+                    "virtual-display",
+                    "create",
+                    "--name",
+                    "headless_1",
+                    "--width",
+                    "2560",
+                    "--height",
+                    "1440",
+                    "--refresh",
+                    "120",
+                ]),
+                HostOptions::default(),
+            )
+            .unwrap(),
+            HostCommand::Tool(HostTool::VirtualDisplayCreate {
+                name: "headless_1".to_string(),
+                width: 2560,
+                height: 1440,
+                refresh_rate_hz: 120,
+            })
+        );
+
+        // `virtual-display remove` default and explicit `--name`.
+        assert_eq!(
+            parse_host_args(&s(&["virtual-display", "remove"]), HostOptions::default()).unwrap(),
+            HostCommand::Tool(HostTool::VirtualDisplayRemove {
+                name: crate::headless::DEFAULT_VKMS_DEVICE_NAME.to_string(),
+            })
+        );
+        assert_eq!(
+            parse_host_args(
+                &s(&["virtual-display", "remove", "--name", "headless_1"]),
+                HostOptions::default(),
+            )
+            .unwrap(),
+            HostCommand::Tool(HostTool::VirtualDisplayRemove {
+                name: "headless_1".to_string(),
+            })
+        );
+
+        // Reject missing/unknown subcommands and invalid flags/values.
+        assert!(parse_host_args(&s(&["virtual-display"]), HostOptions::default()).is_err());
+        assert!(
+            parse_host_args(&s(&["virtual-display", "status"]), HostOptions::default()).is_err()
+        );
+        assert!(
+            parse_host_args(
+                &s(&["virtual-display", "create", "--width", "not-a-number"]),
+                HostOptions::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_host_args(
+                &s(&["virtual-display", "create", "--height", "0"]),
+                HostOptions::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_host_args(
+                &s(&["virtual-display", "create", "--refresh", "999"]),
+                HostOptions::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_host_args(
+                &s(&["virtual-display", "remove", "--unknown"]),
+                HostOptions::default(),
+            )
+            .is_err()
+        );
+        assert!(HOST_USAGE.contains("virtual-display create"));
+        assert!(HOST_USAGE.contains("virtual-display remove"));
     }
 }
