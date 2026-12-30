@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0250"
 type = "task"
 title = "Remove unreachable ControlMessage wildcard arm in daemon.rs"
-status = "pending"
+status = "closed"
 severity = "high"
 scope_ref = "perigee_host"
 created_at = "2026-12-30T01:47:07Z"
-updated_at = "2026-12-30T01:47:10Z"
+updated_at = "2026-12-30T03:29:52Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-30"
+commit = "4d285f3"
+summary = "Added crates/perigee-host/src/daemon.rs to STEP 19AE ALLOWED_FILES, READ_ONLY_REFS, and Contract & Behavior to remove the unreachable ControlMessage wildcard arm at daemon.rs:843; marked STEP 19AE Restaged: 1 and restaged STEP 19AE + [USER] 19AF in Orrery."
