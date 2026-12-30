@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0261"
 type = "task"
 title = "Add ScalingMode field to ProfileFormState/ProfileFormField, show scaling in wide details (60x18 & 84x18..24 safe), and wire scaling/resize/topology channels through LiveSessionLauncher in perigee-tui (FEAT-0008)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-30T15:32:28Z"
-updated_at = "2026-12-30T15:32:28Z"
+updated_at = "2026-12-30T17:18:56Z"
 source_ref = "STEP 20G"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0261@2026-12-30T17:14:46Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-30"
+commit = "2114a65"
+summary = "STEP 20G: Wire `ScalingMode` form field, details display, and viewer channels in `perigee-tui` (phased check PASS)"
