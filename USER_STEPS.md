@@ -4,15 +4,15 @@ Dedicated operator runbook for host-only, CI, and live hardware verification gat
 
 ---
 
-## `[USER] 19BD` — Phase 19b Cross-Platform CI Confirmation & Live Windows/Linux Verification
+## `[USER] 20H` — Phase 20 Cross-Platform CI, Headless `vkms` / Client-Native Scaling & Carried-Over Live Windows/Linux Verification
 
-**Covers:** `BUG-0076`, `BUG-0113`, `BUG-0114`, `BUG-0118`, `BUG-0119`, `BUG-0121`, `BUG-0124`, `BUG-0128`, `BUG-0129`, `BUG-0130`, `TASK-0175`, `TASK-0240`, `FEAT-0005`, `FEAT-0006`, `FEAT-0010` (folds carried-over `[USER] 19AF` / `[USER] 18CD` checks).
+**Covers:** `FEAT-0008` (Phase 20) plus carried-over `[USER] 19BD` live Windows/Linux hardware checks (`BUG-0076`, `BUG-0113`, `BUG-0114`, `BUG-0118`, `BUG-0121`, `BUG-0129`, `BUG-0130`, `FEAT-0005`, `FEAT-0006`, `FEAT-0010`).
 
 **Prerequisites:**
-- Phase 19b automated steps (`STEP 19BA`, `STEP 19BB`, `STEP 19BC`) are committed on `main`.
+- Phase 20 automated steps (`STEP 20A`–`STEP 20G`) are committed on `main`.
 - **Starting point:** A terminal on your Linux development workstation in the repository root `/srv/devshare/Perigee`.
 
-### Step 1: Push Phase 19b commits to `origin/main`
+### Step 1: Push Phase 20 commits to `origin/main`
 
 Run from `/srv/devshare/Perigee`:
 
@@ -28,76 +28,138 @@ git push origin main
 Verify all 5 CI jobs pass green before proceeding to any live hardware test:
 1. `Security & Dependency Audit` (`cargo audit --deny warnings` + `cargo deny check`).
 2. `Code Quality & Clippy` (`ubuntu-latest`, enforcing `[workspace.lints.clippy]` `unwrap_used`/`expect_used` denials).
-3. `Test` on `ubuntu-latest`, `windows-latest`, and `macos-latest` — confirming `Run Cross-Platform Clippy Linter` (`-D warnings`) passes with zero `unused_imports` (`BUG-0128`), zero `unused_assignments` (`BUG-0124`), and zero `cargo::unused_dependencies` warnings (`TASK-0240`).
+3. `Test` on `ubuntu-latest`, `windows-latest`, and `macos-latest` — confirming `Run Cross-Platform Clippy Linter` (`-D warnings`) and all unit/loopback tests (including `test_loopback_topology_layout_and_dynamic_resize`) pass cleanly.
 
-### Step 3: Build the Windows MSI package
+### Step 3: Verify Linux headless `vkms` virtual display creation & removal (`FEAT-0008`)
 
-**Expected end state of Step 2:** All 5 GitHub Actions CI jobs are green on `main` (confirming Windows and macOS Clippy and tests pass cleanly).
-**Context:** PowerShell terminal on your Windows test host in the Perigee repository root (after pulling the verified `main` commit).
+**Expected end state of Step 2:** All 5 GitHub Actions CI jobs are green on `main`.
+**Context:** Terminal on your Linux test machine (or disposable Linux VM) in `/srv/devshare/Perigee` running Linux kernel `>= 6.12` with `vkms` configfs support.
+
+First, build the release `perigee-host` binary from `/srv/devshare/Perigee`:
+
+```bash
+cargo build --locked --release -p perigee-host
+```
+
+Probe current kernel/DRM/`vkms` status without root:
+
+```bash
+./target/release/perigee-host headless-check
+```
+
+If `vkms module: not loaded` or `vkms configfs: not available`, load `vkms` and ensure configfs is mounted (reversible; does not persist across reboot):
+
+```bash
+sudo modprobe vkms
+```
+
+Create a reversible `perigee0` virtual display via configfs:
+
+```bash
+sudo ./target/release/perigee-host virtual-display create --name perigee0 --width 1920 --height 1080 --refresh 60
+```
+
+Confirm the new virtual connector appears in `headless-check`:
+
+```bash
+./target/release/perigee-host headless-check
+```
+
+Cleanly tear down the virtual display and confirm removal:
+
+```bash
+sudo ./target/release/perigee-host virtual-display remove --name perigee0
+```
+
+### Step 4: Build the Windows MSI package
+
+**Expected end state of Step 3:** Linux `vkms` create/check/remove passed cleanly and `perigee0` has been removed (or left active only if intentionally testing a headless Linux host).
+**Context:** PowerShell terminal on your Windows test host in the Perigee repository root.
 
 ```powershell
 git pull --ff-only origin main
 ```
 
-Next, build the release binaries and WiX v4 MSI installer from the same Windows PowerShell terminal in the repository root:
+Build the release binaries and WiX v4 MSI installer from the same Windows PowerShell terminal in the repository root:
 
 ```powershell
 .\packaging\windows\package-windows.ps1
 ```
 
-### Step 4: Install and start `PerigeeHost` as `LocalSystem`
+### Step 5: Verify interactive Windows native-scaling resize (`FEAT-0008`)
 
-**Expected end state of Step 3:** The MSI installer has been generated under the packaging output directory and `PerigeeHost` binaries built cleanly.
+**Expected end state of Step 4:** Windows release binaries and MSI installer built cleanly.
+**Context:** Interactive (non-service) PowerShell terminal on your Windows test host in the Perigee repository root, and a terminal on your Linux workstation in `/srv/devshare/Perigee`.
+
+Start an interactive Windows host on the Windows test host (uses non-persistent `CDS_TYPE(0)` mode switches that revert cleanly on reboot):
+
+```powershell
+.\target\release\perigee-host.exe --media live --codec av1
+```
+
+From `/srv/devshare/Perigee` on your Linux workstation, connect with client-native dynamic scaling enabled (replace `<windows-target>` with your saved profile name or host address):
+
+```bash
+cargo run --locked -p perigee-cli -- connect <windows-target> --window --scaling native
+```
+
+Validate:
+1. Initial desktop renders smoothly in the `wgpu` viewport.
+2. Resize the viewer window to a standard mode supported by the Windows display/virtual display (e.g., `1280x720` or `1920x1080`); wait ~250 ms after releasing the drag and confirm the Windows display switches mode cleanly without disconnecting, and pointer clicks remain accurately aligned.
+3. Resize to an unsupported arbitrary window size and confirm the session continues seamlessly with aspect-preserving letterboxing.
+4. Exit the viewer (`Ctrl+Alt+Shift+Q`) and stop the interactive `perigee-host.exe` (`Ctrl+C`).
+
+### Step 6: Install and verify `PerigeeHost` as `LocalSystem` WTS service (`BUG-0076`, `BUG-0129`, `BUG-0130`, `FEAT-0010`)
+
+**Expected end state of Step 5:** Interactive `perigee-host.exe` has stopped cleanly.
 **Context:** Elevated PowerShell terminal on the Windows test host in the Perigee repository root.
 
-Install the generated `.msi` package (replace `<installer.msi>` with the built MSI filename from Step 3 output):
+Install the generated `.msi` package (replace `<installer.msi>` with the built MSI filename from Step 4 output):
 
 ```powershell
 msiexec /i <installer.msi>
 ```
 
-Confirm the `PerigeeHost` service is registered as `LocalSystem` with `--media follow-seat --codec av1` and running:
+Confirm the `PerigeeHost` service is registered as `LocalSystem` with `--media follow-seat --codec av1`:
 
 ```powershell
 sc.exe qc PerigeeHost
 ```
 
-Check the live service state:
+Confirm the service is running:
 
 ```powershell
 Get-Service PerigeeHost
 ```
 
-### Step 5: Verify live Windows WTS Session-0 service (`WinSta0\Default`, `Winlogon`, Fast User Switching, and zero `HDESK` leak)
-
-**Expected end state of Step 4:** `PerigeeHost` is running under `LocalSystem` on the Windows test host and paired/trusted with your Linux workstation.
-**Context:** Terminal on your Linux workstation in `/srv/devshare/Perigee` (and observing the Windows test host).
-
-Launch the Perigee TUI from `/srv/devshare/Perigee` (after building if needed):
+From `/srv/devshare/Perigee` on your Linux workstation, launch the Perigee TUI:
 
 ```bash
 cargo run --locked -p perigee-cli -- tui
 ```
 
-Validate each behavior in sequence:
-1. **Active user desktop (`WinSta0\Default`) & zero `HDESK` leak (`BUG-0129`):** Connect to the Windows host, move the mouse continuously for 30+ seconds and type keys across monitors, and verify smooth DXGI capture + `SendInput` and stable handle count on `perigee-host.exe` (no steady handle growth in Task Manager / Process Explorer).
-2. **Secure desktop switch (`WinSta0\Winlogon`):** Press `Win+L` (lock screen) or trigger a UAC prompt; confirm the worker re-attaches via `sync_thread_to_input_desktop`, DXGI capture resumes, and input works on the lock/UAC desktop without dropping the session.
-3. **Fast User Switching / console detach (`BUG-0130`):** Switch console users (or disconnect the active console session) and switch back; confirm the previous `capture-worker` exits cleanly and `WindowsWorkerCapturer` recovers and spawns a worker in the newly active console session rather than hanging.
-4. **Clean teardown (`BUG-0076`, `FEAT-0010`):** Exit the viewer (`Ctrl+Alt+Shift+Q`) and stop `PerigeeHost`; confirm zero orphaned `perigee-host.exe` capture-worker processes remain on the Windows host.
+Validate in sequence:
+1. **TUI scaling & layout (`FEAT-0008`, `BUG-0121`, `FEAT-0005`):** Exercise `perigee tui` at `60x18`, `84x18..24`, and larger sizes: add/edit a profile toggling `Scaling` (`[LETTERBOX]` / `[NATIVE]`), confirm persistence and unclipped `Local Node Key:`, favorites toggle, long search scroll, Trust Manager 64-char hex keys, SSH pairing, and double-connect viewport handoff.
+2. **Active user desktop (`WinSta0\Default`) & zero `HDESK` leak (`BUG-0129`):** Connect to the Windows `PerigeeHost` service, move the mouse continuously for 30+ seconds and type keys across monitors, and verify smooth DXGI capture + `SendInput` and stable handle count on `perigee-host.exe`.
+3. **Secure desktop switch (`WinSta0\Winlogon`):** Press `Win+L` (lock screen) or trigger a UAC prompt; confirm the worker re-attaches via `sync_thread_to_input_desktop`, DXGI capture resumes, and input works on the lock/UAC desktop without dropping the session.
+4. **Fast User Switching / console detach (`BUG-0130`):** Switch console users (or disconnect the active console session) and switch back; confirm the previous `capture-worker` exits cleanly and `WindowsWorkerCapturer` spawns a fresh worker in the newly active console session rather than hanging.
+5. **Clean teardown (`BUG-0076`, `FEAT-0010`):** Exit the viewer (`Ctrl+Alt+Shift+Q`) and stop `PerigeeHost`; confirm zero orphaned `perigee-host.exe` capture-worker processes remain on the Windows host.
 
-### Step 6: Verify carried-over TUI & Windows client ↔ Linux host streaming checks
+### Step 7: Verify Windows client ↔ Linux host streaming & clipboard (`BUG-0113`, `BUG-0114`, `BUG-0118`, `FEAT-0006`, `FEAT-0010`)
 
-**Expected end state of Step 5:** Windows `PerigeeHost` service checks passed and zero orphaned worker processes remain.
+**Expected end state of Step 6:** Windows `PerigeeHost` service checks passed and zero orphaned worker processes remain.
 **Context:** Terminal on your Linux workstation (host) and terminal on your Windows test host (client).
 
-1. **Linux & Windows TUI layout & lifecycle (`BUG-0121`, `FEAT-0005`):** Exercise `perigee tui` at `60x18`, `84x18..24`, and larger terminal sizes: profile add/edit/delete, favorites toggle, long search scroll, Trust Manager 64-char hex keys, SSH pairing, and double-connect viewport handoff.
-2. **Windows client ↔ Linux host (`BUG-0113`, `BUG-0114`, `BUG-0118`, `FEAT-0006`, `FEAT-0010`):** Connect from Windows (`perigee tui` or `perigee connect --window --reconnect`) to a Linux host running `perigee-host --media follow-seat` and verify DX12 `wgpu` rendering, Media Foundation HW/SW decode fallback, auto-reconnect on host restart, and bidirectional clipboard sync.
+Connect from Windows (`perigee tui` or `perigee connect --window --reconnect`) to your Linux host running `perigee-host --media follow-seat` and verify:
+1. DX12 `wgpu` rendering and Media Foundation HW/SW decode fallback.
+2. Auto-reconnect on Linux host restart (confirming viewer reconnects and re-syncs native scaling when `--scaling native` is active).
+3. Bidirectional clipboard sync (text and image) between Linux host and Windows client.
 
-*(Note: `v0.1.0-rc1` release cut `TASK-0233` and Nebulous `production` → `post_production` transition remain deferred until client scaling and full headless access `FEAT-0008` are implemented and verified.)*
+*(Note: Once `[USER] 20H` passes and Phase 20 review closes `FEAT-0008` and verified live items, `TASK-0233` `v0.1.0-rc1` cut and Nebulous `production` → `post_production` transition will be unblocked.)*
 
-### Step 7: Hand off to Phase 19b Review
+### Step 8: Hand off to Phase 20 Review
 
-**Expected end state of Step 6:** All CI jobs and live verification checks have completed (or any failure logs have been captured).
+**Expected end state of Step 7:** All CI jobs and live verification checks have completed (or any failure logs have been captured).
 **Context:** Fresh `Neon High` session in `/srv/devshare/Perigee`.
 
-Run `/phase-review` in a fresh `Neon High` session to review Phase 19b and close verified items.
+Run `/phase-review` in a fresh `Neon High` session to review Phase 20 and close verified items.
