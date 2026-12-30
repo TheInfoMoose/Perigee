@@ -9,7 +9,7 @@
 //! ambient capabilities.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -20,11 +20,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
-use perigee_protocol::{
-    MAX_WIRE_FRAME_BYTES, MonitorInfo, PixelFormat, TopologyMessage, WireMessage,
-    decode_wire_message,
-};
+use perigee_protocol::{MonitorInfo, PixelFormat};
 
+#[cfg(test)]
+use super::worker_pipe::WORKER_RAW_FRAME_HEADER_LEN;
+pub use super::worker_pipe::{
+    LayoutSink, WORKER_MAX_PIPE_FRAME_BYTES, WorkerMessage, read_worker_frame, read_worker_message,
+    write_worker_frame,
+};
 use crate::backends::FrameCapturer;
 use crate::backends::wayland_dmabuf::CaptureMode;
 use crate::seat::{ActiveSession, LoginctlRunner, SystemLoginctl, query_active_session};
@@ -38,18 +41,6 @@ const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Polling interval while waiting for a capture worker to exit.
 const WORKER_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-/// Maximum raw frame payload accepted across the `capture-worker` stdout pipe (64 MiB).
-pub const WORKER_MAX_PIPE_FRAME_BYTES: usize = 64 * 1024 * 1024;
-
-/// 4-byte LE magic sentinel (`b"PRF1"`) introducing a raw binary worker frame header.
-/// Strictly above `MAX_WIRE_FRAME_BYTES` and distinct from `0x7fff_ffff`.
-const WORKER_RAW_FRAME_MAGIC: u32 = 0x5052_4631;
-
-/// Fixed byte length of the raw binary worker frame header following [`WORKER_RAW_FRAME_MAGIC`]:
-/// `frame_index` (8) + `timestamp_us` (8) + `display_id` (4) + `width` (4) + `height` (4) +
-/// `stride` (4) + `pixel_format` (1) + `payload_len` (4).
-const WORKER_RAW_FRAME_HEADER_LEN: usize = 37;
 
 /// The program and leading arguments that start a capture worker:
 /// `perigee-host capture-worker` or `perigee host capture-worker`.
@@ -164,172 +155,6 @@ impl WorkerCommand {
             });
         }
         cmd
-    }
-}
-
-/// Callback invoked whenever the active capture worker reports a non-empty display layout.
-pub type LayoutSink = Arc<dyn Fn(Vec<MonitorInfo>, u32) + Send + Sync>;
-
-/// A decoded message received from a capture worker's stdout pipe.
-#[derive(Debug, Clone)]
-pub enum WorkerMessage {
-    Frame(CapturedFrame),
-    DisplayLayout(Vec<MonitorInfo>),
-}
-
-/// Validates raw frame dimensions and buffer bounds for the worker binary pipe protocol.
-fn validate_worker_frame_geometry(
-    width: u32,
-    height: u32,
-    stride: u32,
-    payload_len: usize,
-) -> Result<()> {
-    if width == 0 || height == 0 {
-        bail!("capture worker frame has zero dimension ({width}x{height})");
-    }
-    let row_bytes = (width as usize)
-        .checked_mul(4)
-        .ok_or_else(|| anyhow::anyhow!("capture worker frame width overflows"))?;
-    let stride_usize = stride as usize;
-    if stride_usize < row_bytes {
-        bail!("capture worker frame stride {stride} is smaller than row width {row_bytes}");
-    }
-    if payload_len > WORKER_MAX_PIPE_FRAME_BYTES {
-        bail!(
-            "capture worker frame payload {payload_len} exceeds {WORKER_MAX_PIPE_FRAME_BYTES}-byte pipe limit"
-        );
-    }
-    let min_len = stride_usize
-        .checked_mul((height as usize) - 1)
-        .and_then(|v| v.checked_add(row_bytes))
-        .ok_or_else(|| anyhow::anyhow!("capture worker frame dimensions overflow"))?;
-    if payload_len < min_len {
-        bail!(
-            "capture worker frame payload {payload_len} is smaller than required {min_len} bytes for {width}x{height} stride {stride}"
-        );
-    }
-    Ok(())
-}
-
-/// Writes one raw BGRA8/RGBA8 [`CapturedFrame`] directly to a capture worker stdout pipe using the
-/// zero-postcard binary frame format (up to [`WORKER_MAX_PIPE_FRAME_BYTES`]).
-pub fn write_worker_frame(writer: &mut impl Write, frame: &CapturedFrame) -> Result<()> {
-    let pixel_format_tag: u8 = match frame.pixel_format {
-        PixelFormat::Bgra8 => 0,
-        PixelFormat::Rgba8 => 1,
-        other => bail!("capture worker cannot write {other:?} frame"),
-    };
-    validate_worker_frame_geometry(frame.width, frame.height, frame.stride, frame.data.len())?;
-    let payload_len = u32::try_from(frame.data.len())
-        .context("capture worker frame payload length overflows u32")?;
-
-    let mut header = [0u8; 4 + WORKER_RAW_FRAME_HEADER_LEN];
-    header[0..4].copy_from_slice(&WORKER_RAW_FRAME_MAGIC.to_le_bytes());
-    header[4..12].copy_from_slice(&frame.frame_index.to_le_bytes());
-    header[12..20].copy_from_slice(&frame.timestamp_us.to_le_bytes());
-    header[20..24].copy_from_slice(&frame.display_id.to_le_bytes());
-    header[24..28].copy_from_slice(&frame.width.to_le_bytes());
-    header[28..32].copy_from_slice(&frame.height.to_le_bytes());
-    header[32..36].copy_from_slice(&frame.stride.to_le_bytes());
-    header[36] = pixel_format_tag;
-    header[37..41].copy_from_slice(&payload_len.to_le_bytes());
-
-    writer
-        .write_all(&header)
-        .context("failed to write capture worker frame header")?;
-    writer
-        .write_all(&frame.data[..payload_len as usize])
-        .context("failed to write capture worker frame payload")?;
-    Ok(())
-}
-
-/// Reads one message from a capture worker: either a raw binary frame introduced by
-/// [`WORKER_RAW_FRAME_MAGIC`] or a length-prefixed `WireMessage::Video` /
-/// `TopologyMessage::DisplayLayout`.
-pub fn read_worker_message(reader: &mut impl Read) -> Result<WorkerMessage> {
-    let mut prefix = [0u8; 4];
-    reader
-        .read_exact(&mut prefix)
-        .context("capture worker closed its output")?;
-    let leading = u32::from_le_bytes(prefix);
-    if leading == WORKER_RAW_FRAME_MAGIC {
-        let mut header = [0u8; WORKER_RAW_FRAME_HEADER_LEN];
-        reader
-            .read_exact(&mut header)
-            .context("capture worker sent a truncated raw frame header")?;
-        let frame_index = u64::from_le_bytes([
-            header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
-        ]);
-        let timestamp_us = u64::from_le_bytes([
-            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
-            header[15],
-        ]);
-        let display_id = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
-        let width = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
-        let height = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
-        let stride = u32::from_le_bytes([header[28], header[29], header[30], header[31]]);
-        let pixel_format = match header[32] {
-            0 => PixelFormat::Bgra8,
-            1 => PixelFormat::Rgba8,
-            tag => bail!("capture worker sent an unknown pixel format tag {tag}"),
-        };
-        let payload_len =
-            u32::from_le_bytes([header[33], header[34], header[35], header[36]]) as usize;
-        validate_worker_frame_geometry(width, height, stride, payload_len)?;
-        let mut data = vec![0u8; payload_len];
-        reader
-            .read_exact(&mut data)
-            .context("capture worker sent a truncated raw frame payload")?;
-        return Ok(WorkerMessage::Frame(CapturedFrame {
-            frame_index,
-            timestamp_us,
-            display_id,
-            width,
-            height,
-            stride,
-            pixel_format,
-            data,
-            is_dmabuf_or_metal_handle: false,
-        }));
-    }
-
-    let len = leading as usize;
-    if len > MAX_WIRE_FRAME_BYTES {
-        bail!("capture worker sent a {len}-byte frame");
-    }
-    let mut body = vec![0u8; len];
-    reader
-        .read_exact(&mut body)
-        .context("capture worker sent a truncated frame")?;
-    match decode_wire_message(&body)? {
-        WireMessage::Video(msg) => {
-            if !matches!(msg.format, PixelFormat::Bgra8 | PixelFormat::Rgba8) {
-                bail!("capture worker sent a {:?} frame", msg.format);
-            }
-            Ok(WorkerMessage::Frame(CapturedFrame {
-                frame_index: msg.frame_id,
-                timestamp_us: msg.timestamp_us,
-                display_id: msg.monitor_id,
-                width: msg.width,
-                height: msg.height,
-                stride: msg.stride,
-                pixel_format: msg.format,
-                data: msg.payload,
-                is_dmabuf_or_metal_handle: false,
-            }))
-        }
-        WireMessage::Topology(TopologyMessage::DisplayLayout { monitors }) => {
-            Ok(WorkerMessage::DisplayLayout(monitors))
-        }
-        _ => bail!("capture worker sent an unsupported message"),
-    }
-}
-
-/// Reads one length-prefixed `WireMessage::Video` raw frame from a capture worker.
-pub fn read_worker_frame(reader: &mut impl Read) -> Result<CapturedFrame> {
-    match read_worker_message(reader)? {
-        WorkerMessage::Frame(frame) => Ok(frame),
-        _ => bail!("capture worker sent a non-video message"),
     }
 }
 
@@ -862,7 +687,10 @@ impl FrameCapturer for WorkerCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perigee_protocol::{VideoCodec, VideoFrameMessage, encode_length_prefixed};
+    use perigee_protocol::{
+        MAX_WIRE_FRAME_BYTES, TopologyMessage, VideoCodec, VideoFrameMessage, WireMessage,
+        encode_length_prefixed,
+    };
 
     #[test]
     fn test_read_worker_frame_roundtrip_and_errors() {

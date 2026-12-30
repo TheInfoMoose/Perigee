@@ -73,6 +73,7 @@ pub mod wayland_shm;
 pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod worker;
+pub mod worker_pipe;
 
 #[cfg(target_os = "linux")]
 pub use broker::{
@@ -130,9 +131,10 @@ pub use windows::{
     translate_input_event_to_win32, translate_input_event_to_win32_in_layout,
 };
 #[cfg(target_os = "linux")]
-pub use worker::{
-    LayoutSink, WorkerCapturer, WorkerCommand, WorkerMessage, WorkerStopper, read_worker_frame,
-    read_worker_message,
+pub use worker::{WorkerCapturer, WorkerCommand, WorkerStopper};
+pub use worker_pipe::{
+    LayoutSink, WORKER_MAX_PIPE_FRAME_BYTES, WorkerMessage, read_worker_frame,
+    read_worker_input_event, read_worker_message, write_worker_frame, write_worker_input_event,
 };
 
 #[cfg(test)]
