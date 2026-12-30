@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0260"
 type = "task"
 title = "Add --scaling <letterbox|native> to perigee connect and perigee profile add|edit, wire reconnect-safe resize/topology channels into run_connect_window, and add end-to-end host↔client topology & ResizeRequest loopback tests (FEAT-0008)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_cli"
 created_at = "2026-12-30T15:32:28Z"
-updated_at = "2026-12-30T15:32:28Z"
+updated_at = "2026-12-30T17:14:46Z"
 source_ref = "STEP 20F"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0260@2026-12-30T17:10:05Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-30"
+commit = "86bfcd4"
+summary = "STEP 20F: Wire `--scaling <letterbox|native>` in `perigee-cli` and add end-to-end topology/`ResizeRequest` loopback tests (phased check PASS)"
