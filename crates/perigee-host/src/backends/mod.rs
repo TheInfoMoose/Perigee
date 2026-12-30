@@ -71,6 +71,7 @@ pub mod wayland_dmabuf;
 #[cfg(target_os = "linux")]
 pub mod wayland_shm;
 pub mod windows;
+pub mod windows_worker;
 #[cfg(target_os = "linux")]
 pub mod worker;
 pub mod worker_pipe;
@@ -130,6 +131,14 @@ pub use windows::{
     normalize_win32_absolute_coords, normalize_win32_virtual_desktop_coords,
     translate_input_event_to_win32, translate_input_event_to_win32_in_layout,
 };
+pub use windows_worker::{
+    SpawnedWindowsWorker, WINDOWS_NO_CONSOLE_SESSION, WINDOWS_SESSION_POLL_INTERVAL,
+    WINDOWS_WORKER_EXIT_TIMEOUT, WindowsSessionDecision, WindowsWorkerCapturer,
+    WindowsWorkerCommand, WindowsWorkerInputInjector, WindowsWorkerSpawner, WindowsWorkerStopper,
+    decide_windows_session_action,
+};
+#[cfg(target_os = "windows")]
+pub use windows_worker::{Win32WtsSpawner, sync_thread_to_input_desktop};
 #[cfg(target_os = "linux")]
 pub use worker::{WorkerCapturer, WorkerCommand, WorkerStopper};
 pub use worker_pipe::{
