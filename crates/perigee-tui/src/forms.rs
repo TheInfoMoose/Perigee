@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use perigee_client::canonical_target;
-use perigee_common::ConnectionProfile;
+use perigee_common::{ConnectionProfile, ScalingMode};
 use perigee_net::{DEFAULT_PAIRING_PORT, NODE_KEY_LEN, TrustedKey, node_key_from_hex};
 use zeroize::Zeroize;
 
@@ -87,6 +87,7 @@ pub enum ProfileFormField {
     GroupName,
     VpnBinding,
     AutoReconnect,
+    ScalingMode,
 }
 
 impl ProfileFormField {
@@ -96,17 +97,19 @@ impl ProfileFormField {
             Self::HostAddress => Self::GroupName,
             Self::GroupName => Self::VpnBinding,
             Self::VpnBinding => Self::AutoReconnect,
-            Self::AutoReconnect => Self::FriendlyName,
+            Self::AutoReconnect => Self::ScalingMode,
+            Self::ScalingMode => Self::FriendlyName,
         }
     }
 
     fn prev(self) -> Self {
         match self {
-            Self::FriendlyName => Self::AutoReconnect,
+            Self::FriendlyName => Self::ScalingMode,
             Self::HostAddress => Self::FriendlyName,
             Self::GroupName => Self::HostAddress,
             Self::VpnBinding => Self::GroupName,
             Self::AutoReconnect => Self::VpnBinding,
+            Self::ScalingMode => Self::AutoReconnect,
         }
     }
 }
@@ -211,6 +214,7 @@ pub struct ProfileFormState {
     pub group_name: String,
     pub vpn_binding: String,
     pub auto_reconnect: bool,
+    pub scaling_mode: ScalingMode,
     pub error: Option<String>,
     base: ConnectionProfile,
 }
@@ -220,6 +224,7 @@ impl ProfileFormState {
     pub fn new_create() -> Self {
         let base = ConnectionProfile::default();
         let auto_reconnect = base.auto_reconnect;
+        let scaling_mode = base.scaling_mode;
         Self {
             is_edit: false,
             active_field: ProfileFormField::FriendlyName,
@@ -228,6 +233,7 @@ impl ProfileFormState {
             group_name: String::new(),
             vpn_binding: String::new(),
             auto_reconnect,
+            scaling_mode,
             error: None,
             base,
         }
@@ -243,6 +249,7 @@ impl ProfileFormState {
             group_name: existing.group_name.clone(),
             vpn_binding: existing.vpn_binding.clone().unwrap_or_default(),
             auto_reconnect: existing.auto_reconnect,
+            scaling_mode: existing.scaling_mode,
             error: None,
             base: existing.clone(),
         }
@@ -281,6 +288,7 @@ impl ProfileFormState {
         profile.group_name = group_name;
         profile.vpn_binding = vpn_binding;
         profile.auto_reconnect = self.auto_reconnect;
+        profile.scaling_mode = self.scaling_mode;
         Ok(profile)
     }
 
@@ -316,6 +324,16 @@ impl ProfileFormState {
                 self.error = None;
                 ProfileFormEvent::None
             }
+            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                if self.active_field == ProfileFormField::ScalingMode && no_ctrl_alt =>
+            {
+                self.scaling_mode = match self.scaling_mode {
+                    ScalingMode::Letterbox => ScalingMode::Native,
+                    ScalingMode::Native => ScalingMode::Letterbox,
+                };
+                self.error = None;
+                ProfileFormEvent::None
+            }
             KeyCode::Char('u' | 'U') if has_ctrl && !has_alt => {
                 if let Some(buf) = self.active_text_mut() {
                     buf.clear();
@@ -347,7 +365,7 @@ impl ProfileFormState {
             ProfileFormField::HostAddress => Some(&mut self.host_address),
             ProfileFormField::GroupName => Some(&mut self.group_name),
             ProfileFormField::VpnBinding => Some(&mut self.vpn_binding),
-            ProfileFormField::AutoReconnect => None,
+            ProfileFormField::AutoReconnect | ProfileFormField::ScalingMode => None,
         }
     }
 }
@@ -710,4 +728,57 @@ pub(crate) fn validate_target_syntax(raw: &str) -> Result<String, String> {
     }
 
     canonical_target(trimmed).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn test_profile_form_toggles_and_persists_scaling_mode() {
+        let mut form = ProfileFormState::new_create();
+        assert_eq!(form.scaling_mode, ScalingMode::Letterbox);
+        assert_eq!(form.active_field, ProfileFormField::FriendlyName);
+
+        form.friendly_name = String::from("Native Lab");
+        form.host_address = String::from("192.0.2.30:4433");
+
+        // Tab through fields 1..=5 to reach ScalingMode (6th field after AutoReconnect).
+        for _ in 0..5 {
+            assert_eq!(form.handle_key(press(KeyCode::Tab)), ProfileFormEvent::None);
+        }
+        assert_eq!(form.active_field, ProfileFormField::ScalingMode);
+
+        // Space toggles Letterbox -> Native.
+        assert_eq!(
+            form.handle_key(press(KeyCode::Char(' '))),
+            ProfileFormEvent::None
+        );
+        assert_eq!(form.scaling_mode, ScalingMode::Native);
+
+        // Left/Right also toggle ScalingMode cleanly.
+        assert_eq!(
+            form.handle_key(press(KeyCode::Right)),
+            ProfileFormEvent::None
+        );
+        assert_eq!(form.scaling_mode, ScalingMode::Letterbox);
+        assert_eq!(
+            form.handle_key(press(KeyCode::Left)),
+            ProfileFormEvent::None
+        );
+        assert_eq!(form.scaling_mode, ScalingMode::Native);
+
+        let profile = form
+            .build_profile()
+            .expect("valid profile should build with Native scaling");
+        assert_eq!(profile.host_address, "192.0.2.30:4433");
+        assert_eq!(profile.scaling_mode, ScalingMode::Native);
+
+        let edit_form = ProfileFormState::new_edit(&profile);
+        assert_eq!(edit_form.scaling_mode, ScalingMode::Native);
+    }
 }

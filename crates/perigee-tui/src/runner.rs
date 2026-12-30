@@ -14,13 +14,14 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event};
 use perigee_client::{
-    ConnectOptions, DecodedFrameSurface, ReconnectPolicy, SessionState, ViewerConnectionState,
-    ViewerEventLoop, ViewerWindowConfig, canonical_target, connect, connect_with_reconnect,
+    ConnectOptions, DecodedFrameSurface, QuicSessionBridge, ReconnectPolicy, SessionState,
+    ViewerConnectionState, ViewerEventLoop, ViewerResizeCommand, ViewerScalingMode,
+    ViewerSessionChannels, ViewerWindowConfig, canonical_target, connect, connect_with_reconnect,
     load_client_auth, resolve_host_addr,
 };
-use perigee_common::ConnectionProfile;
+use perigee_common::{ConnectionProfile, ScalingMode};
 use perigee_net::{IDENTITY_FILE_NAME, NodeIdentity, pair_with_host};
-use perigee_protocol::InputEvent;
+use perigee_protocol::{InputEvent, MonitorInfo};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use tokio::sync::{mpsc, watch};
@@ -99,6 +100,10 @@ impl SessionLauncher for LiveSessionLauncher {
         let mut opts = ConnectOptions::new(target.clone(), auth);
         opts.interface = request.profile.vpn_binding.clone();
         let auto_reconnect = request.profile.auto_reconnect;
+        let viewer_scaling_mode = match request.profile.scaling_mode {
+            ScalingMode::Letterbox => ViewerScalingMode::Letterbox,
+            ScalingMode::Native => ViewerScalingMode::Native,
+        };
         let window_title = format!("Perigee - {} ({target})", request.profile.friendly_name);
 
         let runtime_handle = self.runtime_handle.clone();
@@ -124,11 +129,19 @@ impl SessionLauncher for LiveSessionLauncher {
 
             let (window_video_tx, window_video_rx) = mpsc::channel::<DecodedFrameSurface>(16);
             let (window_input_tx, mut window_input_rx) = mpsc::channel::<InputEvent>(256);
+            let (window_resize_tx, mut window_resize_rx) = mpsc::channel::<ViewerResizeCommand>(32);
+            let (window_topology_tx, window_topology_rx) =
+                watch::channel::<Vec<MonitorInfo>>(session.monitors());
 
             let mut video_forwarder = spawn_window_video_forwarder(
                 &runtime_handle,
                 initial_video_rx,
                 window_video_tx.clone(),
+            );
+            let mut topology_forwarder = spawn_window_topology_forwarder(
+                &runtime_handle,
+                session.subscribe_topology(),
+                window_topology_tx.clone(),
             );
             let (active_input_tx_sender, active_input_tx_rx) =
                 watch::channel(Some(session.input_tx.clone()));
@@ -137,6 +150,21 @@ impl SessionLauncher for LiveSessionLauncher {
                     let target_tx = active_input_tx_rx.borrow().clone();
                     if let Some(tx) = target_tx {
                         let _ = tx.try_send(event);
+                    }
+                }
+            });
+            let (active_bridge_sender, active_bridge_rx) =
+                watch::channel::<Option<Arc<QuicSessionBridge>>>(Some(session.bridge.clone()));
+            let resize_forwarder = runtime_handle.spawn(async move {
+                while let Some(cmd) = window_resize_rx.recv().await {
+                    let target_bridge = active_bridge_rx.borrow().clone();
+                    if let Some(bridge) = target_bridge {
+                        let _ = bridge.pipeline.try_send_resize_request(
+                            cmd.monitor_id,
+                            cmd.width,
+                            cmd.height,
+                            cmd.scale_factor,
+                        );
                     }
                 }
             });
@@ -182,13 +210,17 @@ impl SessionLauncher for LiveSessionLauncher {
 
                     let Some(reason) = host_terminated else {
                         let _ = active_input_tx_sender.send(None);
+                        let _ = active_bridge_sender.send(None);
                         video_forwarder.abort();
+                        topology_forwarder.abort();
                         session.disconnect("user exit").await;
                         break SessionOutcome::DisconnectedByUser;
                     };
 
                     let _ = active_input_tx_sender.send(None);
+                    let _ = active_bridge_sender.send(None);
                     video_forwarder.abort();
+                    topology_forwarder.abort();
                     session.disconnect("host ended session").await;
 
                     if !auto_reconnect {
@@ -255,7 +287,13 @@ impl SessionLauncher for LiveSessionLauncher {
                                 new_video_rx,
                                 window_video_tx.clone(),
                             );
+                            topology_forwarder = spawn_window_topology_forwarder(
+                                &task_handle,
+                                new_session.subscribe_topology(),
+                                window_topology_tx.clone(),
+                            );
                             let _ = active_input_tx_sender.send(Some(new_session.input_tx.clone()));
+                            let _ = active_bridge_sender.send(Some(new_session.bridge.clone()));
                             let _ = viewer_status_tx.send(ViewerConnectionState::Connected);
                             session = new_session;
                         }
@@ -276,20 +314,27 @@ impl SessionLauncher for LiveSessionLauncher {
                     reason: disconnect_reason,
                 });
                 input_forwarder.abort();
+                resize_forwarder.abort();
                 drop(window_video_tx);
                 outcome
             });
 
             let viewer_config = ViewerWindowConfig {
                 title: window_title,
+                scaling_mode: viewer_scaling_mode,
                 ..Default::default()
             };
-            let window_result = event_loop.run_viewer_window_with_status(
+            let viewer_channels = ViewerSessionChannels {
+                status_rx: Some(viewer_status_rx),
+                resize_tx: Some(window_resize_tx),
+                topology_rx: Some(window_topology_rx),
+            };
+            let window_result = event_loop.run_viewer_window_with_channels(
                 viewer_config,
                 window_video_rx,
                 window_input_tx,
                 window_shutdown_tx,
-                Some(viewer_status_rx),
+                viewer_channels,
             );
             let lifecycle_outcome = runtime_handle.block_on(lifecycle_task);
 
@@ -317,6 +362,25 @@ fn spawn_window_video_forwarder(
     handle.spawn(async move {
         while let Some(frame) = src.recv().await {
             if dst.send(frame).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn spawn_window_topology_forwarder(
+    handle: &tokio::runtime::Handle,
+    mut src: watch::Receiver<Vec<MonitorInfo>>,
+    dst: watch::Sender<Vec<MonitorInfo>>,
+) -> tokio::task::JoinHandle<()> {
+    handle.spawn(async move {
+        let initial = src.borrow_and_update().clone();
+        if !initial.is_empty() && dst.send(initial).is_err() {
+            return;
+        }
+        while src.changed().await.is_ok() {
+            let monitors = src.borrow_and_update().clone();
+            if dst.send(monitors).is_err() {
                 break;
             }
         }

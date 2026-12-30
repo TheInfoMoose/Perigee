@@ -5,6 +5,7 @@
 //! pairs every semantic status with an explicit text badge (`[OK]`, `[ERR]`, `[WARN]`, `[INFO]`,
 //! `[★]`, `[PINNED]`, `[UNPINNED]`), and renders all modals cleanly clamped inside `frame.area()`.
 
+use perigee_common::ScalingMode;
 use perigee_net::node_key_to_hex;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -232,6 +233,10 @@ fn render_details_wide(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             "[OFF]"
         };
         let vpn_text = profile.vpn_binding.as_deref().unwrap_or("Default route");
+        let scaling_text = match profile.scaling_mode {
+            ScalingMode::Letterbox => "Letterbox",
+            ScalingMode::Native => "Native",
+        };
 
         let (trust_badge, trust_detail, trust_style) = match pinned.as_ref() {
             Some(entry) => (
@@ -271,6 +276,10 @@ fn render_details_wide(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Span::styled(reconnect_badge, theme::style_title()),
             Span::styled("  VPN: ", theme::style_muted()),
             Span::styled(vpn_text, theme::style_base()),
+        ]));
+        full_lines.push(Line::from(vec![
+            Span::styled("Scaling: ", theme::style_muted()),
+            Span::styled(scaling_text, theme::style_base()),
         ]));
         full_lines.push(Line::from(""));
         full_lines.push(Line::from(vec![
@@ -523,7 +532,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn render_profile_form_modal(frame: &mut Frame<'_>, area: Rect, form: &ProfileFormState) {
-    let modal_area = centered_rect(area, 68, 14);
+    let modal_area = centered_rect(area, 68, 15);
     frame.render_widget(Clear, modal_area);
 
     let title = if form.is_edit {
@@ -540,6 +549,10 @@ fn render_profile_form_modal(frame: &mut Frame<'_>, area: Rect, form: &ProfileFo
     let inner_height = usize::from(inner.height);
 
     let auto_value = if form.auto_reconnect { "[ON]" } else { "[OFF]" };
+    let scaling_value = match form.scaling_mode {
+        ScalingMode::Letterbox => "[LETTERBOX]",
+        ScalingMode::Native => "[NATIVE]",
+    };
     let mut lines = vec![
         form_field_line(
             "Friendly Name",
@@ -571,24 +584,45 @@ fn render_profile_form_modal(frame: &mut Frame<'_>, area: Rect, form: &ProfileFo
             form.active_field == ProfileFormField::AutoReconnect,
             inner_width,
         ),
+        form_field_line(
+            "Scaling",
+            scaling_value,
+            form.active_field == ProfileFormField::ScalingMode,
+            inner_width,
+        ),
     ];
 
     let hint = "Tab/Up/Down: Field | Space: Toggle | Enter: Save | Esc: Cancel";
-    let hint_rows = hint.chars().count().div_ceil(inner_width.max(1));
+    let hint_line = Line::from(Span::styled(hint, theme::style_muted()));
+    let hint_rows = if inner_width == 0 {
+        1
+    } else {
+        estimate_wrapped_rows(std::slice::from_ref(&hint_line), inner_width)
+    };
 
     if let Some(ref err) = form.error {
-        let err_rows = inner_height.saturating_sub(lines.len() + hint_rows).max(1);
-        let err_budget = err_rows.saturating_mul(inner_width).saturating_sub(6);
-        let err_text = window_single_line(err, err_budget, false);
-        lines.push(Line::from(Span::styled(
-            format!("[ERR] {err_text}"),
+        let max_err_rows = inner_height.saturating_sub(lines.len() + hint_rows).max(1);
+        let mut err_budget = max_err_rows.saturating_mul(inner_width).saturating_sub(6);
+        let mut err_line = Line::from(Span::styled(
+            format!("[ERR] {}", window_single_line(err, err_budget, false)),
             theme::style_status(StatusKind::Error),
-        )));
+        ));
+        while inner_width > 0
+            && err_budget > 0
+            && estimate_wrapped_rows(std::slice::from_ref(&err_line), inner_width) > max_err_rows
+        {
+            err_budget = err_budget.saturating_sub(1);
+            err_line = Line::from(Span::styled(
+                format!("[ERR] {}", window_single_line(err, err_budget, false)),
+                theme::style_status(StatusKind::Error),
+            ));
+        }
+        lines.push(err_line);
     } else if lines.len() + 1 + hint_rows <= inner_height {
         lines.push(Line::from(""));
     }
 
-    lines.push(Line::from(Span::styled(hint, theme::style_muted())));
+    lines.push(hint_line);
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -1491,5 +1525,85 @@ mod tests {
             );
         }
         let _ = app.handle_key(key(KeyCode::Esc));
+    }
+
+    #[test]
+    fn test_profile_form_modal_and_wide_details_scaling_fit_min_viewports() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = ProfileStore::in_config_dir(tmp.path());
+
+        let long_name = format!("Native-Workstation-{}", "W".repeat(52));
+        let profile = ConnectionProfile {
+            friendly_name: long_name,
+            host_address: String::from("192.0.2.30:4433"),
+            group_name: String::from("Engineering"),
+            auto_reconnect: true,
+            scaling_mode: ScalingMode::Native,
+            ..Default::default()
+        };
+        store.upsert(profile).expect("save profile");
+
+        let app = TuiApp::load(tmp.path().to_path_buf()).expect("load app");
+
+        // 1. Render ProfileFormState modal with active ScalingMode field and a long validation
+        // error at minimum 60x18 viewport -> assert Scaling, [NATIVE], [ERR], and full hint text
+        // remain visible with zero clipping.
+        let mut form = ProfileFormState::new_create();
+        form.active_field = ProfileFormField::ScalingMode;
+        form.scaling_mode = ScalingMode::Native;
+        form.error = Some(
+            "Validation failed because the entered profile configuration contains multiple \
+             long descriptive words that must wrap cleanly inside the 60x18 modal without \
+             pushing the bottom keyboard hint line out of view even under word wrapping."
+                .repeat(2),
+        );
+
+        let mut modal_term =
+            Terminal::new(TestBackend::new(MIN_TUI_WIDTH, MIN_TUI_HEIGHT)).expect("terminal");
+        modal_term
+            .draw(|frame| render_profile_form_modal(frame, frame.area(), &form))
+            .expect("render profile form modal");
+        let modal_text = buffer_to_text(&modal_term);
+        for required in [
+            "Scaling",
+            "[NATIVE]",
+            "[ERR]",
+            "Tab/Up/Down: Field",
+            "Enter: Save",
+            "Esc:",
+            "Cancel",
+        ] {
+            assert!(
+                modal_text.contains(required),
+                "'{required}' missing in ProfileForm modal at 60x18:\n{modal_text}"
+            );
+        }
+
+        // 2. Render wide Connection Details across 84x18..=24 and 100x28 -> Local Node Key:
+        // must remain visible everywhere, and Scaling: Native must appear in full wide details
+        // at 100x28.
+        for height in 18u16..=24 {
+            let mut wide = Terminal::new(TestBackend::new(84, height)).expect("terminal");
+            wide.draw(|frame| render(frame, &app)).expect("render wide");
+            let wide_details = buffer_rect_to_text(&wide, details_pane_rect(84, height));
+            assert!(
+                wide_details.contains("Local Node Key:"),
+                "'Local Node Key:' missing in Connection Details at 84x{height}:\n{wide_details}"
+            );
+        }
+
+        let mut full_wide = Terminal::new(TestBackend::new(100, 28)).expect("terminal");
+        full_wide
+            .draw(|frame| render(frame, &app))
+            .expect("render 100x28");
+        let full_wide_details = buffer_rect_to_text(&full_wide, details_pane_rect(100, 28));
+        assert!(
+            full_wide_details.contains("Local Node Key:"),
+            "'Local Node Key:' missing in Connection Details at 100x28:\n{full_wide_details}"
+        );
+        assert!(
+            full_wide_details.contains("Scaling: Native"),
+            "'Scaling: Native' missing in full Connection Details at 100x28:\n{full_wide_details}"
+        );
     }
 }
