@@ -1,19 +1,27 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "18c"
+phase = "19a"
 
 [[queue]]
-step = "18CA"
-item = "TASK-0241"
+step = "19AA"
+item = "TASK-0245"
 
 [[queue]]
-step = "18CB"
-item = "TASK-0242"
+step = "19AB"
+item = "TASK-0246"
 
 [[queue]]
-step = "18CC"
-item = "TASK-0243"
+step = "19AC"
+item = "TASK-0247"
 
 [[queue]]
-user = "18CD"
-title = "Push Phase 18c commits, confirm green CI across Linux/Windows/macOS (including macos-latest & windows-latest Clippy -D warnings and zero cargo::unused_dependencies warnings — BUG-0119, BUG-0124, TASK-0240), run live Linux/Windows TUI & Windows↔Linux DXGI/MF/SendInput + Wayland checks (BUG-0113, BUG-0114, BUG-0118, BUG-0120, BUG-0121, FEAT-0005, FEAT-0010), and retire legacy rFerram v0.0.3-rc1 tag/release + cut Perigee v0.1.0-rc1 via release.yml (TASK-0233)"
+step = "19AD"
+item = "TASK-0248"
+
+[[queue]]
+step = "19AE"
+item = "TASK-0249"
+
+[[queue]]
+user = "19AF"
+title = "Push Phase 19a commits, confirm green CI across Linux/Windows/macOS (including windows-latest & macos-latest Clippy -D warnings and zero cargo::unused_dependencies — BUG-0119, BUG-0124, TASK-0240), and run live Windows PerigeeHost LocalSystem service (WinSta0\\Default + UAC/lock WinSta0\\Winlogon) + Linux/Windows TUI & streaming checks (BUG-0076, BUG-0113, BUG-0114, BUG-0118, BUG-0121, FEAT-0005, FEAT-0010)"

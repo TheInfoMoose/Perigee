@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0247"
+type = "task"
+title = "Wire Windows capture-worker (DXGI capture + stdin SendInput + desktop-switch reattach), HostSessionEngine::build_follow_seat_media, and MSI LocalSystem --media follow-seat --codec av1 service (BUG-0076, FEAT-0010)"
+status = "open"
+severity = "medium"
+scope_ref = "perigee_host"
+created_at = "2026-12-30T00:41:11Z"
+updated_at = "2026-12-30T00:41:11Z"
+source_ref = "STEP 19AC"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

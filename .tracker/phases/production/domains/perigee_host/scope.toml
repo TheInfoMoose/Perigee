@@ -235,3 +235,31 @@ title = "Fix macOS Clippy unused_assignments compile error in HostSessionEngine:
 status = "closed"
 severity = "medium"
 created_at = "2026-12-28T21:38:08Z"
+
+[[items.tasks]]
+id = "TASK-0245"
+title = "Extract cross-platform worker pipe protocol (worker_pipe.rs) with bidirectional InputEvent stdin framing and add Win32 WTS/Token/Pipe/Desktop features in root Cargo.toml (BUG-0076, FEAT-0010)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-30T00:41:10Z"
+
+[[items.tasks]]
+id = "TASK-0246"
+title = "Implement cross-platform Windows WTS Session-0 broker state machine (WindowsWorkerCapturer, WindowsWorkerInputInjector, WindowsWorkerCommand), Win32WtsSpawner, and sync_thread_to_input_desktop in windows_worker.rs and update .rocket/components/perigee_host.toml (BUG-0076, FEAT-0010)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-30T00:41:11Z"
+
+[[items.tasks]]
+id = "TASK-0247"
+title = "Wire Windows capture-worker (DXGI capture + stdin SendInput + desktop-switch reattach), HostSessionEngine::build_follow_seat_media, and MSI LocalSystem --media follow-seat --codec av1 service (BUG-0076, FEAT-0010)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-30T00:41:11Z"
+
+[[items.tasks]]
+id = "TASK-0248"
+title = "Bound remaining unbounded async waits in daemon.rs tests and migrate perigee-host / perigee-cli test call sites off dead wire variants VideoCodec::H265 and ControlMessage::KeepAlive (TASK-0175)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-30T00:41:11Z"
