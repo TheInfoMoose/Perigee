@@ -840,7 +840,6 @@ impl HostSessionEngine {
                     );
                     self.stop();
                 }
-                _ => {}
             },
             WireMessage::Channel(channel_msg) => {
                 self.channel_manager

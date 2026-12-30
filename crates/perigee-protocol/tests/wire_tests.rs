@@ -2,12 +2,11 @@
 //! 4-byte little-endian length-prefixed framing, and `MAX_WIRE_FRAME_BYTES` bounds checks.
 
 use perigee_protocol::{
-    AudioCodec, AudioDirection, AudioFrameMessage, ClipboardPayload, ColorSubsampling,
-    ControlMessage, ElementState, HandshakeMessage, InputEvent, KeyModifiers, MAX_WIRE_FRAME_BYTES,
-    MonitorInfo, MouseButtonCode, PixelFormat, ProtocolError, TopologyMessage, TouchPhase,
-    VideoCodec, VideoFrameMessage, VirtualChannelMessage, WheelUnit, WireMessage,
-    decode_length_prefixed, decode_wire_message, encode_length_prefixed, encode_wire_message,
-    negotiate_video_codec,
+    AudioCodec, AudioDirection, AudioFrameMessage, ClipboardPayload, ControlMessage, ElementState,
+    HandshakeMessage, InputEvent, KeyModifiers, MAX_WIRE_FRAME_BYTES, MonitorInfo, MouseButtonCode,
+    PixelFormat, ProtocolError, TopologyMessage, TouchPhase, VideoCodec, VideoFrameMessage,
+    VirtualChannelMessage, WheelUnit, WireMessage, decode_length_prefixed, decode_wire_message,
+    encode_length_prefixed, encode_wire_message, negotiate_video_codec,
 };
 
 /// Helper that validates both raw datagram (`encode_wire_message` / `decode_wire_message`)
@@ -56,12 +55,7 @@ fn test_handshake_all_variants_roundtrip() {
             protocol_version: 1,
             client_id: "client-ed25519-001".to_string(),
             client_name: "COSMIC Workstation Viewer".to_string(),
-            supported_codecs: vec![
-                VideoCodec::AV1,
-                VideoCodec::H265,
-                VideoCodec::H264,
-                VideoCodec::RawBgra,
-            ],
+            supported_codecs: vec![VideoCodec::AV1, VideoCodec::H264, VideoCodec::RawBgra],
         }),
         WireMessage::Handshake(HandshakeMessage::AuthResponse {
             success: true,
@@ -126,12 +120,7 @@ fn test_topology_all_variants_roundtrip() {
 
 #[test]
 fn test_video_frame_all_codecs_and_pixel_formats_roundtrip() {
-    let codecs = [
-        VideoCodec::AV1,
-        VideoCodec::H265,
-        VideoCodec::H264,
-        VideoCodec::RawBgra,
-    ];
+    let codecs = [VideoCodec::AV1, VideoCodec::H264, VideoCodec::RawBgra];
     let formats = [
         PixelFormat::NV12,
         PixelFormat::YUV420P,
@@ -167,7 +156,7 @@ fn test_audio_frame_all_directions_and_codecs_roundtrip() {
         AudioDirection::HostToClientSpeaker,
         AudioDirection::ClientToHostMicrophone,
     ];
-    let codecs = [AudioCodec::Opus, AudioCodec::Pcm16Le];
+    let codecs = [AudioCodec::Opus];
 
     let mut stream_id = 1;
     for direction in directions {
@@ -291,16 +280,6 @@ fn test_control_message_all_variants_roundtrip() {
             rtt_ms: 2.45,
             jitter_ms: 0.35,
         }),
-        WireMessage::Control(ControlMessage::SetTargetFps(120)),
-        WireMessage::Control(ControlMessage::SetQuality {
-            quantizer: 18,
-            color_subsampling: ColorSubsampling::FourTwoZero,
-        }),
-        WireMessage::Control(ControlMessage::SetQuality {
-            quantizer: 10,
-            color_subsampling: ColorSubsampling::FourFourFour,
-        }),
-        WireMessage::Control(ControlMessage::KeepAlive),
         WireMessage::Control(ControlMessage::Disconnect {
             reason: "User closed remote viewer session".to_string(),
         }),

@@ -1511,12 +1511,11 @@ mod tests {
         assert_eq!(av1_sw.name, "Software AV1 Decoder MFT");
 
         // Absent codec returns None.
-        assert!(select_mf_decoder_candidate(&candidates, VideoCodec::H265, true).is_none());
+        assert!(select_mf_decoder_candidate(&candidates, VideoCodec::RawBgra, true).is_none());
         assert!(select_mf_decoder_candidate(&[], VideoCodec::AV1, true).is_none());
 
         // Unsupported codecs are rejected on all platforms.
         assert!(MediaFoundationVideoDecoder::new(VideoCodec::RawBgra, true).is_err());
-        assert!(MediaFoundationVideoDecoder::new(VideoCodec::H265, true).is_err());
 
         #[cfg(not(target_os = "windows"))]
         {

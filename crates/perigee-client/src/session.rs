@@ -61,8 +61,7 @@ impl Default for SessionConfig {
 
 impl SessionConfig {
     /// Returns the deduplicated list of video codecs supported on the current OS, with
-    /// `self.preferred_video_codec` promoted to index 0 when supported. Never advertises
-    /// unimplemented codecs such as `VideoCodec::H265`.
+    /// `self.preferred_video_codec` promoted to index 0 when supported.
     pub fn resolved_supported_codecs(&self) -> Vec<VideoCodec> {
         let supported = ClientVideoDecoder::supported_codecs();
         let mut resolved = Vec::with_capacity(supported.len());
@@ -1714,43 +1713,48 @@ mod tests {
     }
 
     #[test]
-    fn test_session_config_resolved_supported_codecs_omits_h265_and_prioritizes_preferred() {
+    fn test_session_config_resolved_supported_codecs_prioritizes_preferred_without_duplicates() {
+        let supported = ClientVideoDecoder::supported_codecs();
         let default_cfg = SessionConfig::default();
         let default_codecs = default_cfg.resolved_supported_codecs();
-        assert!(
-            !default_codecs.contains(&VideoCodec::H265),
-            "H265 must never be advertised in ClientHello"
-        );
         assert!(
             default_codecs.contains(&VideoCodec::RawBgra),
             "RawBgra fallback must always be advertised"
         );
-
-        // Even if preferred_video_codec is set to unsupported H265, it must not be advertised.
-        let h265_cfg = SessionConfig {
-            preferred_video_codec: VideoCodec::H265,
-            ..SessionConfig::default()
-        };
         assert!(
-            !h265_cfg
-                .resolved_supported_codecs()
-                .contains(&VideoCodec::H265)
+            default_codecs.iter().all(|codec| supported.contains(codec)),
+            "resolved codecs must only contain platform-supported codecs"
         );
 
-        // RawBgra promotion works on all OSes without duplicates.
-        let raw_cfg = SessionConfig {
-            preferred_video_codec: VideoCodec::RawBgra,
-            ..SessionConfig::default()
-        };
-        let raw_codecs = raw_cfg.resolved_supported_codecs();
-        assert_eq!(raw_codecs.first(), Some(&VideoCodec::RawBgra));
-        assert_eq!(
-            raw_codecs
-                .iter()
-                .filter(|&&c| c == VideoCodec::RawBgra)
-                .count(),
-            1
-        );
+        // Preferred codec promotion works for every codec without duplicates, and filters
+        // unavailable compressed codecs on platforms without a native decoder.
+        for preferred in [VideoCodec::AV1, VideoCodec::H264, VideoCodec::RawBgra] {
+            let cfg = SessionConfig {
+                preferred_video_codec: preferred,
+                ..SessionConfig::default()
+            };
+            let resolved = cfg.resolved_supported_codecs();
+            assert!(
+                resolved.contains(&VideoCodec::RawBgra),
+                "RawBgra fallback must remain present for preferred {preferred:?}"
+            );
+            assert_eq!(resolved.len(), supported.len());
+            for (idx, codec) in resolved.iter().enumerate() {
+                assert!(
+                    supported.contains(codec),
+                    "resolved codec {codec:?} must be supported on this platform"
+                );
+                assert!(
+                    !resolved[..idx].contains(codec),
+                    "resolved codecs must not contain duplicates: {resolved:?}"
+                );
+            }
+            if supported.contains(&preferred) {
+                assert_eq!(resolved.first(), Some(&preferred));
+            } else {
+                assert!(!resolved.contains(&preferred));
+            }
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -1763,17 +1767,31 @@ mod tests {
                 preferred_video_codec: VideoCodec::H264,
                 ..SessionConfig::default()
             };
-            let h264_codecs = h264_cfg.resolved_supported_codecs();
             assert_eq!(
-                h264_codecs,
+                h264_cfg.resolved_supported_codecs(),
                 vec![VideoCodec::H264, VideoCodec::AV1, VideoCodec::RawBgra]
             );
+
+            let raw_cfg = SessionConfig {
+                preferred_video_codec: VideoCodec::RawBgra,
+                ..SessionConfig::default()
+            };
             assert_eq!(
-                h264_codecs
-                    .iter()
-                    .filter(|&&c| c == VideoCodec::H264)
-                    .count(),
-                1
+                raw_cfg.resolved_supported_codecs(),
+                vec![VideoCodec::RawBgra, VideoCodec::AV1, VideoCodec::H264]
+            );
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            assert_eq!(default_codecs, vec![VideoCodec::RawBgra]);
+            let h264_cfg = SessionConfig {
+                preferred_video_codec: VideoCodec::H264,
+                ..SessionConfig::default()
+            };
+            assert_eq!(
+                h264_cfg.resolved_supported_codecs(),
+                vec![VideoCodec::RawBgra]
             );
         }
     }

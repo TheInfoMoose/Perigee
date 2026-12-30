@@ -625,7 +625,7 @@ impl ClientVideoDecoder {
     }
 
     /// Returns the video codecs supported by [`ClientVideoDecoder`] on the current OS in priority
-    /// order. Never includes unimplemented codecs such as `VideoCodec::H265`.
+    /// order.
     pub fn supported_codecs() -> Vec<VideoCodec> {
         #[cfg(target_os = "linux")]
         {
@@ -701,12 +701,6 @@ impl VideoDecoder for ClientVideoDecoder {
             VideoCodec::AV1 | VideoCodec::H264 => {
                 bail!(
                     "{:?} decoding is only available on Linux (GStreamer) and Windows (Media Foundation)",
-                    frame.codec
-                )
-            }
-            VideoCodec::H265 => {
-                bail!(
-                    "unsupported video codec {:?}: only AV1, H264, and RawBgra are supported",
                     frame.codec
                 )
             }
@@ -798,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn test_client_video_decoder_passthrough_raw_and_rejects_h265() {
+    fn test_client_video_decoder_passthrough_raw_bgra() {
         let mut decoder = ClientVideoDecoder::new();
 
         let raw_frame = VideoFrameMessage {
@@ -822,20 +816,6 @@ mod tests {
         assert_eq!(surface.format, PixelFormat::Bgra8);
         assert_eq!(surface.data, vec![0x55; 32]);
         assert_eq!(surface.timestamp_us, 16_666);
-
-        let h265_frame = VideoFrameMessage {
-            frame_id: 8,
-            monitor_id: 1,
-            timestamp_us: 33_333,
-            codec: VideoCodec::H265,
-            is_keyframe: true,
-            width: 64,
-            height: 64,
-            stride: 64,
-            format: PixelFormat::NV12,
-            payload: vec![0x00, 0x00, 0x00, 0x01, 0x40],
-        };
-        assert!(decoder.decode(&h265_frame).is_err());
     }
 
     #[test]
@@ -864,20 +844,6 @@ mod tests {
         assert_eq!(surface.format, PixelFormat::Bgra8);
         assert_eq!(surface.data, raw_payload);
         assert_eq!(surface.timestamp_us, 16_666);
-
-        let h265_frame = VideoFrameMessage {
-            frame_id: 44,
-            monitor_id: 1,
-            timestamp_us: 50_000,
-            codec: VideoCodec::H265,
-            is_keyframe: true,
-            width: 64,
-            height: 64,
-            stride: 64,
-            format: PixelFormat::NV12,
-            payload: vec![0x00, 0x00, 0x00, 0x01, 0x40],
-        };
-        assert!(decoder.decode(&h265_frame).is_err());
 
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {

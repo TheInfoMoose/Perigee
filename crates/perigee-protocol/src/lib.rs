@@ -159,23 +159,27 @@ pub enum HandshakeMessage {
 // 2. DISPLAY TOPOLOGY & GEOMETRY
 // ============================================================================
 
+/// Display topology synchronization messages.
+///
+/// [`TopologyMessage::DisplayLayout`] is actively used for monitor enumeration;
+/// [`TopologyMessage::ResizeRequest`], [`TopologyMessage::DisplayAdded`], and
+/// [`TopologyMessage::DisplayRemoved`] are reserved for `FEAT-0008` (headless
+/// virtual display and client-native dynamic scaling).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum TopologyMessage {
     /// Full snapshot of host monitor configuration.
-    DisplayLayout {
-        monitors: Vec<MonitorInfo>,
-    },
-    /// Request from client to resize or rescale a remote monitor session.
+    DisplayLayout { monitors: Vec<MonitorInfo> },
+    /// Request from client to resize or rescale a remote monitor session (reserved for `FEAT-0008`).
     ResizeRequest {
         monitor_id: u32,
         width: u32,
         height: u32,
         scale_factor: f32,
     },
+    /// Host notification that a display output was added (reserved for `FEAT-0008`).
     DisplayAdded(MonitorInfo),
-    DisplayRemoved {
-        monitor_id: u32,
-    },
+    /// Host notification that a display output was removed (reserved for `FEAT-0008`).
+    DisplayRemoved { monitor_id: u32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -209,10 +213,13 @@ pub struct VideoFrameMessage {
     pub payload: Vec<u8>,
 }
 
+/// Video codecs supported by the v1.0 wire protocol.
+///
+/// All three variants are actively wired across Linux GStreamer, Windows Media Foundation,
+/// and stand-in/raw fallback paths.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum VideoCodec {
     AV1,
-    H265,
     H264,
     RawBgra,
 }
@@ -256,16 +263,18 @@ pub struct AudioFrameMessage {
     pub payload: Vec<u8>,
 }
 
+/// Direction of an audio stream (reserved for `FEAT-0012` duplex Opus audio).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AudioDirection {
     HostToClientSpeaker,
     ClientToHostMicrophone,
 }
 
+/// Audio codec identifier for audio frames (reserved for `FEAT-0012` duplex Opus audio).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AudioCodec {
+    /// Opus compressed audio (reserved for `FEAT-0012` duplex audio).
     Opus,
-    Pcm16Le,
 }
 
 // ============================================================================
@@ -297,15 +306,15 @@ pub enum InputEvent {
         state: ElementState,
         modifiers: KeyModifiers,
     },
+    /// Multi-touch contact event (host-wired in Windows and macOS input injectors).
     TouchEvent {
         touch_id: u64,
         phase: TouchPhase,
         x: f64,
         y: f64,
     },
-    TextInput {
-        text: String,
-    },
+    /// Unicode/IME text input event (host-wired in Windows and macOS input injectors).
+    TextInput { text: String },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -359,30 +368,15 @@ pub enum ControlMessage {
         render_delay_us: u32,
     },
     /// Loss notification triggering instant keyframe generation.
-    LossReport {
-        missing_frames: Vec<u64>,
-    },
-    /// Network metrics for QUIC bitrate adjustment.
+    LossReport { missing_frames: Vec<u64> },
+    /// Network metrics for QUIC bitrate adjustment (receiver-wired congestion feedback).
     BandwidthEstimate {
         bytes_per_sec: u64,
         rtt_ms: f32,
         jitter_ms: f32,
     },
-    SetTargetFps(u32),
-    SetQuality {
-        quantizer: u8,
-        color_subsampling: ColorSubsampling,
-    },
-    KeepAlive,
-    Disconnect {
-        reason: String,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum ColorSubsampling {
-    FourTwoZero,
-    FourFourFour,
+    /// Graceful session termination initiated by either peer.
+    Disconnect { reason: String },
 }
 
 // ============================================================================
@@ -451,7 +445,7 @@ mod tests {
             protocol_version: 1,
             client_id: "test-client-uuid".to_string(),
             client_name: "macOS Studio Client".to_string(),
-            supported_codecs: vec![VideoCodec::AV1, VideoCodec::H265],
+            supported_codecs: vec![VideoCodec::AV1, VideoCodec::H264],
         });
 
         let bytes = encode_wire_message(&hello).unwrap();
@@ -480,7 +474,7 @@ mod tests {
             Some(VideoCodec::H264)
         );
         assert_eq!(
-            negotiate_video_codec(&[VideoCodec::AV1, VideoCodec::H264], &[VideoCodec::H265]),
+            negotiate_video_codec(&[VideoCodec::AV1, VideoCodec::H264], &[VideoCodec::RawBgra]),
             None
         );
         assert_eq!(
@@ -489,6 +483,52 @@ mod tests {
         );
         assert_eq!(
             negotiate_video_codec(&[VideoCodec::AV1, VideoCodec::H264], &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_protocol_retains_v1_variants_and_negotiates_disjoint_codecs() {
+        let retained_messages = [
+            WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 1,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.5,
+            }),
+            WireMessage::Audio(AudioFrameMessage {
+                stream_id: 1,
+                timestamp_us: 20_000,
+                direction: AudioDirection::HostToClientSpeaker,
+                codec: AudioCodec::Opus,
+                channels: 2,
+                sample_rate: 48_000,
+                payload: vec![0xAA, 0xBB, 0xCC, 0xDD],
+            }),
+            WireMessage::Control(ControlMessage::BandwidthEstimate {
+                bytes_per_sec: 50_000_000,
+                rtt_ms: 4.5,
+                jitter_ms: 0.75,
+            }),
+            WireMessage::Input(InputEvent::TouchEvent {
+                touch_id: 7,
+                phase: TouchPhase::Started,
+                x: 640.0,
+                y: 360.0,
+            }),
+            WireMessage::Input(InputEvent::TextInput {
+                text: "testuser".to_string(),
+            }),
+        ];
+
+        for msg in &retained_messages {
+            let encoded = encode_wire_message(msg).expect("retained variant should encode");
+            let decoded = decode_wire_message(&encoded).expect("retained variant should decode");
+            assert_eq!(&decoded, msg);
+        }
+
+        assert_eq!(
+            negotiate_video_codec(&[VideoCodec::AV1, VideoCodec::H264], &[VideoCodec::RawBgra]),
             None
         );
     }
