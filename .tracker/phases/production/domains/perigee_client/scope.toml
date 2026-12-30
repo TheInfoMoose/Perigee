@@ -76,6 +76,6 @@ created_at = "2026-12-28T03:26:49Z"
 [[items.tasks]]
 id = "TASK-0249"
 title = "Prune dead wire variants (VideoCodec::H265, AudioCodec::Pcm16Le, ControlMessage::{SetTargetFps, SetQuality, KeepAlive}, ColorSubsampling) from perigee-protocol, document retained roadmap variants, and update perigee-client (TASK-0175)"
-status = "pending"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-30T00:41:11Z"
