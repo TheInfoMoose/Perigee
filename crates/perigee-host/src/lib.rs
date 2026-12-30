@@ -339,7 +339,7 @@ mod tests {
         };
 
         let session_id = daemon
-            .handle_handshake(hello(1, vec![VideoCodec::AV1, VideoCodec::H265]))
+            .handle_handshake(hello(1, vec![VideoCodec::AV1, VideoCodec::H264]))
             .await
             .expect("a valid ClientHello is accepted");
         assert!(!session_id.is_empty());

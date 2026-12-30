@@ -1998,7 +1998,10 @@ mod tests {
         let daemon_server = daemon.clone();
         let listener_bad = listener.clone();
         let server_task = tokio::spawn(async move {
-            let server_conn = listener_bad.accept().await.unwrap();
+            let server_conn = tokio::time::timeout(Duration::from_secs(5), listener_bad.accept())
+                .await
+                .expect("Timed out waiting to accept non-hello client connection")
+                .expect("Failed to accept non-hello client connection");
             daemon_server.serve_connection(server_conn).await
         });
 
@@ -2026,7 +2029,10 @@ mod tests {
             WireMessage::Handshake(HandshakeMessage::AuthResponse { success: false, .. })
         ));
 
-        let srv_res = server_task.await.unwrap();
+        let srv_res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("Timed out waiting for non-hello server task")
+            .expect("Non-hello server task panicked");
         assert!(
             srv_res.is_err(),
             "serve_connection must refuse a first message that is not ClientHello"
@@ -2037,9 +2043,15 @@ mod tests {
         let daemon_c1 = daemon.clone();
         let listener_c1 = listener.clone();
         let accept_two = tokio::spawn(async move {
-            let conn1 = listener_c1.accept().await.unwrap();
+            let conn1 = tokio::time::timeout(Duration::from_secs(5), listener_c1.accept())
+                .await
+                .expect("Timed out waiting to accept concurrent client 1")
+                .expect("Failed to accept concurrent client 1");
             let s1 = daemon_c1.serve_connection(conn1).await.unwrap();
-            let conn2 = listener_c1.accept().await.unwrap();
+            let conn2 = tokio::time::timeout(Duration::from_secs(5), listener_c1.accept())
+                .await
+                .expect("Timed out waiting to accept concurrent client 2")
+                .expect("Failed to accept concurrent client 2");
             let s2 = daemon_c1.serve_connection(conn2).await.unwrap();
             (s1, s2)
         });
@@ -2057,7 +2069,10 @@ mod tests {
         c1.send_uni_message(&WireMessage::Handshake(hello1))
             .await
             .unwrap();
-        let _ = c1.recv_uni_message().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), c1.recv_uni_message())
+            .await
+            .expect("Timed out waiting for AuthResponse on concurrent client 1")
+            .expect("Failed to receive AuthResponse on concurrent client 1");
 
         let c2 = client
             .connect_mtls(server_addr, peers.client_auth())
@@ -2067,12 +2082,15 @@ mod tests {
             protocol_version: 1,
             client_id: "concurrent-client-2".to_string(),
             client_name: "Viewer 2".to_string(),
-            supported_codecs: vec![VideoCodec::H265],
+            supported_codecs: vec![VideoCodec::H264],
         };
         c2.send_uni_message(&WireMessage::Handshake(hello2))
             .await
             .unwrap();
-        let _ = c2.recv_uni_message().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), c2.recv_uni_message())
+            .await
+            .expect("Timed out waiting for AuthResponse on concurrent client 2")
+            .expect("Failed to receive AuthResponse on concurrent client 2");
 
         let (s1, s2) = tokio::time::timeout(Duration::from_secs(5), accept_two)
             .await
@@ -3240,7 +3258,7 @@ mod tests {
             );
         }
 
-        // Cross-platform: disjoint client codec ([VideoCodec::H265]) on compressed host receives
+        // Cross-platform: disjoint client codec ([VideoCodec::RawBgra]) on compressed host receives
         // AuthResponse { success: false }.
         {
             let peers = LoopbackPeers::generate().unwrap();
@@ -3261,7 +3279,10 @@ mod tests {
 
             let daemon_server = daemon.clone();
             let server_task = tokio::spawn(async move {
-                let server_conn = listener.accept().await.expect("accept failed");
+                let server_conn = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("timed out waiting to accept disjoint-codec client")
+                    .expect("accept failed");
                 let res = daemon_server.serve_connection(server_conn).await;
                 (listener, res)
             });
@@ -3275,9 +3296,9 @@ mod tests {
             client_conn
                 .send_uni_message(&WireMessage::Handshake(HandshakeMessage::ClientHello {
                     protocol_version: 1,
-                    client_id: "h265-only-client".to_string(),
-                    client_name: "H265 Client".to_string(),
-                    supported_codecs: vec![VideoCodec::H265],
+                    client_id: "raw-only-client".to_string(),
+                    client_name: "RawBgra Client".to_string(),
+                    supported_codecs: vec![VideoCodec::RawBgra],
                 }))
                 .await
                 .expect("failed to send ClientHello");
@@ -3331,7 +3352,10 @@ mod tests {
 
             let daemon_server = daemon.clone();
             let server_task = tokio::spawn(async move {
-                let server_conn = listener.accept().await.expect("accept failed");
+                let server_conn = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("timed out waiting to accept H264 fallback client")
+                    .expect("accept failed");
                 let session = daemon_server
                     .serve_connection(server_conn)
                     .await

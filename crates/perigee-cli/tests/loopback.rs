@@ -1037,27 +1037,26 @@ async fn test_host_av1_negotiates_h264_fallback_and_rejects_disjoint_client() {
     .await
     .expect("timed out waiting for H.264 fallback session to drain");
 
-    // 2. Disjoint [H265] client is rejected cleanly with AuthResponse { success: false }.
-    let conn_h265 =
-        tokio::time::timeout(Duration::from_secs(5), transport.connect_mtls(addr, auth))
-            .await
-            .expect("disjoint codec connect_mtls timed out")
-            .expect("disjoint codec connect_mtls should succeed");
+    // 2. Disjoint [RawBgra] client is rejected cleanly with AuthResponse { success: false }.
+    let conn_raw = tokio::time::timeout(Duration::from_secs(5), transport.connect_mtls(addr, auth))
+        .await
+        .expect("disjoint codec connect_mtls timed out")
+        .expect("disjoint codec connect_mtls should succeed");
 
     tokio::time::timeout(
         Duration::from_secs(5),
-        conn_h265.send_uni_message(&WireMessage::Handshake(HandshakeMessage::ClientHello {
+        conn_raw.send_uni_message(&WireMessage::Handshake(HandshakeMessage::ClientHello {
             protocol_version: 1,
-            client_id: String::from("testuser-h265-only"),
-            client_name: String::from("testuser-h265-client"),
-            supported_codecs: vec![VideoCodec::H265],
+            client_id: String::from("testuser-raw-only"),
+            client_name: String::from("testuser-raw-client"),
+            supported_codecs: vec![VideoCodec::RawBgra],
         })),
     )
     .await
-    .expect("sending H.265-only ClientHello timed out")
-    .expect("sending H.265-only ClientHello should succeed");
+    .expect("sending RawBgra-only ClientHello timed out")
+    .expect("sending RawBgra-only ClientHello should succeed");
 
-    let reject_resp = tokio::time::timeout(Duration::from_secs(5), conn_h265.recv_uni_message())
+    let reject_resp = tokio::time::timeout(Duration::from_secs(5), conn_raw.recv_uni_message())
         .await
         .expect("receiving disjoint-codec AuthResponse timed out")
         .expect("receiving disjoint-codec AuthResponse should succeed");
@@ -1069,7 +1068,7 @@ async fn test_host_av1_negotiates_h264_fallback_and_rejects_disjoint_client() {
         }) => {
             assert!(
                 !success,
-                "expected AuthResponse success=false for disjoint [H265] client"
+                "expected AuthResponse success=false for disjoint [RawBgra] client"
             );
             assert!(
                 session_token.is_none(),
@@ -1080,13 +1079,13 @@ async fn test_host_av1_negotiates_h264_fallback_and_rejects_disjoint_client() {
                 "rejected AuthResponse must include an error_message"
             );
         }
-        other => panic!("expected AuthResponse rejection for [H265] client, got {other:?}"),
+        other => panic!("expected AuthResponse rejection for [RawBgra] client, got {other:?}"),
     }
 
-    conn_h265
+    conn_raw
         .connection
         .close(0u32.into(), b"disjoint codec rejection verified");
-    drop(conn_h265);
+    drop(conn_raw);
 
     let _ = shutdown_tx.send(());
     let host_result = tokio::time::timeout(Duration::from_secs(5), host_task)

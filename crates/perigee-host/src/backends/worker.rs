@@ -1216,7 +1216,9 @@ mod tests {
         }
 
         let unsupported = encode_length_prefixed(&WireMessage::Control(
-            perigee_protocol::ControlMessage::KeepAlive,
+            perigee_protocol::ControlMessage::Disconnect {
+                reason: "test".to_string(),
+            },
         ))
         .unwrap();
         assert!(read_worker_message(&mut unsupported.as_slice()).is_err());

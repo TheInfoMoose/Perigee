@@ -1684,7 +1684,7 @@ mod tests {
         assert_eq!(av1_fallback.name, "Software AV1 MFT");
 
         // Absent codec returns None.
-        assert!(select_mf_encoder_candidate(&candidates, VideoCodec::H265, true).is_none());
+        assert!(select_mf_encoder_candidate(&candidates, VideoCodec::RawBgra, true).is_none());
         assert!(select_mf_encoder_candidate(&[], VideoCodec::AV1, true).is_none());
 
         // Unsupported codecs are rejected unconditionally on all platforms.
@@ -1693,12 +1693,6 @@ mod tests {
             ..EncoderConfig::default()
         });
         assert!(raw_err.is_err(), "RawBgra must be rejected");
-
-        let h265_err = MediaFoundationVideoEncoder::new(EncoderConfig {
-            codec: VideoCodec::H265,
-            ..EncoderConfig::default()
-        });
-        assert!(h265_err.is_err(), "H265 must be rejected");
 
         #[cfg(not(target_os = "windows"))]
         {
