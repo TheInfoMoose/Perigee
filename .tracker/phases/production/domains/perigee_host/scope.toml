@@ -246,7 +246,7 @@ created_at = "2026-12-30T00:41:10Z"
 [[items.tasks]]
 id = "TASK-0246"
 title = "Implement cross-platform Windows WTS Session-0 broker state machine (WindowsWorkerCapturer, WindowsWorkerInputInjector, WindowsWorkerCommand), Win32WtsSpawner, and sync_thread_to_input_desktop in windows_worker.rs and update .rocket/components/perigee_host.toml (BUG-0076, FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-30T00:41:11Z"
 
