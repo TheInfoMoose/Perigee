@@ -1,10 +1,86 @@
 //! Operating system display capture and input injection backends.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
-use perigee_protocol::{MonitorInfo, PixelFormat};
+use perigee_protocol::{MonitorInfo, PixelFormat, TopologyMessage};
 
 use crate::{CaptureBackendType, CapturedFrame};
+
+/// Minimum accepted dynamic display resize width in pixels.
+pub const MIN_RESIZE_WIDTH: u32 = 320;
+/// Minimum accepted dynamic display resize height in pixels.
+pub const MIN_RESIZE_HEIGHT: u32 = 240;
+/// Maximum accepted dynamic display resize width in pixels.
+pub const MAX_RESIZE_WIDTH: u32 = 7680;
+/// Maximum accepted dynamic display resize height in pixels.
+pub const MAX_RESIZE_HEIGHT: u32 = 4320;
+/// Minimum normalized display scale factor.
+pub const MIN_RESIZE_SCALE_FACTOR: f32 = 0.5;
+/// Maximum normalized display scale factor.
+pub const MAX_RESIZE_SCALE_FACTOR: f32 = 4.0;
+
+/// Outcome of a host capture backend handling a client `ResizeRequest`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResizeOutcome {
+    /// Display mode/dimensions changed; contains the authoritative post-resize monitor layout.
+    Applied(Vec<MonitorInfo>),
+    /// Backend or output cannot dynamically apply the requested mode; session continues uninterrupted.
+    Unsupported(String),
+}
+
+/// Validates requested resize dimensions and normalizes `scale_factor`.
+///
+/// Non-finite or non-positive scale factors default to `1.0`; positive finite scale factors are
+/// clamped to `MIN_RESIZE_SCALE_FACTOR..=MAX_RESIZE_SCALE_FACTOR`.
+pub fn validate_and_normalize_resize_request(
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+) -> Result<(u32, u32, f32)> {
+    if !(MIN_RESIZE_WIDTH..=MAX_RESIZE_WIDTH).contains(&width) {
+        bail!("invalid resize width {width}: expected {MIN_RESIZE_WIDTH}..={MAX_RESIZE_WIDTH}");
+    }
+    if !(MIN_RESIZE_HEIGHT..=MAX_RESIZE_HEIGHT).contains(&height) {
+        bail!("invalid resize height {height}: expected {MIN_RESIZE_HEIGHT}..={MAX_RESIZE_HEIGHT}");
+    }
+    let normalized_scale = if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        1.0
+    } else {
+        scale_factor.clamp(MIN_RESIZE_SCALE_FACTOR, MAX_RESIZE_SCALE_FACTOR)
+    };
+    Ok((width, height, normalized_scale))
+}
+
+/// Computes the ordered [`TopologyMessage`] diff between `previous` and `current` monitor layouts.
+///
+/// Emits `DisplayRemoved` (in `previous` order), `DisplayAdded` (in `current` order), and
+/// `DisplayLayout` whenever `previous != current`; returns an empty `Vec` when unchanged.
+pub fn diff_monitor_layouts(
+    previous: &[MonitorInfo],
+    current: &[MonitorInfo],
+) -> Vec<TopologyMessage> {
+    if previous == current {
+        return Vec::new();
+    }
+
+    let mut messages = Vec::new();
+    for prev in previous {
+        if !current.iter().any(|m| m.monitor_id == prev.monitor_id) {
+            messages.push(TopologyMessage::DisplayRemoved {
+                monitor_id: prev.monitor_id,
+            });
+        }
+    }
+    for curr in current {
+        if !previous.iter().any(|m| m.monitor_id == curr.monitor_id) {
+            messages.push(TopologyMessage::DisplayAdded(curr.clone()));
+        }
+    }
+    messages.push(TopologyMessage::DisplayLayout {
+        monitors: current.to_vec(),
+    });
+    messages
+}
 
 /// Standard DRM FourCC code for 32-bit `XRGB8888` (`[31:0] x:R:G:B 8:8:8:8` little-endian -> `BGRA8` in memory).
 pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -59,6 +135,20 @@ pub trait FrameCapturer: Send + Sync {
 
     /// Returns the next [`CapturedFrame`] from this capture backend.
     fn capture_next_frame(&mut self) -> Result<CapturedFrame>;
+
+    /// Applies a client dynamic display resize request if supported by this capture backend.
+    fn apply_resize_request(
+        &mut self,
+        _monitor_id: u32,
+        _width: u32,
+        _height: u32,
+        _scale_factor: f32,
+    ) -> Result<ResizeOutcome> {
+        Ok(ResizeOutcome::Unsupported(format!(
+            "{:?} backend does not support dynamic display resize",
+            self.backend_type()
+        )))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -122,13 +212,14 @@ pub use windows::{
     WIN32_MOUSEEVENTF_MIDDLEUP, WIN32_MOUSEEVENTF_MOVE, WIN32_MOUSEEVENTF_RIGHTDOWN,
     WIN32_MOUSEEVENTF_RIGHTUP, WIN32_MOUSEEVENTF_VIRTUALDESK, WIN32_MOUSEEVENTF_WHEEL,
     WIN32_MOUSEEVENTF_XDOWN, WIN32_MOUSEEVENTF_XUP, WIN32_WHEEL_DELTA, WIN32_XBUTTON1,
-    WIN32_XBUTTON2, Win32KeyMapping, Win32OutputLayout, Win32VirtualDesktopBounds,
-    WindowsDxgiCapturer, WindowsDxgiSurfaceDescriptor, WindowsSendInputInjector,
-    build_dxgi_monitor_list, classify_dxgi_acquire_hresult, compute_win32_virtual_desktop_bounds,
-    copy_dxgi_staging_rows, encode_win32_modifier_transitions, enumerate_windows_outputs,
-    format_windows_monitor_list, map_dxgi_format_to_wire, map_evdev_to_win32_key,
-    map_scancode_to_win32_vk, map_win32_output_pointer_to_virtual_desktop,
-    normalize_win32_absolute_coords, normalize_win32_virtual_desktop_coords,
+    WIN32_XBUTTON2, Win32DisplayMode, Win32KeyMapping, Win32OutputLayout,
+    Win32VirtualDesktopBounds, WindowsDxgiCapturer, WindowsDxgiSurfaceDescriptor,
+    WindowsSendInputInjector, build_dxgi_monitor_list, classify_dxgi_acquire_hresult,
+    compute_win32_virtual_desktop_bounds, copy_dxgi_staging_rows,
+    encode_win32_modifier_transitions, enumerate_windows_outputs, format_windows_monitor_list,
+    map_dxgi_format_to_wire, map_evdev_to_win32_key, map_scancode_to_win32_vk,
+    map_win32_output_pointer_to_virtual_desktop, normalize_win32_absolute_coords,
+    normalize_win32_virtual_desktop_coords, select_best_win32_display_mode,
     translate_input_event_to_win32, translate_input_event_to_win32_in_layout,
 };
 pub use windows_worker::{
@@ -175,5 +266,107 @@ mod tests {
             Some(PixelFormat::NV12)
         );
         assert_eq!(map_drm_fourcc_to_pixel_format(0), None);
+    }
+
+    #[test]
+    fn test_validate_and_normalize_resize_request_and_diff_monitor_layouts() {
+        // Dimension bounds checks.
+        assert!(validate_and_normalize_resize_request(MIN_RESIZE_WIDTH - 1, 720, 1.0).is_err());
+        assert!(validate_and_normalize_resize_request(MAX_RESIZE_WIDTH + 1, 720, 1.0).is_err());
+        assert!(validate_and_normalize_resize_request(1280, MIN_RESIZE_HEIGHT - 1, 1.0).is_err());
+        assert!(validate_and_normalize_resize_request(1280, MAX_RESIZE_HEIGHT + 1, 1.0).is_err());
+
+        // Scale factor normalization: NaN / non-positive -> 1.0, low/high -> clamped.
+        assert_eq!(
+            validate_and_normalize_resize_request(1920, 1080, f32::NAN).unwrap(),
+            (1920, 1080, 1.0)
+        );
+        assert_eq!(
+            validate_and_normalize_resize_request(1920, 1080, f32::INFINITY).unwrap(),
+            (1920, 1080, 1.0)
+        );
+        assert_eq!(
+            validate_and_normalize_resize_request(1920, 1080, -2.0).unwrap(),
+            (1920, 1080, 1.0)
+        );
+        assert_eq!(
+            validate_and_normalize_resize_request(1920, 1080, 0.0).unwrap(),
+            (1920, 1080, 1.0)
+        );
+        assert_eq!(
+            validate_and_normalize_resize_request(1920, 1080, 0.25).unwrap(),
+            (1920, 1080, MIN_RESIZE_SCALE_FACTOR)
+        );
+        assert_eq!(
+            validate_and_normalize_resize_request(1920, 1080, 8.0).unwrap(),
+            (1920, 1080, MAX_RESIZE_SCALE_FACTOR)
+        );
+        assert_eq!(
+            validate_and_normalize_resize_request(2560, 1440, 1.5).unwrap(),
+            (2560, 1440, 1.5)
+        );
+
+        let m1 = MonitorInfo {
+            monitor_id: 1,
+            name: "DP-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            refresh_rate_hz: 60,
+            is_primary: true,
+        };
+        let m2 = MonitorInfo {
+            monitor_id: 2,
+            name: "HDMI-1".to_string(),
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            refresh_rate_hz: 60,
+            is_primary: false,
+        };
+        let m3 = MonitorInfo {
+            monitor_id: 3,
+            name: "Virtual-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.25,
+            refresh_rate_hz: 120,
+            is_primary: false,
+        };
+
+        // Unchanged layout -> empty Vec.
+        assert!(
+            diff_monitor_layouts(std::slice::from_ref(&m1), std::slice::from_ref(&m1)).is_empty()
+        );
+        assert!(diff_monitor_layouts(&[], &[]).is_empty());
+
+        // Geometry change on existing monitor -> DisplayLayout only.
+        let mut m1_resized = m1.clone();
+        m1_resized.width = 2560;
+        m1_resized.height = 1440;
+        assert_eq!(
+            diff_monitor_layouts(std::slice::from_ref(&m1), std::slice::from_ref(&m1_resized)),
+            vec![TopologyMessage::DisplayLayout {
+                monitors: vec![m1_resized],
+            }]
+        );
+
+        // Monitor 2 removed and Monitor 3 added -> DisplayRemoved, DisplayAdded, DisplayLayout.
+        assert_eq!(
+            diff_monitor_layouts(&[m1.clone(), m2.clone()], &[m1.clone(), m3.clone()]),
+            vec![
+                TopologyMessage::DisplayRemoved { monitor_id: 2 },
+                TopologyMessage::DisplayAdded(m3.clone()),
+                TopologyMessage::DisplayLayout {
+                    monitors: vec![m1, m3],
+                },
+            ]
+        );
     }
 }

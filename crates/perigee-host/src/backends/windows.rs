@@ -25,7 +25,7 @@ use perigee_protocol::{
     WheelUnit,
 };
 
-use crate::backends::FrameCapturer;
+use crate::backends::{FrameCapturer, ResizeOutcome, validate_and_normalize_resize_request};
 use crate::{CaptureBackendType, CapturedFrame, HostInputInjector};
 
 /// Maximum consecutive DXGI duplication re-initialization attempts after `DXGI_ERROR_ACCESS_LOST`
@@ -508,6 +508,37 @@ pub fn format_windows_monitor_list(monitors: &[MonitorInfo]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Candidate Windows GDI display mode (`EnumDisplaySettingsW`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win32DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_pel: u32,
+    pub refresh_rate_hz: u32,
+}
+
+/// Selects the highest-refresh 32-bpp Windows display mode matching `target_width` x `target_height`.
+///
+/// Uses deterministic first-seen tie-breaking when multiple modes share the highest refresh rate.
+/// Returns `None` if no exact 32-bpp match exists.
+pub fn select_best_win32_display_mode(
+    modes: &[Win32DisplayMode],
+    target_width: u32,
+    target_height: u32,
+) -> Option<Win32DisplayMode> {
+    let mut best: Option<Win32DisplayMode> = None;
+    for &mode in modes {
+        if mode.bits_per_pel != 32 || mode.width != target_width || mode.height != target_height {
+            continue;
+        }
+        match best {
+            Some(current) if mode.refresh_rate_hz <= current.refresh_rate_hz => {}
+            _ => best = Some(mode),
+        }
+    }
+    best
 }
 
 /// Enumerates all desktop-attached Windows DXGI outputs across all adapters.
@@ -1177,10 +1208,197 @@ impl FrameCapturer for WindowsDxgiCapturer {
             is_dmabuf_or_metal_handle: self.surface.is_shared_nt_handle,
         })
     }
+
+    fn apply_resize_request(
+        &mut self,
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> Result<ResizeOutcome> {
+        let (width, height, scale_factor) =
+            validate_and_normalize_resize_request(width, height, scale_factor)?;
+
+        if !self.live_mode {
+            return Ok(ResizeOutcome::Unsupported(
+                "Windows DXGI non-live stand-in capturer does not modify OS display settings"
+                    .to_string(),
+            ));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            self.apply_live_resize_request(monitor_id, width, height, scale_factor)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (monitor_id, width, height, scale_factor);
+            Ok(ResizeOutcome::Unsupported(
+                "Windows DXGI live display resize is only available on Windows".to_string(),
+            ))
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 impl WindowsDxgiCapturer {
+    fn apply_live_resize_request(
+        &mut self,
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> Result<ResizeOutcome> {
+        use windows::Win32::Graphics::Gdi::{
+            CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL,
+            DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_DISPLAY_SETTINGS_MODE,
+            EnumDisplaySettingsW,
+        };
+        use windows::core::PCWSTR;
+
+        let entries = enumerate_dxgi_adapters_and_outputs()?;
+        let attached: Vec<_> = entries
+            .into_iter()
+            .filter(|(_, _, desc)| {
+                desc.attached_to_desktop && desc.right > desc.left && desc.bottom > desc.top
+            })
+            .collect();
+
+        let target_idx = if monitor_id > 0 {
+            (monitor_id - 1) as usize
+        } else {
+            self.target_output_index
+        };
+        let Some((_, target_output, _)) = attached.get(target_idx) else {
+            return Ok(ResizeOutcome::Unsupported(format!(
+                "Windows DXGI output index {target_idx} (monitor_id={monitor_id}) not found"
+            )));
+        };
+
+        // SAFETY: `target_output` is a valid COM `IDXGIOutput` returned by `EnumOutputs`.
+        let dxgi_desc = unsafe { target_output.GetDesc() }
+            .map_err(|err| anyhow!("IDXGIOutput::GetDesc failed during resize: {err}"))?;
+        let device_name_utf16 = dxgi_desc.DeviceName;
+        let device_name = decode_win32_device_name(&device_name_utf16);
+
+        let mut modes = Vec::new();
+        let mut mode_num = 0u32;
+        loop {
+            let mut devmode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            // SAFETY: `device_name_utf16` is a valid null-terminated UTF-16
+            // `DXGI_OUTPUT_DESC.DeviceName` buffer and `&mut devmode` points to a properly
+            // sized `DEVMODEW` struct.
+            let ok = unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR(device_name_utf16.as_ptr()),
+                    ENUM_DISPLAY_SETTINGS_MODE(mode_num),
+                    &mut devmode,
+                )
+                .as_bool()
+            };
+            if !ok {
+                break;
+            }
+            modes.push(Win32DisplayMode {
+                width: devmode.dmPelsWidth,
+                height: devmode.dmPelsHeight,
+                bits_per_pel: devmode.dmBitsPerPel,
+                refresh_rate_hz: devmode.dmDisplayFrequency,
+            });
+            mode_num = mode_num.saturating_add(1);
+        }
+
+        let Some(best_mode) = select_best_win32_display_mode(&modes, width, height) else {
+            return Ok(ResizeOutcome::Unsupported(format!(
+                "no matching 32-bpp Windows display mode for {width}x{height} on {device_name}"
+            )));
+        };
+
+        let desired = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY,
+            dmPelsWidth: best_mode.width,
+            dmPelsHeight: best_mode.height,
+            dmBitsPerPel: best_mode.bits_per_pel,
+            dmDisplayFrequency: best_mode.refresh_rate_hz,
+            ..Default::default()
+        };
+
+        // SAFETY: `device_name_utf16` is a valid null-terminated UTF-16
+        // `DXGI_OUTPUT_DESC.DeviceName` buffer, `&desired` points to a properly sized
+        // `DEVMODEW` with `dmFields` populated, and `CDS_TYPE(0)` requests a non-persistent
+        // dynamic mode switch without modifying the registry.
+        let status = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(device_name_utf16.as_ptr()),
+                Some(&desired as *const DEVMODEW),
+                None,
+                CDS_TYPE(0),
+                None,
+            )
+        };
+        if status != DISP_CHANGE_SUCCESSFUL {
+            return Ok(ResizeOutcome::Unsupported(format!(
+                "ChangeDisplaySettingsExW failed for {}x{}@{}Hz on {device_name} (status={})",
+                best_mode.width, best_mode.height, best_mode.refresh_rate_hz, status.0
+            )));
+        }
+
+        // Drop stale DXGI duplication session so the next capture re-acquires at the new mode.
+        self.live_session = None;
+
+        let mut refreshed_monitors = enumerate_windows_outputs()?;
+        let target_monitor_id = (target_idx as u32).saturating_add(1);
+        for monitor in &mut refreshed_monitors {
+            if monitor.monitor_id == target_monitor_id {
+                monitor.scale_factor = scale_factor;
+            }
+        }
+
+        let (selected_x, selected_y, selected_w, selected_h, selected_hz) = if let Some(selected) =
+            refreshed_monitors
+                .iter()
+                .find(|m| m.monitor_id == self.display_id)
+                .or_else(|| refreshed_monitors.get(self.target_output_index))
+        {
+            (
+                selected.x,
+                selected.y,
+                selected.width,
+                selected.height,
+                selected.refresh_rate_hz,
+            )
+        } else {
+            (
+                self.origin_x,
+                self.origin_y,
+                best_mode.width,
+                best_mode.height,
+                best_mode.refresh_rate_hz.clamp(1, 500),
+            )
+        };
+
+        let mut next_surface = WindowsDxgiSurfaceDescriptor::new_bgra8(
+            self.surface.output_index,
+            selected_w,
+            selected_h,
+        )?;
+        next_surface.is_shared_nt_handle = self.surface.is_shared_nt_handle;
+        next_surface.desktop_image_in_system_memory = self.surface.desktop_image_in_system_memory;
+
+        self.origin_x = selected_x;
+        self.origin_y = selected_y;
+        self.surface = next_surface;
+        self.refresh_rate_hz = selected_hz;
+        self.scale_factor = scale_factor;
+        self.monitors = refreshed_monitors;
+
+        Ok(ResizeOutcome::Applied(self.monitors.clone()))
+    }
+
     fn reinitialize_live_session(&mut self, cached: Option<(u32, u32, Vec<u8>)>) -> Result<()> {
         // Drop stale DXGI/D3D11 COM handles before creating a fresh duplication session.
         self.live_session = None;
@@ -3510,5 +3728,72 @@ mod tests {
 
         injector.inject_input(&center_event).unwrap();
         assert_eq!(injector.injected_count(), 1);
+    }
+
+    #[test]
+    fn test_select_best_win32_display_mode_and_non_live_guard() {
+        let modes = vec![
+            Win32DisplayMode {
+                width: 1920,
+                height: 1080,
+                bits_per_pel: 16,
+                refresh_rate_hz: 144,
+            },
+            Win32DisplayMode {
+                width: 1920,
+                height: 1080,
+                bits_per_pel: 32,
+                refresh_rate_hz: 60,
+            },
+            Win32DisplayMode {
+                width: 1920,
+                height: 1080,
+                bits_per_pel: 32,
+                refresh_rate_hz: 120,
+            },
+            Win32DisplayMode {
+                width: 2560,
+                height: 1440,
+                bits_per_pel: 32,
+                refresh_rate_hz: 165,
+            },
+        ];
+
+        assert_eq!(
+            select_best_win32_display_mode(&modes, 1920, 1080),
+            Some(Win32DisplayMode {
+                width: 1920,
+                height: 1080,
+                bits_per_pel: 32,
+                refresh_rate_hz: 120,
+            })
+        );
+        // 16-bpp only or mismatched resolution/aspect -> None.
+        assert_eq!(
+            select_best_win32_display_mode(
+                &[Win32DisplayMode {
+                    width: 1280,
+                    height: 720,
+                    bits_per_pel: 16,
+                    refresh_rate_hz: 60,
+                }],
+                1280,
+                720
+            ),
+            None
+        );
+        assert_eq!(select_best_win32_display_mode(&modes, 1920, 1200), None);
+
+        // Non-live WindowsDxgiCapturer::new(...) must return Unsupported without touching Win32.
+        let mut capturer = WindowsDxgiCapturer::new(1, 1920, 1080).unwrap();
+        let outcome = capturer
+            .apply_resize_request(1, 1280, 720, 1.25)
+            .expect("valid resize on non-live capturer should return Ok(Unsupported)");
+        assert!(
+            matches!(outcome, ResizeOutcome::Unsupported(_)),
+            "expected ResizeOutcome::Unsupported for non-live capturer, got {outcome:?}"
+        );
+        // Invalid dimensions still fail validation before live-mode check.
+        assert!(capturer.apply_resize_request(1, 100, 100, 1.0).is_err());
     }
 }
