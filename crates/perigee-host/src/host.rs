@@ -975,6 +975,7 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
 
                 let mut stdout = std::io::stdout().lock();
                 let (_, frame_interval) = worker_frame_budget_and_interval(*codec);
+                let mut consecutive_connect_failures: u32 = 0;
                 while !stop_flag.load(Ordering::Acquire) {
                     if let Err(err) = crate::backends::sync_thread_to_input_desktop() {
                         warn!(
@@ -983,19 +984,87 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                             "capture-worker: failed to sync capture thread to input desktop"
                         );
                     }
-                    let mut capturer =
-                        match crate::backends::WindowsDxgiCapturer::connect_live(*output) {
-                            Ok(capturer) => capturer,
-                            Err(err) => {
-                                warn!(
-                                    output = *output,
-                                    error = %err,
-                                    "capture-worker: DXGI connect_live failed; retrying"
-                                );
-                                std::thread::sleep(Duration::from_millis(250));
-                                continue;
-                            }
-                        };
+                    let mut capturer = match crate::backends::WindowsDxgiCapturer::connect_live(
+                        *output,
+                    ) {
+                        Ok(capturer) => {
+                            consecutive_connect_failures = 0;
+                            capturer
+                        }
+                        Err(err) => {
+                            consecutive_connect_failures =
+                                consecutive_connect_failures.saturating_add(1);
+                            match crate::backends::query_worker_session_ids() {
+                                    Ok((worker_sid, active_sid)) => {
+                                        match crate::backends::decide_windows_worker_recovery(
+                                            worker_sid,
+                                            active_sid,
+                                            consecutive_connect_failures,
+                                        ) {
+                                            crate::backends::WindowsWorkerRecoveryAction::ExitSessionChanged => {
+                                                info!(
+                                                    output = *output,
+                                                    worker_session = worker_sid,
+                                                    active_console_session = active_sid,
+                                                    error = %err,
+                                                    "capture-worker: active console session changed; exiting for broker respawn"
+                                                );
+                                                drop(stdout);
+                                                std::process::exit(0);
+                                            }
+                                            crate::backends::WindowsWorkerRecoveryAction::ExitRetryLimitExceeded => {
+                                                warn!(
+                                                    output = *output,
+                                                    worker_session = worker_sid,
+                                                    active_console_session = active_sid,
+                                                    consecutive_connect_failures,
+                                                    max_retries = crate::backends::WINDOWS_WORKER_MAX_CONNECT_RETRIES,
+                                                    error = %err,
+                                                    "capture-worker: DXGI connect_live retry limit exceeded; exiting for broker respawn"
+                                                );
+                                                drop(stdout);
+                                                std::process::exit(0);
+                                            }
+                                            crate::backends::WindowsWorkerRecoveryAction::Retry => {
+                                                warn!(
+                                                    output = *output,
+                                                    consecutive_connect_failures,
+                                                    error = %err,
+                                                    "capture-worker: DXGI connect_live failed; retrying"
+                                                );
+                                                std::thread::sleep(Duration::from_millis(250));
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    Err(session_err) => {
+                                        if consecutive_connect_failures
+                                            >= crate::backends::WINDOWS_WORKER_MAX_CONNECT_RETRIES
+                                        {
+                                            warn!(
+                                                output = *output,
+                                                consecutive_connect_failures,
+                                                max_retries = crate::backends::WINDOWS_WORKER_MAX_CONNECT_RETRIES,
+                                                session_error = %session_err,
+                                                error = %err,
+                                                "capture-worker: DXGI connect_live retry limit exceeded (session query failed); exiting for broker respawn"
+                                            );
+                                            drop(stdout);
+                                            std::process::exit(0);
+                                        }
+                                        warn!(
+                                            output = *output,
+                                            consecutive_connect_failures,
+                                            session_error = %session_err,
+                                            error = %err,
+                                            "capture-worker: DXGI connect_live failed (session query failed); retrying"
+                                        );
+                                        std::thread::sleep(Duration::from_millis(250));
+                                        continue;
+                                    }
+                                }
+                        }
+                    };
                     if let Ok(monitors) = crate::backends::enumerate_windows_outputs()
                         && !monitors.is_empty()
                     {
@@ -1021,20 +1090,28 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                         let frame = match capturer.capture_next_frame() {
                             Ok(frame) => frame,
                             Err(err) => {
+                                if let Ok((worker_sid, active_sid)) =
+                                    crate::backends::query_worker_session_ids()
+                                    && crate::backends::decide_windows_worker_recovery(
+                                        worker_sid, active_sid, 0,
+                                    ) == crate::backends::WindowsWorkerRecoveryAction::ExitSessionChanged
+                                {
+                                    info!(
+                                        output = *output,
+                                        worker_session = worker_sid,
+                                        active_console_session = active_sid,
+                                        error = %err,
+                                        "capture-worker: active console session changed during capture; exiting for broker respawn"
+                                    );
+                                    drop(capturer);
+                                    drop(stdout);
+                                    std::process::exit(0);
+                                }
                                 warn!(
                                     output = *output,
                                     error = %err,
-                                    "capture-worker: DXGI capture error; reattaching desktop"
+                                    "capture-worker: DXGI capture error; reconnecting"
                                 );
-                                if let Err(desktop_err) =
-                                    crate::backends::sync_thread_to_input_desktop()
-                                {
-                                    warn!(
-                                        output = *output,
-                                        error = %desktop_err,
-                                        "capture-worker: failed to reattach capture thread to input desktop"
-                                    );
-                                }
                                 std::thread::sleep(Duration::from_millis(100));
                                 break;
                             }
