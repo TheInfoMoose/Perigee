@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use perigee_common::{ConnectionProfile, ProfileStore};
+use perigee_common::{ConnectionProfile, ProfileStore, ScalingMode, parse_scaling_mode};
 use perigee_host::{HostCommand, HostOptions, parse_host_args, resolve_host_command};
 use perigee_net::{
     ClientAuth, DEFAULT_PAIRING_PORT, IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NODE_KEY_LEN,
@@ -19,13 +19,15 @@ Usage:
   perigee                           Open interactive TUI on a TTY (prints usage when non-interactive)
   perigee tui [--config-dir DIR]
   perigee connect <PROFILE|HOST[:PORT]> [--host-key KEY] [--config-dir DIR] [--interface NAME]
-                  [--for SECONDS] [--timeout SECONDS] [--reconnect | --no-reconnect] [--window]
+                  [--for SECONDS] [--timeout SECONDS] [--reconnect | --no-reconnect]
+                  [--scaling <letterbox|native>] [--window]
   perigee profile list [--config-dir DIR]
   perigee profile add <NAME> <HOST[:PORT]> [--group GROUP] [--interface NAME]
-                      [--reconnect | --no-reconnect] [--config-dir DIR]
+                      [--reconnect | --no-reconnect] [--scaling <letterbox|native>]
+                      [--config-dir DIR]
   perigee profile edit <ID|NAME> [--name NAME] [--host HOST[:PORT]] [--group GROUP]
                        [--interface NAME | --clear-interface] [--reconnect | --no-reconnect]
-                       [--config-dir DIR]
+                       [--scaling <letterbox|native>] [--config-dir DIR]
   perigee profile remove <ID|NAME> [--config-dir DIR]
   perigee profile export [--output FILE] [--config-dir DIR]
   perigee profile import <FILE> [--config-dir DIR]
@@ -58,6 +60,8 @@ Connect options:
   --timeout <SECONDS>    Handshake timeout in whole SECONDS (default: 5)
   --reconnect            Enable automatic reconnect (overrides saved profile setting)
   --no-reconnect         Disable automatic reconnect (overrides saved profile setting)
+  --scaling <MODE>       Resolution scaling mode: letterbox (default) or native
+                         (overrides saved profile setting)
   --dump-frame <FILE>    Write the first received frame to FILE as a PPM (raw frames only)
   --window               Open a bare wgpu viewer window to display the live remote desktop
 
@@ -98,6 +102,8 @@ pub struct ConnectArgs {
     pub window: bool,
     /// Override automatic reconnect behavior (`--reconnect` / `--no-reconnect`).
     pub auto_reconnect: Option<bool>,
+    /// Override viewer resolution scaling mode (`--scaling <letterbox|native>`).
+    pub scaling_mode: Option<ScalingMode>,
 }
 
 /// A `perigee profile` management subcommand.
@@ -113,6 +119,7 @@ pub enum ProfileCommand {
         group: Option<String>,
         interface: Option<String>,
         auto_reconnect: bool,
+        scaling_mode: ScalingMode,
     },
     /// Edit an existing connection profile by ID or friendly name.
     Edit {
@@ -123,6 +130,7 @@ pub enum ProfileCommand {
         group: Option<String>,
         interface: Option<Option<String>>,
         auto_reconnect: Option<bool>,
+        scaling_mode: Option<ScalingMode>,
     },
     /// Remove an existing connection profile by ID or friendly name.
     Remove {
@@ -147,6 +155,7 @@ pub struct ResolvedConnectTarget {
     pub target: String,
     pub interface: Option<String>,
     pub auto_reconnect: bool,
+    pub scaling_mode: ScalingMode,
     pub profile_name: Option<String>,
 }
 
@@ -286,6 +295,7 @@ fn parse_connect_args(args: &[String]) -> Result<CliCommand> {
     let mut dump_frame: Option<PathBuf> = None;
     let mut window = false;
     let mut auto_reconnect: Option<bool> = None;
+    let mut scaling_mode: Option<ScalingMode> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -309,6 +319,11 @@ fn parse_connect_args(args: &[String]) -> Result<CliCommand> {
                 }
                 auto_reconnect = Some(false);
                 i += 1;
+            }
+            "--scaling" => {
+                let val = next_flag_value(args, i, "--scaling")?;
+                scaling_mode = Some(parse_scaling_mode(val).context("invalid --scaling value")?);
+                i += 2;
             }
             "--interface" => {
                 let val = args
@@ -401,6 +416,7 @@ fn parse_connect_args(args: &[String]) -> Result<CliCommand> {
         dump_frame,
         window,
         auto_reconnect,
+        scaling_mode,
     }))
 }
 
@@ -439,6 +455,7 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
             let mut group = None;
             let mut interface = None;
             let mut auto_reconnect: Option<bool> = None;
+            let mut scaling_mode = ScalingMode::Letterbox;
             let mut positional: Vec<&str> = Vec::new();
             let mut i = 0;
             while i < rest.len() {
@@ -472,6 +489,12 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
                         auto_reconnect = Some(false);
                         i += 1;
                     }
+                    "--scaling" => {
+                        let val = next_flag_value(rest, i, "--scaling")?;
+                        scaling_mode =
+                            parse_scaling_mode(val).context("invalid --scaling value")?;
+                        i += 2;
+                    }
                     arg if arg.starts_with('-') => {
                         bail!("unknown profile add option '{arg}'; run perigee --help");
                     }
@@ -483,7 +506,7 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
             }
             let [name, host] = positional.as_slice() else {
                 bail!(
-                    "usage: perigee profile add <NAME> <HOST[:PORT]> [--group GROUP] [--interface NAME] [--reconnect | --no-reconnect] [--config-dir DIR]"
+                    "usage: perigee profile add <NAME> <HOST[:PORT]> [--group GROUP] [--interface NAME] [--reconnect | --no-reconnect] [--scaling <letterbox|native>] [--config-dir DIR]"
                 );
             };
             Ok(ProfileCommand::Add {
@@ -493,6 +516,7 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
                 group,
                 interface,
                 auto_reconnect: auto_reconnect.unwrap_or(true),
+                scaling_mode,
             })
         }
         "edit" => {
@@ -502,6 +526,7 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
             let mut group = None;
             let mut interface: Option<Option<String>> = None;
             let mut auto_reconnect: Option<bool> = None;
+            let mut scaling_mode: Option<ScalingMode> = None;
             let mut positional: Vec<&str> = Vec::new();
             let mut i = 0;
             while i < rest.len() {
@@ -555,6 +580,12 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
                         auto_reconnect = Some(false);
                         i += 1;
                     }
+                    "--scaling" => {
+                        let val = next_flag_value(rest, i, "--scaling")?;
+                        scaling_mode =
+                            Some(parse_scaling_mode(val).context("invalid --scaling value")?);
+                        i += 2;
+                    }
                     arg if arg.starts_with('-') => {
                         bail!("unknown profile edit option '{arg}'; run perigee --help");
                     }
@@ -566,7 +597,7 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
             }
             let [id_or_name] = positional.as_slice() else {
                 bail!(
-                    "usage: perigee profile edit <ID|NAME> [--name NAME] [--host HOST[:PORT]] [--group GROUP] [--interface NAME | --clear-interface] [--reconnect | --no-reconnect] [--config-dir DIR]"
+                    "usage: perigee profile edit <ID|NAME> [--name NAME] [--host HOST[:PORT]] [--group GROUP] [--interface NAME | --clear-interface] [--reconnect | --no-reconnect] [--scaling <letterbox|native>] [--config-dir DIR]"
                 );
             };
             Ok(ProfileCommand::Edit {
@@ -577,6 +608,7 @@ fn parse_profile_args(args: &[String]) -> Result<ProfileCommand> {
                 group,
                 interface,
                 auto_reconnect,
+                scaling_mode,
             })
         }
         "remove" => {
@@ -769,8 +801,8 @@ pub fn client_config_dir(config_dir: &Option<PathBuf>) -> Result<PathBuf> {
 
 /// Resolves `args.target` against the shared `profiles.json` catalog in the client config
 /// directory. When a saved profile matches by ID or case-insensitive friendly name, its
-/// `host_address`, `vpn_binding`, and `auto_reconnect` are inherited unless overridden on the
-/// command line. Otherwise `args.target` is passed through unchanged.
+/// `host_address`, `vpn_binding`, `auto_reconnect`, and `scaling_mode` are inherited unless
+/// overridden on the command line. Otherwise `args.target` is passed through unchanged.
 pub fn resolve_connect_args(args: &ConnectArgs) -> Result<ResolvedConnectTarget> {
     let store = ProfileStore::in_config_dir(&client_config_dir(&args.config_dir)?);
     if let Some(profile) = store.find_by_id_or_name(&args.target)? {
@@ -778,6 +810,7 @@ pub fn resolve_connect_args(args: &ConnectArgs) -> Result<ResolvedConnectTarget>
             target: profile.host_address,
             interface: args.interface.clone().or(profile.vpn_binding),
             auto_reconnect: args.auto_reconnect.unwrap_or(profile.auto_reconnect),
+            scaling_mode: args.scaling_mode.unwrap_or(profile.scaling_mode),
             profile_name: Some(profile.friendly_name),
         });
     }
@@ -785,6 +818,7 @@ pub fn resolve_connect_args(args: &ConnectArgs) -> Result<ResolvedConnectTarget>
         target: args.target.clone(),
         interface: args.interface.clone(),
         auto_reconnect: args.auto_reconnect.unwrap_or(false),
+        scaling_mode: args.scaling_mode.unwrap_or_default(),
         profile_name: None,
     })
 }
@@ -815,13 +849,14 @@ pub fn run_profile_command(cmd: &ProfileCommand) -> Result<String> {
                 .iter()
                 .map(|profile| {
                     format!(
-                        "{}\t{}\t{}\tgroup={}\tinterface={}\tauto_reconnect={}",
+                        "{}\t{}\t{}\tgroup={}\tinterface={}\tauto_reconnect={}\tscaling={}",
                         profile.id,
                         profile.friendly_name,
                         profile.host_address,
                         profile.group_name,
                         profile.vpn_binding.as_deref().unwrap_or("default"),
                         profile.auto_reconnect,
+                        profile.scaling_mode,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -834,6 +869,7 @@ pub fn run_profile_command(cmd: &ProfileCommand) -> Result<String> {
             group,
             interface,
             auto_reconnect,
+            scaling_mode,
         } => {
             let trimmed_name = name.trim();
             if trimmed_name.is_empty() {
@@ -870,6 +906,7 @@ pub fn run_profile_command(cmd: &ProfileCommand) -> Result<String> {
                 host_address: trimmed_host.to_string(),
                 vpn_binding,
                 auto_reconnect: *auto_reconnect,
+                scaling_mode: *scaling_mode,
                 ..ConnectionProfile::default()
             };
             let saved = store.upsert(profile)?;
@@ -886,12 +923,14 @@ pub fn run_profile_command(cmd: &ProfileCommand) -> Result<String> {
             group,
             interface,
             auto_reconnect,
+            scaling_mode,
         } => {
             if name.is_none()
                 && host.is_none()
                 && group.is_none()
                 && interface.is_none()
                 && auto_reconnect.is_none()
+                && scaling_mode.is_none()
             {
                 bail!("profile edit requires at least one field to update");
             }
@@ -934,6 +973,9 @@ pub fn run_profile_command(cmd: &ProfileCommand) -> Result<String> {
             }
             if let Some(reconnect) = auto_reconnect {
                 profile.auto_reconnect = *reconnect;
+            }
+            if let Some(mode) = scaling_mode {
+                profile.scaling_mode = *mode;
             }
             let saved = store.upsert(profile)?;
             Ok(format!(
@@ -1074,6 +1116,7 @@ mod tests {
                 dump_frame: None,
                 window: false,
                 auto_reconnect: None,
+                scaling_mode: None,
             })
         );
 
@@ -1103,6 +1146,7 @@ mod tests {
                 dump_frame: None,
                 window: false,
                 auto_reconnect: None,
+                scaling_mode: None,
             })
         );
     }
@@ -1324,6 +1368,7 @@ mod tests {
             dump_frame: None,
             window: false,
             auto_reconnect: None,
+            scaling_mode: None,
         };
         let err = client_auth_for(&args).unwrap_err();
         assert!(
@@ -1423,6 +1468,7 @@ mod tests {
             dump_frame: None,
             window: false,
             auto_reconnect: None,
+            scaling_mode: None,
         };
         assert_eq!(client_auth_for(&args).unwrap().host_key, key);
         run_client_admin(&ClientAdmin::TrustRemove {
@@ -1640,6 +1686,7 @@ mod tests {
                 group: Some("Lab".to_string()),
                 interface: Some("wg0".to_string()),
                 auto_reconnect: true,
+                scaling_mode: ScalingMode::Letterbox,
             })
         );
 
@@ -1663,6 +1710,7 @@ mod tests {
                 group: None,
                 interface: None,
                 auto_reconnect: false,
+                scaling_mode: ScalingMode::Letterbox,
             })
         );
         assert!(
@@ -1709,6 +1757,7 @@ mod tests {
                 group: Some("Prod".to_string()),
                 interface: Some(None),
                 auto_reconnect: Some(false),
+                scaling_mode: None,
             })
         );
         assert!(
@@ -1812,6 +1861,7 @@ mod tests {
             group: None,
             interface: Some("wg0".to_string()),
             auto_reconnect: true,
+            scaling_mode: ScalingMode::Letterbox,
         })
         .unwrap();
         assert!(added_msg.contains("Workstation Alpha"), "got: {added_msg}");
@@ -1828,6 +1878,7 @@ mod tests {
         assert!(listed.contains("Group 1"), "got: {listed}");
         assert!(listed.contains("wg0"), "got: {listed}");
         assert!(listed.contains("true"), "got: {listed}");
+        assert!(listed.contains("scaling=letterbox"), "got: {listed}");
 
         // 4. edit (error when no fields provided, then real edit)
         assert!(
@@ -1839,6 +1890,7 @@ mod tests {
                 group: None,
                 interface: None,
                 auto_reconnect: None,
+                scaling_mode: None,
             })
             .is_err()
         );
@@ -1850,6 +1902,7 @@ mod tests {
             group: Some("Engineering".to_string()),
             interface: Some(None),
             auto_reconnect: Some(false),
+            scaling_mode: Some(ScalingMode::Native),
         })
         .unwrap();
         assert!(
@@ -1870,6 +1923,7 @@ mod tests {
         assert!(listed_after_edit.contains("Engineering"));
         assert!(listed_after_edit.contains("default"));
         assert!(listed_after_edit.contains("false"));
+        assert!(listed_after_edit.contains("scaling=native"));
 
         // 5. export --output
         let export_msg = run_profile_command(&ProfileCommand::Export {
@@ -1953,6 +2007,7 @@ mod tests {
                 dump_frame: None,
                 window: false,
                 auto_reconnect,
+                scaling_mode: None,
             };
 
         // Resolve by case-insensitive friendly name (inherits host, vpn_binding, auto_reconnect)
@@ -1963,6 +2018,7 @@ mod tests {
                 target: "192.0.2.50:4433".to_string(),
                 interface: Some("wg0".to_string()),
                 auto_reconnect: true,
+                scaling_mode: ScalingMode::Letterbox,
                 profile_name: Some("Lab Workstation".to_string()),
             }
         );
@@ -1976,6 +2032,7 @@ mod tests {
                 target: "192.0.2.50:4433".to_string(),
                 interface: Some("tailscale0".to_string()),
                 auto_reconnect: false,
+                scaling_mode: ScalingMode::Letterbox,
                 profile_name: Some("Lab Workstation".to_string()),
             }
         );
@@ -1988,6 +2045,7 @@ mod tests {
                 target: "192.0.2.10:4433".to_string(),
                 interface: None,
                 auto_reconnect: false,
+                scaling_mode: ScalingMode::Letterbox,
                 profile_name: None,
             }
         );
@@ -2001,6 +2059,7 @@ mod tests {
                 target: "192.0.2.10:4433".to_string(),
                 interface: Some("eth0".to_string()),
                 auto_reconnect: true,
+                scaling_mode: ScalingMode::Letterbox,
                 profile_name: None,
             }
         );
@@ -2022,5 +2081,186 @@ mod tests {
             }))
         );
         assert!(resolve_cli_command(&s(&["host", "--media", "follow-seat"]), raw_env).is_err());
+    }
+
+    #[test]
+    fn test_parse_connect_and_profile_scaling_mode() {
+        let base = HostOptions::default;
+
+        // connect --scaling native / letterbox and invalid rejection
+        let CliCommand::Connect(connect_native) = parse_cli_args(
+            &s(&["connect", "192.0.2.15:4433", "--scaling", "native"]),
+            base(),
+        )
+        .unwrap() else {
+            panic!("expected Connect");
+        };
+        assert_eq!(connect_native.scaling_mode, Some(ScalingMode::Native));
+
+        let CliCommand::Connect(connect_letterbox) = parse_cli_args(
+            &s(&["connect", "192.0.2.15:4433", "--scaling", "letterbox"]),
+            base(),
+        )
+        .unwrap() else {
+            panic!("expected Connect");
+        };
+        assert_eq!(connect_letterbox.scaling_mode, Some(ScalingMode::Letterbox));
+
+        let invalid_connect = parse_cli_args(
+            &s(&["connect", "192.0.2.15:4433", "--scaling", "stretch"]),
+            base(),
+        )
+        .unwrap_err();
+        let invalid_connect_msg = format!("{invalid_connect:#}");
+        assert!(
+            invalid_connect_msg.contains("--scaling") && invalid_connect_msg.contains("stretch"),
+            "unexpected invalid --scaling error: {invalid_connect_msg}"
+        );
+
+        // profile add --scaling native / letterbox and invalid rejection
+        assert_eq!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "add",
+                    "Scaling Native",
+                    "192.0.2.15:4433",
+                    "--scaling",
+                    "native",
+                ]),
+                base(),
+            )
+            .unwrap(),
+            CliCommand::Profile(ProfileCommand::Add {
+                config_dir: None,
+                name: "Scaling Native".to_string(),
+                host: "192.0.2.15:4433".to_string(),
+                group: None,
+                interface: None,
+                auto_reconnect: true,
+                scaling_mode: ScalingMode::Native,
+            })
+        );
+        assert!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "add",
+                    "Scaling Bad",
+                    "192.0.2.15:4433",
+                    "--scaling",
+                    "stretch",
+                ]),
+                base(),
+            )
+            .is_err()
+        );
+
+        // profile edit --scaling letterbox / native and invalid rejection
+        assert_eq!(
+            parse_cli_args(
+                &s(&[
+                    "profile",
+                    "edit",
+                    "Scaling Native",
+                    "--scaling",
+                    "letterbox"
+                ]),
+                base(),
+            )
+            .unwrap(),
+            CliCommand::Profile(ProfileCommand::Edit {
+                config_dir: None,
+                id_or_name: "Scaling Native".to_string(),
+                name: None,
+                host: None,
+                group: None,
+                interface: None,
+                auto_reconnect: None,
+                scaling_mode: Some(ScalingMode::Letterbox),
+            })
+        );
+        assert!(
+            parse_cli_args(
+                &s(&["profile", "edit", "Scaling Native", "--scaling", "stretch"]),
+                base(),
+            )
+            .is_err()
+        );
+
+        // Persistence + edit-only-scaling_mode + CLI override precedence in resolve_connect_args
+        let dir =
+            std::env::temp_dir().join(format!("perigee-cli-scaling-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config_dir = Some(dir.clone());
+
+        run_profile_command(&ProfileCommand::Add {
+            config_dir: config_dir.clone(),
+            name: "Native Box".to_string(),
+            host: "192.0.2.15:4433".to_string(),
+            group: None,
+            interface: None,
+            auto_reconnect: true,
+            scaling_mode: ScalingMode::Native,
+        })
+        .unwrap();
+
+        let listed = run_profile_command(&ProfileCommand::List {
+            config_dir: config_dir.clone(),
+        })
+        .unwrap();
+        assert!(listed.contains("scaling=native"), "got: {listed}");
+
+        let make_connect = |target: &str, scaling_mode: Option<ScalingMode>| ConnectArgs {
+            target: target.to_string(),
+            interface: None,
+            run_for: None,
+            handshake_timeout: perigee_client::DEFAULT_HANDSHAKE_TIMEOUT,
+            host_key: None,
+            config_dir: config_dir.clone(),
+            dump_frame: None,
+            window: false,
+            auto_reconnect: None,
+            scaling_mode,
+        };
+
+        // Inherits saved profile's Native mode when CLI omits --scaling
+        let inherited = resolve_connect_args(&make_connect("Native Box", None)).unwrap();
+        assert_eq!(inherited.target, "192.0.2.15:4433");
+        assert_eq!(inherited.scaling_mode, ScalingMode::Native);
+
+        // CLI --scaling letterbox overrides saved profile's Native mode
+        let cli_override_letterbox =
+            resolve_connect_args(&make_connect("Native Box", Some(ScalingMode::Letterbox)))
+                .unwrap();
+        assert_eq!(cli_override_letterbox.scaling_mode, ScalingMode::Letterbox);
+
+        // Editing only scaling_mode succeeds (all-None guard must allow scaling_mode-only edits)
+        run_profile_command(&ProfileCommand::Edit {
+            config_dir: config_dir.clone(),
+            id_or_name: "Native Box".to_string(),
+            name: None,
+            host: None,
+            group: None,
+            interface: None,
+            auto_reconnect: None,
+            scaling_mode: Some(ScalingMode::Letterbox),
+        })
+        .unwrap();
+
+        // CLI --scaling native overrides saved profile's Letterbox mode
+        let cli_override_native =
+            resolve_connect_args(&make_connect("Native Box", Some(ScalingMode::Native))).unwrap();
+        assert_eq!(cli_override_native.scaling_mode, ScalingMode::Native);
+
+        // Ad-hoc target defaults to Letterbox and honors CLI --scaling native
+        let adhoc_default = resolve_connect_args(&make_connect("192.0.2.15:4433", None)).unwrap();
+        assert_eq!(adhoc_default.scaling_mode, ScalingMode::Letterbox);
+        let adhoc_native =
+            resolve_connect_args(&make_connect("192.0.2.15:4433", Some(ScalingMode::Native)))
+                .unwrap();
+        assert_eq!(adhoc_native.scaling_mode, ScalingMode::Native);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

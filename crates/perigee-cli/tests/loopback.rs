@@ -267,6 +267,7 @@ async fn test_pairing_then_connect() {
         dump_frame: None,
         window: false,
         auto_reconnect: None,
+        scaling_mode: None,
     };
     let auth = client_auth_for(&connect_args).expect("auth from the pins pairing wrote");
     let session = tokio::time::timeout(
@@ -1086,6 +1087,171 @@ async fn test_host_av1_negotiates_h264_fallback_and_rejects_disjoint_client() {
         .connection
         .close(0u32.into(), b"disjoint codec rejection verified");
     drop(conn_raw);
+
+    let _ = shutdown_tx.send(());
+    let host_result = tokio::time::timeout(Duration::from_secs(5), host_task)
+        .await
+        .expect("run_host timed out on shutdown")
+        .expect("run_host task panicked");
+    assert!(host_result.is_ok());
+    assert_eq!(daemon.active_session_count().await, 0);
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[tokio::test]
+async fn test_loopback_topology_layout_and_dynamic_resize() {
+    let config_dir = std::env::temp_dir().join(format!(
+        "perigee-loopback-topology-resize-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&config_dir);
+    let client = Arc::new(NodeIdentity::generate().expect("client identity"));
+    TrustedKeys::load(config_dir.join(TRUSTED_CLIENTS_FILE_NAME))
+        .expect("load trust file")
+        .add(client.public_key(), "loopback-topology-client")
+        .expect("trust the loopback client");
+
+    let host_opts = HostOptions {
+        bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+        config_dir: Some(config_dir.clone()),
+        media: MediaMode::StandIn,
+        ..Default::default()
+    };
+    let (daemon, listener) = bind_host(&host_opts).expect("bind_host should succeed");
+    let addr = listener
+        .local_addr()
+        .expect("listener.local_addr should succeed");
+    let host_key = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))
+        .expect("host identity")
+        .public_key();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_for_host = daemon.clone();
+    let host_task = tokio::spawn(async move {
+        run_host(daemon_for_host, listener, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let mut connect_opts = trusted_options(&addr, &client, host_key);
+    connect_opts.session.enable_clipboard = false;
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(5),
+        perigee_client::connect(connect_opts),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect should succeed");
+
+    assert_eq!(session.state(), SessionState::Active);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.active_session_count().await != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for active_session_count == 1");
+
+    let mut topology_rx = session.subscribe_topology();
+    let mut video_rx = session
+        .take_video_rx()
+        .expect("video_rx should be available");
+
+    // 1. Verify initial DisplayLayout (320x180 stand-in).
+    let initial_monitors = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let monitors = topology_rx.borrow_and_update().clone();
+            if !monitors.is_empty() {
+                return monitors;
+            }
+            topology_rx
+                .changed()
+                .await
+                .expect("topology watch closed before initial DisplayLayout");
+        }
+    })
+    .await
+    .expect("timed out waiting for initial DisplayLayout");
+    assert_eq!(initial_monitors.len(), 1);
+    assert_eq!(initial_monitors[0].monitor_id, 1);
+    assert_eq!(initial_monitors[0].width, perigee_host::STANDIN_FRAME_WIDTH);
+    assert_eq!(
+        initial_monitors[0].height,
+        perigee_host::STANDIN_FRAME_HEIGHT
+    );
+
+    // 2. Send ResizeRequest(1, 640, 480, 1.5) and verify updated DisplayLayout.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_resize_request(1, 640, 480, 1.5),
+    )
+    .await
+    .expect("send_resize_request timed out")
+    .expect("send_resize_request should succeed");
+
+    let resized_monitors = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let monitors = topology_rx.borrow_and_update().clone();
+            if monitors.len() == 1
+                && monitors[0].monitor_id == 1
+                && monitors[0].width == 640
+                && monitors[0].height == 480
+                && (monitors[0].scale_factor - 1.5).abs() < f32::EPSILON
+            {
+                return monitors;
+            }
+            topology_rx
+                .changed()
+                .await
+                .expect("topology watch closed before resized DisplayLayout");
+        }
+    })
+    .await
+    .expect("timed out waiting for updated DisplayLayout (640x480 @ 1.5)");
+    assert_eq!(resized_monitors[0].width, 640);
+    assert_eq!(resized_monitors[0].height, 480);
+    assert!((resized_monitors[0].scale_factor - 1.5).abs() < f32::EPSILON);
+
+    // 3. Verify decoded video frames arrive at the new 640x480 geometry.
+    let resized_frame = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = video_rx
+                .recv()
+                .await
+                .expect("video_rx closed before delivering resized 640x480 frame");
+            frame
+                .validate()
+                .expect("decoded frame surface must remain valid across resize");
+            if frame.width == 640 && frame.height == 480 {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for decoded 640x480 frame after ResizeRequest");
+    assert_eq!(resized_frame.width, 640);
+    assert_eq!(resized_frame.height, 480);
+    assert_eq!(resized_frame.data.len(), (640 * 480 * 4) as usize);
+
+    // 4. Clean disconnect and host teardown.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session.disconnect("topology resize test done"),
+    )
+    .await
+    .expect("session.disconnect timed out");
+    assert!(session.bridge.tasks_finished());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.active_session_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for active_session_count == 0 after disconnect");
+    assert_eq!(daemon.active_session_count().await, 0);
 
     let _ = shutdown_tx.send(());
     let host_result = tokio::time::timeout(Duration::from_secs(5), host_task)

@@ -13,16 +13,18 @@ use perigee_cli::{
     run_profile_command,
 };
 use perigee_client::{
-    ClientSession, ConnectOptions, DecodedFrameSurface, ReconnectPolicy, SessionState,
-    ViewerConnectionState, ViewerWindowConfig, connect, connect_with_reconnect,
-    run_viewer_window_with_status,
+    ClientSession, ConnectOptions, DecodedFrameSurface, QuicSessionBridge, ReconnectPolicy,
+    SessionState, ViewerConnectionState, ViewerResizeCommand, ViewerScalingMode,
+    ViewerSessionChannels, ViewerWindowConfig, connect, connect_with_reconnect,
+    run_viewer_window_with_channels,
 };
+use perigee_common::ScalingMode;
 use perigee_host::{
     HOST_USAGE, HostCommand, bind_host, run_host, run_host_admin, run_host_pair, run_host_tool,
     shutdown_signal,
 };
 use perigee_net::node_key_to_hex;
-use perigee_protocol::InputEvent;
+use perigee_protocol::{InputEvent, MonitorInfo};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -155,6 +157,24 @@ fn spawn_window_video_forwarder(
     })
 }
 
+fn spawn_window_topology_forwarder(
+    mut session_topology_rx: tokio::sync::watch::Receiver<Vec<MonitorInfo>>,
+    window_topology_tx: tokio::sync::watch::Sender<Vec<MonitorInfo>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let initial = session_topology_rx.borrow_and_update().clone();
+        if !initial.is_empty() && window_topology_tx.send(initial).is_err() {
+            return;
+        }
+        while session_topology_rx.changed().await.is_ok() {
+            let monitors = session_topology_rx.borrow_and_update().clone();
+            if window_topology_tx.send(monitors).is_err() {
+                break;
+            }
+        }
+    })
+}
+
 async fn run_connect(args: ConnectArgs) -> Result<()> {
     let resolved = resolve_connect_args(&args)?;
     let auth = client_auth_for_target(&args, &resolved.target)?;
@@ -182,6 +202,7 @@ async fn run_connect(args: ConnectArgs) -> Result<()> {
             window_title,
             args.run_for,
             resolved.auto_reconnect,
+            resolved.scaling_mode,
         )
         .await;
     }
@@ -336,6 +357,7 @@ async fn run_connect_window(
     target: String,
     run_for: Option<Duration>,
     auto_reconnect: bool,
+    scaling_mode: ScalingMode,
 ) -> Result<()> {
     let initial_video_rx = session
         .take_video_rx()
@@ -343,9 +365,15 @@ async fn run_connect_window(
 
     let (window_video_tx, window_video_rx) = tokio::sync::mpsc::channel::<DecodedFrameSurface>(16);
     let (window_input_tx, mut window_input_rx) = tokio::sync::mpsc::channel::<InputEvent>(256);
+    let (window_resize_tx, mut window_resize_rx) =
+        tokio::sync::mpsc::channel::<ViewerResizeCommand>(32);
+    let (window_topology_tx, window_topology_rx) =
+        tokio::sync::watch::channel::<Vec<MonitorInfo>>(session.monitors());
 
     let mut video_forwarder =
         spawn_window_video_forwarder(initial_video_rx, window_video_tx.clone());
+    let mut topology_forwarder =
+        spawn_window_topology_forwarder(session.subscribe_topology(), window_topology_tx.clone());
     let (active_input_tx_sender, active_input_tx_rx) =
         tokio::sync::watch::channel(Some(session.input_tx.clone()));
     let input_forwarder = tokio::spawn(async move {
@@ -353,6 +381,21 @@ async fn run_connect_window(
             let target_tx = active_input_tx_rx.borrow().clone();
             if let Some(tx) = target_tx {
                 let _ = tx.try_send(event);
+            }
+        }
+    });
+    let (active_bridge_sender, active_bridge_rx) =
+        tokio::sync::watch::channel::<Option<Arc<QuicSessionBridge>>>(Some(session.bridge.clone()));
+    let resize_forwarder = tokio::spawn(async move {
+        while let Some(cmd) = window_resize_rx.recv().await {
+            let target_bridge = active_bridge_rx.borrow().clone();
+            if let Some(bridge) = target_bridge {
+                let _ = bridge.pipeline.try_send_resize_request(
+                    cmd.monitor_id,
+                    cmd.width,
+                    cmd.height,
+                    cmd.scale_factor,
+                );
             }
         }
     });
@@ -421,14 +464,18 @@ async fn run_connect_window(
 
             let Some(reason) = host_terminated else {
                 let _ = active_input_tx_sender.send(None);
+                let _ = active_bridge_sender.send(None);
                 video_forwarder.abort();
+                topology_forwarder.abort();
                 session.disconnect("user exit").await;
                 println!("disconnected");
                 break None;
             };
 
             let _ = active_input_tx_sender.send(None);
+            let _ = active_bridge_sender.send(None);
             video_forwarder.abort();
+            topology_forwarder.abort();
             session.disconnect("host ended session").await;
 
             if !auto_reconnect {
@@ -514,7 +561,12 @@ async fn run_connect_window(
                     };
                     video_forwarder =
                         spawn_window_video_forwarder(new_video_rx, window_video_tx.clone());
+                    topology_forwarder = spawn_window_topology_forwarder(
+                        new_session.subscribe_topology(),
+                        window_topology_tx.clone(),
+                    );
                     let _ = active_input_tx_sender.send(Some(new_session.input_tx.clone()));
+                    let _ = active_bridge_sender.send(Some(new_session.bridge.clone()));
                     let _ = viewer_status_tx.send(ViewerConnectionState::Connected);
                     println!("reconnected to {}", new_session.target_addr);
                     session = new_session;
@@ -532,21 +584,32 @@ async fn run_connect_window(
             reason: disconnect_reason,
         });
         input_forwarder.abort();
+        resize_forwarder.abort();
         drop(window_video_tx);
         result
     });
 
+    let viewer_scaling_mode = match scaling_mode {
+        ScalingMode::Letterbox => ViewerScalingMode::Letterbox,
+        ScalingMode::Native => ViewerScalingMode::Native,
+    };
     let viewer_config = ViewerWindowConfig {
         title: format!("Perigee - {target}"),
+        scaling_mode: viewer_scaling_mode,
         ..Default::default()
     };
+    let viewer_channels = ViewerSessionChannels {
+        status_rx: Some(viewer_status_rx),
+        resize_tx: Some(window_resize_tx),
+        topology_rx: Some(window_topology_rx),
+    };
     let window_result = tokio::task::block_in_place(|| {
-        run_viewer_window_with_status(
+        run_viewer_window_with_channels(
             viewer_config,
             window_video_rx,
             window_input_tx,
             window_shutdown_tx,
-            Some(viewer_status_rx),
+            viewer_channels,
         )
     });
     let host_terminated = lifecycle_task.await?;
