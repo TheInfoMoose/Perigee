@@ -18,7 +18,7 @@ pub use perigee_channels::{
 };
 use perigee_protocol::{
     AudioCodec, ControlMessage, ElementState, HandshakeMessage, InputEvent, KeyModifiers,
-    MouseButtonCode, VideoCodec, VirtualChannelMessage, WireMessage,
+    MonitorInfo, MouseButtonCode, TopologyMessage, VideoCodec, VirtualChannelMessage, WireMessage,
 };
 
 use crate::audio::ClientAudioBuffer;
@@ -115,6 +115,39 @@ struct DemuxContext {
     channel_manager: Arc<VirtualChannelManager>,
     inbound_channel_tx: Option<mpsc::Sender<VirtualChannelMessage>>,
     state_tx: watch::Sender<SessionState>,
+    topology_tx: watch::Sender<Vec<MonitorInfo>>,
+}
+
+/// Applies an inbound [`TopologyMessage`] to the client's cached monitor list, returning `true`
+/// when the monitor layout changed and subscribers should be notified.
+fn apply_topology_message(monitors: &mut Vec<MonitorInfo>, msg: &TopologyMessage) -> bool {
+    match msg {
+        TopologyMessage::DisplayLayout { monitors: next } => {
+            if monitors == next {
+                false
+            } else {
+                monitors.clone_from(next);
+                true
+            }
+        }
+        TopologyMessage::DisplayAdded(info) => {
+            if let Some(existing) = monitors
+                .iter_mut()
+                .find(|m| m.monitor_id == info.monitor_id)
+            {
+                *existing = info.clone();
+            } else {
+                monitors.push(info.clone());
+            }
+            true
+        }
+        TopologyMessage::DisplayRemoved { monitor_id } => {
+            let before = monitors.len();
+            monitors.retain(|m| m.monitor_id != *monitor_id);
+            monitors.len() != before
+        }
+        TopologyMessage::ResizeRequest { .. } => false,
+    }
 }
 
 /// Main Session Controller for managing a single active remote desktop connection.
@@ -132,6 +165,7 @@ pub struct ClientSessionPipeline {
     pub wire_tx: mpsc::Sender<WireMessage>,
     pub video_frame_tx: mpsc::Sender<DecodedFrameSurface>,
     pub input_event_tx: mpsc::Sender<InputEvent>,
+    topology_tx: watch::Sender<Vec<MonitorInfo>>,
     tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -182,6 +216,7 @@ impl ClientSessionPipeline {
         mpsc::Sender<InputEvent>,
     ) {
         let (state_tx, state_rx) = watch::channel(SessionState::Connecting);
+        let (topology_tx, _topology_rx) = watch::channel(Vec::new());
         let (video_tx, video_rx) = mpsc::channel(128);
         let (input_tx, mut input_rx) = mpsc::channel(256);
         let metrics = Arc::new(Mutex::new(SessionMetrics::default()));
@@ -246,6 +281,7 @@ impl ClientSessionPipeline {
             channel_manager: channel_manager.clone(),
             inbound_channel_tx,
             state_tx: state_tx.clone(),
+            topology_tx: topology_tx.clone(),
         };
         let demux_handle = tokio::spawn(async move {
             Self::demux_loop::<D>(wire_rx, demux_ctx).await;
@@ -365,6 +401,7 @@ impl ClientSessionPipeline {
             wire_tx,
             video_frame_tx: video_tx,
             input_event_tx: input_tx.clone(),
+            topology_tx,
             tasks: std::sync::Mutex::new(tasks),
         };
 
@@ -406,6 +443,7 @@ impl ClientSessionPipeline {
             channel_manager,
             inbound_channel_tx,
             state_tx,
+            topology_tx,
         } = ctx;
         let mut frame_count = 0u64;
         let mut expected_frame_id: Option<u64> = None;
@@ -458,6 +496,8 @@ impl ClientSessionPipeline {
                     }
                     WireMessage::Topology(t) => {
                         info!(?t, "Host display topology updated");
+                        topology_tx
+                            .send_if_modified(|monitors| apply_topology_message(monitors, &t));
                     }
                     WireMessage::Video(frame) => {
                         let frame_idx = frame.frame_id;
@@ -685,6 +725,54 @@ impl ClientSessionPipeline {
                 y,
             })
             .await;
+    }
+
+    /// Subscribes to live host display topology updates received over the session wire channel.
+    pub fn subscribe_topology(&self) -> watch::Receiver<Vec<MonitorInfo>> {
+        self.topology_tx.subscribe()
+    }
+
+    /// Returns a snapshot of the latest host monitor layout received by the session pipeline.
+    pub fn monitors(&self) -> Vec<MonitorInfo> {
+        self.topology_tx.borrow().clone()
+    }
+
+    /// Sends a [`TopologyMessage::ResizeRequest`] to the host over the session wire channel.
+    pub async fn send_resize_request(
+        &self,
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> Result<()> {
+        self.wire_tx
+            .send(WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id,
+                width,
+                height,
+                scale_factor,
+            }))
+            .await
+            .context("Failed to send display resize request over session wire channel")
+    }
+
+    /// Attempts to enqueue a [`TopologyMessage::ResizeRequest`] without blocking, returning `true`
+    /// if the message was queued onto the outbound wire channel.
+    pub fn try_send_resize_request(
+        &self,
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> bool {
+        self.wire_tx
+            .try_send(WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id,
+                width,
+                height,
+                scale_factor,
+            }))
+            .is_ok()
     }
 
     /// Helper to inject keypress events with platform modifier awareness
@@ -1794,5 +1882,216 @@ mod tests {
                 vec![VideoCodec::RawBgra]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_demux_topology_layout_added_and_removed_updates_watch() {
+        let (host_to_client_tx, host_to_client_rx) = mpsc::channel(32);
+        let (client_to_host_tx, _client_to_host_rx) = mpsc::channel(32);
+
+        let (pipeline, _state_rx, _video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                SessionConfig {
+                    enable_clipboard: false,
+                    ..Default::default()
+                },
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
+
+        let mut topology_rx = pipeline.subscribe_topology();
+        assert!(pipeline.monitors().is_empty());
+        assert!(topology_rx.borrow().is_empty());
+
+        let m0 = MonitorInfo {
+            monitor_id: 0,
+            name: String::from("DP-1"),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            refresh_rate_hz: 60,
+            is_primary: true,
+        };
+        let m1 = MonitorInfo {
+            monitor_id: 1,
+            name: String::from("HDMI-1"),
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.25,
+            refresh_rate_hz: 120,
+            is_primary: false,
+        };
+        let m1_updated = MonitorInfo {
+            width: 3840,
+            height: 2160,
+            scale_factor: 2.0,
+            ..m1.clone()
+        };
+
+        // 1. DisplayLayout initializes the authoritative monitor list.
+        host_to_client_tx
+            .send(WireMessage::Topology(TopologyMessage::DisplayLayout {
+                monitors: vec![m0.clone()],
+            }))
+            .await
+            .expect("send DisplayLayout");
+        with_timeout("DisplayLayout watch update", topology_rx.changed())
+            .await
+            .expect("topology_rx should receive DisplayLayout update");
+        assert_eq!(*topology_rx.borrow(), vec![m0.clone()]);
+        assert_eq!(pipeline.monitors(), vec![m0.clone()]);
+
+        // 2. DisplayAdded appends a new monitor.
+        host_to_client_tx
+            .send(WireMessage::Topology(TopologyMessage::DisplayAdded(
+                m1.clone(),
+            )))
+            .await
+            .expect("send DisplayAdded");
+        with_timeout("DisplayAdded watch update", topology_rx.changed())
+            .await
+            .expect("topology_rx should receive DisplayAdded update");
+        assert_eq!(*topology_rx.borrow(), vec![m0.clone(), m1.clone()]);
+        assert_eq!(pipeline.monitors(), vec![m0.clone(), m1.clone()]);
+
+        // 3. DisplayAdded with an existing monitor_id replaces that monitor in place.
+        host_to_client_tx
+            .send(WireMessage::Topology(TopologyMessage::DisplayAdded(
+                m1_updated.clone(),
+            )))
+            .await
+            .expect("send DisplayAdded replacement");
+        with_timeout("DisplayAdded replace watch update", topology_rx.changed())
+            .await
+            .expect("topology_rx should receive DisplayAdded replacement update");
+        assert_eq!(*topology_rx.borrow(), vec![m0.clone(), m1_updated.clone()]);
+        assert_eq!(pipeline.monitors(), vec![m0.clone(), m1_updated.clone()]);
+
+        // 4. Inbound ResizeRequest is ignored and does not mutate topology or emit an update;
+        //    subsequent DisplayRemoved removes monitor 0 cleanly.
+        let mut scratch = vec![m0.clone(), m1_updated.clone()];
+        assert!(
+            !apply_topology_message(
+                &mut scratch,
+                &TopologyMessage::ResizeRequest {
+                    monitor_id: 0,
+                    width: 1280,
+                    height: 720,
+                    scale_factor: 1.5,
+                },
+            ),
+            "inbound ResizeRequest must be ignored by apply_topology_message"
+        );
+        assert_eq!(scratch, vec![m0.clone(), m1_updated.clone()]);
+
+        host_to_client_tx
+            .send(WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 0,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.5,
+            }))
+            .await
+            .expect("send inbound ResizeRequest");
+        host_to_client_tx
+            .send(WireMessage::Topology(TopologyMessage::DisplayRemoved {
+                monitor_id: 0,
+            }))
+            .await
+            .expect("send DisplayRemoved");
+        with_timeout("DisplayRemoved watch update", topology_rx.changed())
+            .await
+            .expect("topology_rx should receive DisplayRemoved update");
+        assert_eq!(*topology_rx.borrow(), vec![m1_updated.clone()]);
+        assert_eq!(pipeline.monitors(), vec![m1_updated]);
+
+        let _ = pipeline.state.send(SessionState::Terminated {
+            reason: String::from("test complete"),
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !pipeline.tasks_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pipeline tasks should finish within 1s after Terminated");
+        assert!(pipeline.tasks_finished());
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_send_and_try_send_resize_request() {
+        let (_host_to_client_tx, host_to_client_rx) = mpsc::channel(8);
+        let (client_to_host_tx, mut client_to_host_rx) = mpsc::channel(8);
+
+        let (pipeline, _state_rx, _video_rx, _input_tx) =
+            ClientSessionPipeline::spawn_with_channel_manager(
+                SessionConfig {
+                    enable_clipboard: false,
+                    ..Default::default()
+                },
+                host_to_client_rx,
+                client_to_host_tx,
+                Arc::new(VirtualChannelManager::new_in_memory()),
+            );
+
+        // Drain initial ClientHello so the next messages are strictly our ResizeRequests.
+        let hello = with_timeout("initial ClientHello", client_to_host_rx.recv())
+            .await
+            .expect("expected initial ClientHello");
+        assert!(matches!(
+            hello,
+            WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
+        ));
+
+        pipeline
+            .send_resize_request(0, 2560, 1440, 1.5)
+            .await
+            .expect("send_resize_request should succeed");
+        let first = with_timeout("send_resize_request frame", client_to_host_rx.recv())
+            .await
+            .expect("expected ResizeRequest frame");
+        assert_eq!(
+            first,
+            WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.5,
+            })
+        );
+
+        assert!(
+            pipeline.try_send_resize_request(1, 1920, 1080, 2.0),
+            "try_send_resize_request should return true when wire_tx has capacity"
+        );
+        let second = with_timeout("try_send_resize_request frame", client_to_host_rx.recv())
+            .await
+            .expect("expected second ResizeRequest frame");
+        assert_eq!(
+            second,
+            WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 1,
+                width: 1920,
+                height: 1080,
+                scale_factor: 2.0,
+            })
+        );
+
+        let _ = pipeline.state.send(SessionState::Terminated {
+            reason: String::from("test complete"),
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !pipeline.tasks_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pipeline tasks should finish within 1s after Terminated");
+        assert!(pipeline.tasks_finished());
     }
 }

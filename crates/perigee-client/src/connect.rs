@@ -10,7 +10,7 @@ use perigee_net::{
     ClientAuth, IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NODE_KEY_LEN, NodeIdentity,
     QuicClientTransport, QuicTransportConfig, TrustedKeys, VpnInterfaceBinding,
 };
-use perigee_protocol::InputEvent;
+use perigee_protocol::{InputEvent, MonitorInfo};
 use tokio::sync::{mpsc, watch};
 
 use crate::bridge::QuicSessionBridge;
@@ -220,6 +220,43 @@ impl ClientSession {
     /// Returns the host's Ed25519 node key (the pinned key the session was made with).
     pub fn peer_node_key(&self) -> Option<[u8; NODE_KEY_LEN]> {
         self.bridge.connection.peer_node_key()
+    }
+
+    /// Subscribes to live host display topology updates for this session.
+    pub fn subscribe_topology(&self) -> watch::Receiver<Vec<MonitorInfo>> {
+        self.bridge.pipeline.subscribe_topology()
+    }
+
+    /// Returns a snapshot of the latest host monitor layout for this session.
+    pub fn monitors(&self) -> Vec<MonitorInfo> {
+        self.bridge.pipeline.monitors()
+    }
+
+    /// Sends a display resize request to the host over the active QUIC session.
+    pub async fn send_resize_request(
+        &self,
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> Result<()> {
+        self.bridge
+            .pipeline
+            .send_resize_request(monitor_id, width, height, scale_factor)
+            .await
+    }
+
+    /// Attempts to enqueue a display resize request without blocking, returning `true` if queued.
+    pub fn try_send_resize_request(
+        &self,
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> bool {
+        self.bridge
+            .pipeline
+            .try_send_resize_request(monitor_id, width, height, scale_factor)
     }
 
     /// Cleanly disconnects the session: notifies the host, closes the QUIC connection,
