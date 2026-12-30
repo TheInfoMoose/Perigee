@@ -159,26 +159,25 @@ pub enum HandshakeMessage {
 // 2. DISPLAY TOPOLOGY & GEOMETRY
 // ============================================================================
 
-/// Display topology synchronization messages.
+/// Display topology synchronization messages (`FEAT-0008`).
 ///
-/// [`TopologyMessage::DisplayLayout`] is actively used for monitor enumeration;
-/// [`TopologyMessage::ResizeRequest`], [`TopologyMessage::DisplayAdded`], and
-/// [`TopologyMessage::DisplayRemoved`] are reserved for `FEAT-0008` (headless
-/// virtual display and client-native dynamic scaling).
+/// Streams active host→client monitor layout updates ([`TopologyMessage::DisplayLayout`],
+/// [`TopologyMessage::DisplayAdded`], [`TopologyMessage::DisplayRemoved`]) and carries
+/// client→host dynamic resolution/DPI resize requests ([`TopologyMessage::ResizeRequest`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum TopologyMessage {
-    /// Full snapshot of host monitor configuration.
+    /// Full snapshot of active host monitor configuration streamed from host to client.
     DisplayLayout { monitors: Vec<MonitorInfo> },
-    /// Request from client to resize or rescale a remote monitor session (reserved for `FEAT-0008`).
+    /// Dynamic resolution and DPI scaling request sent from client to host.
     ResizeRequest {
         monitor_id: u32,
         width: u32,
         height: u32,
         scale_factor: f32,
     },
-    /// Host notification that a display output was added (reserved for `FEAT-0008`).
+    /// Host→client notification that a display output was added.
     DisplayAdded(MonitorInfo),
-    /// Host notification that a display output was removed (reserved for `FEAT-0008`).
+    /// Host→client notification that a display output was removed.
     DisplayRemoved { monitor_id: u32 },
 }
 
