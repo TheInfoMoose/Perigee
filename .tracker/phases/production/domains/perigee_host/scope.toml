@@ -309,6 +309,6 @@ created_at = "2026-12-30T15:32:28Z"
 [[items.tasks]]
 id = "TASK-0257"
 title = "Stream TopologyMessage::{DisplayLayout,DisplayAdded,DisplayRemoved}, handle non-blocking TopologyMessage::ResizeRequest + StandInCapturer resize in HostSessionEngine (daemon.rs), and add perigee-host virtual-display create|remove (host.rs, lib.rs) (FEAT-0008)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-30T15:32:28Z"

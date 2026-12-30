@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0257"
 type = "task"
 title = "Stream TopologyMessage::{DisplayLayout,DisplayAdded,DisplayRemoved}, handle non-blocking TopologyMessage::ResizeRequest + StandInCapturer resize in HostSessionEngine (daemon.rs), and add perigee-host virtual-display create|remove (host.rs, lib.rs) (FEAT-0008)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-30T15:32:28Z"
-updated_at = "2026-12-30T15:32:28Z"
+updated_at = "2026-12-30T17:03:19Z"
 source_ref = "STEP 20C"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0257@2026-12-30T16:58:07Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-30"
+commit = "584b875"
+summary = "STEP 20C: Stream host `TopologyMessage` updates, handle non-blocking `ResizeRequest` in `HostSessionEngine`, and add `perigee-host virtual-display` CLI (phased check PASS)"
