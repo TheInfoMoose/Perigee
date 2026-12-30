@@ -39,7 +39,7 @@ row = 2
 
 [[external_tasks]]
 external_id = "STEPS-perigee_client"
-title = "Completed 17 implementation steps"
+title = "Completed 18 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -60,6 +60,11 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0114"
 title = "Hardware MF decoder buffering keyframe 1 prevents software fallback when frame 2 fails"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0128"
+title = "Windows Clippy unused_imports error: bail unused in perigee-client/src/decode.rs:11 after VideoCodec::H265 removal"
 status = "pending"
 
 [[external_tasks]]

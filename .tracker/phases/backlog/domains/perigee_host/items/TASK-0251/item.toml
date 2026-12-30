@@ -1,0 +1,19 @@
+schema_version = 2
+
+[item]
+id = "TASK-0251"
+type = "task"
+title = "Match WindowsWorkerCapturer::is_live_display() to active worker state (current.is_some()) and assert idle/active transitions in unit tests"
+status = "pending"
+severity = "low"
+scope_ref = "perigee_host"
+created_at = "2026-12-30T04:34:34Z"
+updated_at = "2026-12-30T04:37:19Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

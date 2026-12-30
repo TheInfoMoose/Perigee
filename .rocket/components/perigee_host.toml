@@ -86,7 +86,7 @@ external_id = "FEAT-0012"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_host"
-title = "Completed 45 implementation steps"
+title = "Completed 49 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -180,6 +180,16 @@ title = "macOS Clippy unused_assignments error in HostSessionEngine::with_sessio
 status = "pending"
 
 [[external_tasks]]
+external_id = "BUG-0129"
+title = "Unbounded Win32 HDESK handle leak in sync_thread_to_input_desktop() on every input event and redundant pre-break desktop sync"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0130"
+title = "Windows follow-seat capture-worker retries connect_live forever on session switch/disconnect, hanging WindowsWorkerCapturer"
+status = "pending"
+
+[[external_tasks]]
 external_id = "TASK-0103"
 title = "Investigate low frame rate and slow first frame under follow-seat"
 status = "pending"
@@ -192,4 +202,9 @@ status = "pending"
 [[external_tasks]]
 external_id = "TASK-0188"
 title = "Proxy host clipboard read/write through per-seat capture-worker/capture-broker under MediaMode::FollowSeat (FEAT-0006)"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0251"
+title = "Match WindowsWorkerCapturer::is_live_display() to active worker state (current.is_some()) and assert idle/active transitions in unit tests"
 status = "pending"

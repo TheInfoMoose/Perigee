@@ -55,9 +55,23 @@ status = "pending"
 severity = "low"
 created_at = "2026-12-28T02:37:16Z"
 
+[[items.bugs]]
+id = "BUG-0131"
+title = "Session-0 CreateProcessAsUserW discards worker stderr (HANDLE::default()) and uses unguarded bInheritHandles=true"
+status = "pending"
+severity = "medium"
+created_at = "2026-12-30T04:34:34Z"
+
 [[items.tasks]]
 id = "TASK-0188"
 title = "Proxy host clipboard read/write through per-seat capture-worker/capture-broker under MediaMode::FollowSeat (FEAT-0006)"
 status = "pending"
 severity = "high"
 created_at = "2026-12-04T13:30:54Z"
+
+[[items.tasks]]
+id = "TASK-0251"
+title = "Match WindowsWorkerCapturer::is_live_display() to active worker state (current.is_some()) and assert idle/active transitions in unit tests"
+status = "pending"
+severity = "low"
+created_at = "2026-12-30T04:34:34Z"
