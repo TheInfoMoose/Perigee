@@ -302,7 +302,7 @@ created_at = "2026-12-30T05:03:59Z"
 [[items.tasks]]
 id = "TASK-0256"
 title = "Implement path-injectable Linux vkms configfs virtual display provisioning/teardown (headless.rs), FrameCapturer::apply_resize_request + ResizeOutcome + diff_monitor_layouts (backends/mod.rs), and Windows EnumDisplaySettingsW/ChangeDisplaySettingsExW dynamic mode switching (backends/windows.rs) (FEAT-0008)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-30T15:32:28Z"
 
