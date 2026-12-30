@@ -253,7 +253,7 @@ created_at = "2026-12-30T00:41:11Z"
 [[items.tasks]]
 id = "TASK-0247"
 title = "Wire Windows capture-worker (DXGI capture + stdin SendInput + desktop-switch reattach), HostSessionEngine::build_follow_seat_media, and MSI LocalSystem --media follow-seat --codec av1 service (BUG-0076, FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-30T00:41:11Z"
 
