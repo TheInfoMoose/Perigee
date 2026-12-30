@@ -263,3 +263,10 @@ title = "Bound remaining unbounded async waits in daemon.rs tests and migrate pe
 status = "closed"
 severity = "medium"
 created_at = "2026-12-30T00:41:11Z"
+
+[[items.tasks]]
+id = "TASK-0250"
+title = "Remove unreachable ControlMessage wildcard arm in daemon.rs"
+status = "pending"
+severity = "high"
+created_at = "2026-12-30T01:47:07Z"

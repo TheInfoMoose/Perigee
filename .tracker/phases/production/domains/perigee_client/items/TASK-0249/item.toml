@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0249"
 type = "task"
 title = "Prune dead wire variants (VideoCodec::H265, AudioCodec::Pcm16Le, ControlMessage::{SetTargetFps, SetQuality, KeepAlive}, ColorSubsampling) from perigee-protocol, document retained roadmap variants, and update perigee-client (TASK-0175)"
-status = "open"
+status = "pending"
 severity = "medium"
 scope_ref = "perigee_client"
 created_at = "2026-12-30T00:41:11Z"
-updated_at = "2026-12-30T00:41:11Z"
+updated_at = "2026-12-30T01:53:21Z"
 source_ref = "STEP 19AE"
 
 [effort]
