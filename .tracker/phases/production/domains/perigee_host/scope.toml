@@ -239,7 +239,7 @@ created_at = "2026-12-28T21:38:08Z"
 [[items.tasks]]
 id = "TASK-0245"
 title = "Extract cross-platform worker pipe protocol (worker_pipe.rs) with bidirectional InputEvent stdin framing and add Win32 WTS/Token/Pipe/Desktop features in root Cargo.toml (BUG-0076, FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-30T00:41:10Z"
 

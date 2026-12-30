@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0245"
 type = "task"
 title = "Extract cross-platform worker pipe protocol (worker_pipe.rs) with bidirectional InputEvent stdin framing and add Win32 WTS/Token/Pipe/Desktop features in root Cargo.toml (BUG-0076, FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-30T00:41:10Z"
-updated_at = "2026-12-30T00:41:10Z"
+updated_at = "2026-12-30T01:32:11Z"
 source_ref = "STEP 19AA"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0245@2026-12-30T01:27:06Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-30"
+commit = "428fe22"
+summary = "STEP 19AA: Extract cross-platform worker pipe protocol (`worker_pipe.rs`) and add Windows WTS/Token/Pipe/Desktop features (phased check PASS)"
