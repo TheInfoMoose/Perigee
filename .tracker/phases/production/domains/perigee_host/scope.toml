@@ -295,6 +295,6 @@ created_at = "2026-12-30T05:03:59Z"
 [[items.tasks]]
 id = "TASK-0254"
 title = "Wire session-mismatch & bounded-retry clean exit (BUG-0130) and remove redundant pre-break desktop sync (BUG-0129) in Windows HostTool::CaptureWorker (BUG-0129, BUG-0130, BUG-0076, FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-30T05:03:59Z"
