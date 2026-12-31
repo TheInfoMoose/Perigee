@@ -86,7 +86,7 @@ external_id = "FEAT-0012"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_host"
-title = "Completed 51 implementation steps"
+title = "Completed 53 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -190,6 +190,26 @@ title = "Windows follow-seat capture-worker retries connect_live forever on sess
 status = "pending"
 
 [[external_tasks]]
+external_id = "BUG-0134"
+title = "Multi-monitor non-primary capture resizes wrong monitor and misdirects host layout_sink input"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0135"
+title = "vkms virtual-display width, height, and refresh_rate_hz are silently ignored during configfs provisioning"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0136"
+title = "External OS monitor layout changes do not refresh host input injector layout_sink"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0137"
+title = "Windows live apply_live_resize_request causes spurious scale_factor flip-flop in DisplayLayout"
+status = "pending"
+
+[[external_tasks]]
 external_id = "TASK-0103"
 title = "Investigate low frame rate and slow first frame under follow-seat"
 status = "pending"
@@ -207,4 +227,9 @@ status = "pending"
 [[external_tasks]]
 external_id = "TASK-0251"
 title = "Match WindowsWorkerCapturer::is_live_display() to active worker state (current.is_some()) and assert idle/active transitions in unit tests"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0262"
+title = "Harden test_resize_request_rejects_invalid_and_clamps_standin_bounds to assert post-resize clamped frame"
 status = "pending"
