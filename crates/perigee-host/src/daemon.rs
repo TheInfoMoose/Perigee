@@ -244,8 +244,43 @@ pub struct HostSessionEngine {
     frame_interval: Duration,
     screen_sink: Option<ScreenSink>,
     layout_sink: Option<LayoutSink>,
+    output_index: usize,
     capture_stop: Option<CaptureStop>,
     pending_resize: Arc<std::sync::Mutex<Option<PendingResizeRequest>>>,
+}
+
+/// Resolves the actively captured monitor ID for host input-injector [`LayoutSink`] updates.
+///
+/// Precedence:
+/// 1. `captured_display_id` when `Some(id)` with `id > 0` and present in `monitors`.
+/// 2. `monitors.get(output_index).map(|m| m.monitor_id)`.
+/// 3. `captured_display_id` when `Some(id)` with `id > 0`.
+/// 4. Primary monitor (`m.is_primary`), else `monitors.first()`, else `(output_index as u32).saturating_add(1)`.
+fn resolve_captured_monitor_id(
+    monitors: &[MonitorInfo],
+    captured_display_id: Option<u32>,
+    output_index: usize,
+) -> u32 {
+    if let Some(id) = captured_display_id
+        && id > 0
+        && monitors.iter().any(|m| m.monitor_id == id)
+    {
+        return id;
+    }
+    if let Some(monitor) = monitors.get(output_index) {
+        return monitor.monitor_id;
+    }
+    if let Some(id) = captured_display_id
+        && id > 0
+    {
+        return id;
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .map(|m| m.monitor_id)
+        .unwrap_or_else(|| (output_index as u32).saturating_add(1))
 }
 
 impl HostSessionEngine {
@@ -411,6 +446,7 @@ impl HostSessionEngine {
             frame_interval,
             screen_sink,
             layout_sink,
+            output_index,
             capture_stop,
             pending_resize: Arc::new(std::sync::Mutex::new(None)),
         })
@@ -726,12 +762,14 @@ impl HostSessionEngine {
         let frame_interval = self.frame_interval;
         let screen_sink = self.screen_sink.clone();
         let layout_sink = self.layout_sink.clone();
+        let output_index = self.output_index;
         let pending_resize = self.pending_resize.clone();
 
         tokio::spawn(async move {
             let target_frame_duration = frame_interval;
             let mut sent_size = (0u32, 0u32);
             let mut last_sent_monitors: Vec<MonitorInfo> = Vec::new();
+            let mut last_captured_display_id: Option<u32> = None;
 
             // Publish initial authoritative monitor layout before streaming frames.
             let initial_monitors_task = {
@@ -763,6 +801,14 @@ impl HostSessionEngine {
             if let Some(monitors) = initial_monitors
                 && !monitors.is_empty()
             {
+                if let Some(sink) = &layout_sink {
+                    let active_id = resolve_captured_monitor_id(
+                        &monitors,
+                        last_captured_display_id,
+                        output_index,
+                    );
+                    sink(monitors.clone(), active_id);
+                }
                 let layout_msg = WireMessage::Topology(TopologyMessage::DisplayLayout {
                     monitors: monitors.clone(),
                 });
@@ -819,17 +865,11 @@ impl HostSessionEngine {
                             if let Some(sink) = &layout_sink
                                 && !monitors.is_empty()
                             {
-                                let active_id =
-                                    if monitors.iter().any(|m| m.monitor_id == req.monitor_id) {
-                                        req.monitor_id
-                                    } else {
-                                        monitors
-                                            .iter()
-                                            .find(|m| m.is_primary)
-                                            .or_else(|| monitors.first())
-                                            .map(|m| m.monitor_id)
-                                            .unwrap_or(1)
-                                    };
+                                let active_id = resolve_captured_monitor_id(
+                                    &monitors,
+                                    last_captured_display_id,
+                                    output_index,
+                                );
                                 sink(monitors.clone(), active_id);
                             }
                             let updates = diff_monitor_layouts(&last_sent_monitors, &monitors);
@@ -915,11 +955,22 @@ impl HostSessionEngine {
                         break;
                     }
                 };
+                if captured_frame.display_id > 0 {
+                    last_captured_display_id = Some(captured_frame.display_id);
+                }
                 if let Some(monitors) = post_capture_monitors
                     && !monitors.is_empty()
                 {
                     let updates = diff_monitor_layouts(&last_sent_monitors, &monitors);
                     if !updates.is_empty() {
+                        if let Some(sink) = &layout_sink {
+                            let active_id = resolve_captured_monitor_id(
+                                &monitors,
+                                last_captured_display_id,
+                                output_index,
+                            );
+                            sink(monitors.clone(), active_id);
+                        }
                         let mut channel_open = true;
                         for topo_msg in updates {
                             let sent = tokio::select! {
@@ -4061,19 +4112,35 @@ mod tests {
             }
         }
 
-        // Verify emitted wire video frames after clamping stay strictly below MAX_WIRE_FRAME_BYTES.
-        let frame_msg = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
-            .await
-            .expect("Timed out waiting for clamped video frame")
-            .expect("video_rx closed");
-        let encoded_bytes = perigee_protocol::encode_length_prefixed(&frame_msg)
-            .expect("Clamped frame must encode cleanly");
-        assert!(
-            encoded_bytes.len() < perigee_protocol::MAX_WIRE_FRAME_BYTES,
-            "Encoded frame {} bytes must remain below MAX_WIRE_FRAME_BYTES ({})",
-            encoded_bytes.len(),
-            perigee_protocol::MAX_WIRE_FRAME_BYTES
-        );
+        // Verify a post-resize clamped video frame is decimated to 960x540 and stays strictly below MAX_WIRE_FRAME_BYTES.
+        let clamped_frame_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_clamped_frame = false;
+        while !saw_clamped_frame {
+            let remaining = clamped_frame_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for post-resize clamped 960x540 VideoFrameMessage"
+            );
+            let frame_msg = tokio::time::timeout(remaining, video_rx.recv())
+                .await
+                .expect("Timed out waiting for clamped video frame")
+                .expect("video_rx closed");
+            if let WireMessage::Video(ref v) = frame_msg
+                && (v.width, v.height) != (STANDIN_FRAME_WIDTH, STANDIN_FRAME_HEIGHT)
+            {
+                assert_eq!((v.width, v.height), (960, 540));
+                assert_eq!(v.payload.len(), 960 * 540 * 4);
+                let encoded_bytes = perigee_protocol::encode_length_prefixed(&frame_msg)
+                    .expect("Clamped frame must encode cleanly");
+                assert!(
+                    encoded_bytes.len() < perigee_protocol::MAX_WIRE_FRAME_BYTES,
+                    "Encoded frame {} bytes must remain below MAX_WIRE_FRAME_BYTES ({})",
+                    encoded_bytes.len(),
+                    perigee_protocol::MAX_WIRE_FRAME_BYTES
+                );
+                saw_clamped_frame = true;
+            }
+        }
 
         // Verify 800x600 passes un-decimated through RawVideoEncoder.
         session
@@ -4104,6 +4171,267 @@ mod tests {
                 assert_eq!(v.payload.len(), 800 * 600 * 4);
                 saw_800x600_frame = true;
             }
+        }
+
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn test_layout_sink_tracks_captured_monitor_across_resize_and_external_os_changes() {
+        struct MultiMonitorMockCapturer {
+            monitors: Arc<std::sync::Mutex<Vec<MonitorInfo>>>,
+            captured_display_id: u32,
+            frame_index: u64,
+        }
+
+        impl FrameCapturer for MultiMonitorMockCapturer {
+            fn backend_type(&self) -> CaptureBackendType {
+                CaptureBackendType::WaylandPipeWire
+            }
+
+            fn is_live_display(&self) -> bool {
+                false
+            }
+
+            fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>> {
+                Ok(self.monitors.lock().unwrap().clone())
+            }
+
+            fn apply_resize_request(
+                &mut self,
+                monitor_id: u32,
+                width: u32,
+                height: u32,
+                scale_factor: f32,
+            ) -> Result<ResizeOutcome> {
+                let mut monitors = self.monitors.lock().unwrap();
+                if let Some(target) = monitors.iter_mut().find(|m| m.monitor_id == monitor_id) {
+                    target.width = width;
+                    target.height = height;
+                    target.scale_factor = scale_factor;
+                }
+                Ok(ResizeOutcome::Applied(monitors.clone()))
+            }
+
+            fn capture_next_frame(&mut self) -> Result<CapturedFrame> {
+                self.frame_index += 1;
+                let width = 64u32;
+                let height = 36u32;
+                let stride = width * 4;
+                Ok(CapturedFrame {
+                    frame_index: self.frame_index,
+                    timestamp_us: self.frame_index.saturating_mul(16_667),
+                    display_id: self.captured_display_id,
+                    width,
+                    height,
+                    stride,
+                    pixel_format: PixelFormat::Bgra8,
+                    data: vec![0x80; (stride * height) as usize],
+                    is_dmabuf_or_metal_handle: false,
+                })
+            }
+        }
+
+        let initial_monitors = vec![
+            MonitorInfo {
+                monitor_id: 1,
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                refresh_rate_hz: 60,
+                is_primary: true,
+            },
+            MonitorInfo {
+                monitor_id: 2,
+                name: "Secondary".to_string(),
+                x: 1920,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.0,
+                refresh_rate_hz: 60,
+                is_primary: false,
+            },
+        ];
+
+        // Verify resolve_captured_monitor_id precedence directly.
+        assert_eq!(
+            resolve_captured_monitor_id(&initial_monitors, Some(2), 0),
+            2
+        );
+        assert_eq!(resolve_captured_monitor_id(&initial_monitors, None, 1), 2);
+        assert_eq!(
+            resolve_captured_monitor_id(&initial_monitors, Some(9), 5),
+            9
+        );
+        assert_eq!(resolve_captured_monitor_id(&initial_monitors, None, 5), 1);
+        assert_eq!(resolve_captured_monitor_id(&[], None, 1), 2);
+
+        type RecordedLayoutCalls = Arc<std::sync::Mutex<Vec<(Vec<MonitorInfo>, u32)>>>;
+        let shared_monitors = Arc::new(std::sync::Mutex::new(initial_monitors));
+        let recorded: RecordedLayoutCalls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_sink = recorded.clone();
+        let layout_sink: LayoutSink = Arc::new(move |monitors, active_monitor_id| {
+            recorded_sink
+                .lock()
+                .unwrap()
+                .push((monitors, active_monitor_id));
+        });
+
+        let mut session = HostSessionEngine::new(
+            "layout-sink-tracking".to_string(),
+            CaptureBackendType::WaylandPipeWire,
+            EncoderConfig {
+                target_fps: 60,
+                ..EncoderConfig::default()
+            },
+        )
+        .expect("HostSessionEngine::new should succeed");
+        session.output_index = 1;
+        session.layout_sink = Some(layout_sink);
+        *session.capturer.lock().await = Box::new(MultiMonitorMockCapturer {
+            monitors: shared_monitors.clone(),
+            captured_display_id: 2,
+            frame_index: 0,
+        });
+
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(64);
+        let (video_tx, mut video_rx) = mpsc::channel(64);
+        session
+            .run_capture_loop_with_video(outgoing_tx, video_tx)
+            .await
+            .expect("run_capture_loop_with_video should succeed");
+
+        // Wait for initial DisplayLayout and verify initial layout_sink recorded monitor 2.
+        let initial_msg = tokio::time::timeout(Duration::from_secs(3), outgoing_rx.recv())
+            .await
+            .expect("Timed out waiting for initial DisplayLayout")
+            .expect("outgoing_rx closed");
+        assert!(matches!(
+            initial_msg,
+            WireMessage::Topology(TopologyMessage::DisplayLayout { ref monitors })
+                if monitors.len() == 2
+        ));
+        {
+            let calls = recorded.lock().unwrap();
+            assert!(
+                !calls.is_empty(),
+                "layout_sink must be invoked on initial non-empty monitors"
+            );
+            assert_eq!(calls[0].1, 2);
+        }
+
+        // Wait for at least one captured frame so last_captured_display_id is populated as 2.
+        let first_frame = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
+            .await
+            .expect("Timed out waiting for initial captured video frame")
+            .expect("video_rx closed");
+        assert!(matches!(
+            first_frame,
+            WireMessage::Video(ref v) if v.monitor_id == 2
+        ));
+
+        // (a) ResizeRequest targeting monitor_id = 1 must NOT overwrite layout_sink's active_monitor_id (2).
+        session
+            .handle_incoming_wire_message(WireMessage::Topology(TopologyMessage::ResizeRequest {
+                monitor_id: 1,
+                width: 1600,
+                height: 900,
+                scale_factor: 1.0,
+            }))
+            .await
+            .expect("ResizeRequest should queue cleanly");
+
+        let resize_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_resized_layout = false;
+        while !saw_resized_layout {
+            let remaining = resize_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for resized DisplayLayout"
+            );
+            let msg = tokio::time::timeout(remaining, outgoing_rx.recv())
+                .await
+                .expect("Timed out waiting for resized DisplayLayout")
+                .expect("outgoing_rx closed");
+            if let WireMessage::Topology(TopologyMessage::DisplayLayout { monitors }) = msg
+                && monitors
+                    .iter()
+                    .any(|m| m.monitor_id == 1 && m.width == 1600 && m.height == 900)
+            {
+                saw_resized_layout = true;
+            }
+        }
+        {
+            let calls = recorded.lock().unwrap();
+            let (last_monitors, last_active_id) = calls.last().expect("recorded calls non-empty");
+            assert_eq!(
+                *last_active_id, 2,
+                "layout_sink must retain captured monitor_id 2 after ResizeRequest for monitor 1"
+            );
+            assert!(
+                last_monitors
+                    .iter()
+                    .any(|m| m.monitor_id == 1 && m.width == 1600 && m.height == 900),
+                "layout_sink must receive resized monitor geometry"
+            );
+            assert!(
+                calls.iter().all(|(_, id)| *id == 2),
+                "layout_sink must never be called with non-captured monitor_id 1"
+            );
+        }
+
+        // (b) Mutate enumerate_monitors() externally with no ResizeRequest and verify both
+        // outgoing_rx topology diff and layout_sink update with active_monitor_id == 2.
+        let calls_before_external = recorded.lock().unwrap().len();
+        {
+            let mut monitors = shared_monitors.lock().unwrap();
+            if let Some(m2) = monitors.iter_mut().find(|m| m.monitor_id == 2) {
+                m2.width = 2560;
+                m2.height = 1440;
+            }
+        }
+
+        let external_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_external_diff = false;
+        while !saw_external_diff {
+            let remaining = external_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for external OS topology diff"
+            );
+            let msg = tokio::time::timeout(remaining, outgoing_rx.recv())
+                .await
+                .expect("Timed out waiting for external OS topology diff")
+                .expect("outgoing_rx closed");
+            if let WireMessage::Topology(TopologyMessage::DisplayLayout { monitors }) = msg
+                && monitors
+                    .iter()
+                    .any(|m| m.monitor_id == 2 && m.width == 2560 && m.height == 1440)
+            {
+                saw_external_diff = true;
+            }
+        }
+        {
+            let calls = recorded.lock().unwrap();
+            assert!(
+                calls.len() > calls_before_external,
+                "layout_sink must be invoked on external OS monitor change"
+            );
+            let (last_monitors, last_active_id) = calls.last().expect("recorded calls non-empty");
+            assert_eq!(
+                *last_active_id, 2,
+                "layout_sink must keep active_monitor_id == 2 after external OS monitor change"
+            );
+            assert!(
+                last_monitors
+                    .iter()
+                    .any(|m| m.monitor_id == 2 && m.width == 2560 && m.height == 1440),
+                "layout_sink must receive externally updated monitor geometry"
+            );
         }
 
         session.stop();
