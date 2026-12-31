@@ -94,9 +94,10 @@ pub mod headless;
 pub use headless::{
     DEFAULT_VIRTUAL_DISPLAY_HEIGHT, DEFAULT_VIRTUAL_DISPLAY_REFRESH_HZ,
     DEFAULT_VIRTUAL_DISPLAY_WIDTH, DEFAULT_VKMS_DEVICE_NAME, DrmConnectorStatus,
-    HeadlessProbeReport, VirtualDisplayConfig, VirtualDisplayHandle, format_headless_report,
-    probe_headless_paths, probe_headless_system, provision_vkms_device_at, teardown_vkms_device_at,
-    validate_virtual_display_config,
+    HeadlessProbeReport, VKMS_EDID_BLOCK_LEN, VirtualDisplayConfig, VirtualDisplayHandle,
+    VirtualDisplayModeStatus, format_headless_report, format_virtual_display_created,
+    probe_headless_paths, probe_headless_system, provision_vkms_device_at,
+    synthesize_vkms_edid_v14, teardown_vkms_device_at, validate_virtual_display_config,
 };
 #[cfg(target_os = "linux")]
 pub use headless::{provision_vkms_device, teardown_vkms_device};

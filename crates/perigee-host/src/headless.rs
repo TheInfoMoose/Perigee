@@ -20,6 +20,21 @@ pub const DEFAULT_VIRTUAL_DISPLAY_WIDTH: u32 = 1920;
 pub const DEFAULT_VIRTUAL_DISPLAY_HEIGHT: u32 = 1080;
 /// Default virtual display refresh rate in Hz.
 pub const DEFAULT_VIRTUAL_DISPLAY_REFRESH_HZ: u32 = 60;
+/// Length of a standard VESA EDID 1.4 base block in bytes.
+pub const VKMS_EDID_BLOCK_LEN: usize = 128;
+
+/// Whether a provisioned Linux `vkms` virtual display applied the requested mode via configfs EDID
+/// or fell back to kernel default modes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualDisplayModeStatus {
+    /// A synthesized 128-byte EDID v1.4 block was written to `connectors/connector0/edid`
+    /// (and `edid_enabled` set to `"1\n"` when present).
+    AppliedViaConfigfsEdid,
+    /// Requested geometry was validated, but custom mode programming was not applied by
+    /// `vkms` configfs (either the running kernel does not expose `connectors/connector0/edid`
+    /// or the mode exceeds 128-byte EDID v1.4 DTD limits), so kernel default modes remain active.
+    KernelDefaultModes { reason: String },
+}
 
 /// Configuration for provisioning a Linux `vkms` configfs virtual display.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +73,153 @@ pub struct VirtualDisplayHandle {
     pub height: u32,
     /// Configured virtual display refresh rate in Hz.
     pub refresh_rate_hz: u32,
+    /// Whether the requested resolution/refresh rate was programmed via configfs EDID or fell back
+    /// to kernel default modes.
+    pub mode_status: VirtualDisplayModeStatus,
+}
+
+/// Synthesizes a valid 128-byte VESA EDID 1.4 base block containing a single reduced-blanking
+/// Detailed Timing Descriptor (DTD) for `width`x`height`@`refresh_rate_hz`Hz.
+///
+/// Rejects modes outside EDID 1.4 12-bit DTD active limits (`320..=4095` x `240..=4095`,
+/// `30..=240` Hz) or whose reduced-blanking pixel clock exceeds the 16-bit DTD ceiling
+/// (`655.35 MHz`).
+pub fn synthesize_vkms_edid_v14(
+    width: u32,
+    height: u32,
+    refresh_rate_hz: u32,
+) -> Result<[u8; VKMS_EDID_BLOCK_LEN]> {
+    if !(320..=4095).contains(&width) {
+        bail!("width {width} exceeds EDID 1.4 DTD active horizontal limit (expected 320..=4095)");
+    }
+    if !(240..=4095).contains(&height) {
+        bail!("height {height} exceeds EDID 1.4 DTD active vertical limit (expected 240..=4095)");
+    }
+    if !(30..=240).contains(&refresh_rate_hz) {
+        bail!("refresh rate {refresh_rate_hz} Hz outside supported range (expected 30..=240)");
+    }
+
+    const HBLANK: u16 = 160;
+    const VBLANK: u16 = 36;
+    const HSYNC_OFFSET: u16 = 48;
+    const HSYNC_PULSE: u16 = 32;
+    const VSYNC_OFFSET: u16 = 3;
+    const VSYNC_PULSE: u16 = 5;
+    const HSIZE_MM: u16 = 600;
+    const VSIZE_MM: u16 = 340;
+
+    let htotal = u64::from(width) + u64::from(HBLANK);
+    let vtotal = u64::from(height) + u64::from(VBLANK);
+    let pixel_clock_10khz = htotal
+        .saturating_mul(vtotal)
+        .saturating_mul(u64::from(refresh_rate_hz))
+        / 10_000;
+    if !(1..=u64::from(u16::MAX)).contains(&pixel_clock_10khz) {
+        bail!(
+            "mode {width}x{height}@{refresh_rate_hz}Hz requires pixel clock {:.2} MHz, exceeding EDID 1.4 DTD 655.35 MHz limit",
+            pixel_clock_10khz as f64 / 100.0
+        );
+    }
+
+    let mut edid = [0u8; VKMS_EDID_BLOCK_LEN];
+
+    // Bytes 0..8: Fixed VESA EDID header.
+    edid[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+    // Bytes 8..10: Manufacturer ID "PRG" (P=16, R=18, G=7).
+    edid[8] = 0x42;
+    edid[9] = 0x47;
+    // Bytes 10..12: Product code (little-endian).
+    edid[10] = 0x01;
+    edid[11] = 0x00;
+    // Bytes 12..16: Serial number (little-endian).
+    edid[12] = 0x01;
+    // Bytes 16..18: Week 1, Year 2026 (1990 + 36).
+    edid[16] = 0x01;
+    edid[17] = 36;
+    // Bytes 18..20: EDID Version 1.4.
+    edid[18] = 0x01;
+    edid[19] = 0x04;
+    // Byte 20: Digital input, 8 bits per primary color, DisplayPort interface.
+    edid[20] = 0xA5;
+    // Bytes 21..23: Screen dimensions (60 cm x 34 cm).
+    edid[21] = 60;
+    edid[22] = 34;
+    // Byte 23: Gamma 2.20 ((120 + 100) / 100).
+    edid[23] = 0x78;
+    // Byte 24: Preferred timing mode includes native pixel format and refresh rate.
+    edid[24] = 0x02;
+    // Bytes 25..35: Standard sRGB chromaticity coordinates.
+    edid[25..35].copy_from_slice(&[0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54]);
+    // Bytes 35..38: Established timings (none).
+    // Bytes 38..54: Standard timings (unused = 0x01, 0x01).
+    edid[38..54].fill(0x01);
+
+    // Bytes 54..72: Preferred Detailed Timing Descriptor (18 bytes).
+    let pclk = pixel_clock_10khz as u16;
+    let hactive = width as u16;
+    let vactive = height as u16;
+    edid[54..56].copy_from_slice(&pclk.to_le_bytes());
+    edid[56] = (hactive & 0xFF) as u8;
+    edid[57] = (HBLANK & 0xFF) as u8;
+    edid[58] = ((((hactive >> 8) & 0x0F) << 4) | ((HBLANK >> 8) & 0x0F)) as u8;
+    edid[59] = (vactive & 0xFF) as u8;
+    edid[60] = (VBLANK & 0xFF) as u8;
+    edid[61] = ((((vactive >> 8) & 0x0F) << 4) | ((VBLANK >> 8) & 0x0F)) as u8;
+    edid[62] = (HSYNC_OFFSET & 0xFF) as u8;
+    edid[63] = (HSYNC_PULSE & 0xFF) as u8;
+    edid[64] = (((VSYNC_OFFSET & 0x0F) << 4) | (VSYNC_PULSE & 0x0F)) as u8;
+    edid[65] = ((((HSYNC_OFFSET >> 8) & 0x03) << 6)
+        | (((HSYNC_PULSE >> 8) & 0x03) << 4)
+        | (((VSYNC_OFFSET >> 4) & 0x03) << 2)
+        | ((VSYNC_PULSE >> 4) & 0x03)) as u8;
+    edid[66] = (HSIZE_MM & 0xFF) as u8;
+    edid[67] = (VSIZE_MM & 0xFF) as u8;
+    edid[68] = ((((HSIZE_MM >> 8) & 0x0F) << 4) | ((VSIZE_MM >> 8) & 0x0F)) as u8;
+    edid[69] = 0; // Horizontal border
+    edid[70] = 0; // Vertical border
+    edid[71] = 0x1E; // Non-interlaced, digital separate sync, +H/+V
+
+    // Bytes 72..90: Display Product Name descriptor (tag 0xFC).
+    edid[72..77].copy_from_slice(&[0x00, 0x00, 0x00, 0xFC, 0x00]);
+    edid[77..90].copy_from_slice(b"Perigee VKMS\n");
+
+    // Bytes 90..108 & 108..126: Dummy descriptors (tag 0x10).
+    edid[93] = 0x10;
+    edid[111] = 0x10;
+
+    // Byte 126: Number of extension blocks = 0.
+    edid[126] = 0x00;
+
+    // Byte 127: Checksum so sum of all 128 bytes modulo 256 equals 0.
+    let sum = edid[..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    edid[127] = 0u8.wrapping_sub(sum);
+
+    Ok(edid)
+}
+
+/// Formats a user-facing summary line for a provisioned Linux `vkms` virtual display,
+/// truthfully reporting whether custom mode programming succeeded via configfs EDID or
+/// fell back to kernel default modes.
+pub fn format_virtual_display_created(handle: &VirtualDisplayHandle) -> String {
+    match &handle.mode_status {
+        VirtualDisplayModeStatus::AppliedViaConfigfsEdid => format!(
+            "virtual-display created: {} at {} (applied via configfs EDID: {}x{}@{}Hz)",
+            handle.device_name,
+            handle.device_dir.display(),
+            handle.width,
+            handle.height,
+            handle.refresh_rate_hz,
+        ),
+        VirtualDisplayModeStatus::KernelDefaultModes { reason } => format!(
+            "virtual-display created: {} at {} (requested {}x{}@{}Hz not applied: {})",
+            handle.device_name,
+            handle.device_dir.display(),
+            handle.width,
+            handle.height,
+            handle.refresh_rate_hz,
+            reason,
+        ),
+    }
 }
 
 fn validate_vkms_device_name(device_name: &str) -> Result<()> {
@@ -184,6 +346,8 @@ fn cleanup_vkms_device_dir(device_dir: &Path, require_device_dir_removed: bool) 
     // on real Linux configfs, removing these returns EPERM/EACCES/EINVAL (ignored);
     // in synthetic tempdirs, removing them empties the parent item groups cleanly.
     remove_dir_best_effort(&connector0.join("possible_encoders"));
+    remove_file_best_effort(&connector0.join("edid"));
+    remove_file_best_effort(&connector0.join("edid_enabled"));
     remove_dir_best_effort(&encoder0.join("possible_crtcs"));
     remove_dir_best_effort(&plane0.join("possible_crtcs"));
     remove_file_best_effort(&plane0.join("type"));
@@ -254,7 +418,7 @@ where
         annotate_vkms_io_error(err, "creating vkms device directory", &device_dir)
     })?;
 
-    let populate_result = (|| -> Result<()> {
+    let populate_result = (|| -> Result<VirtualDisplayModeStatus> {
         let plane0 = device_dir.join("planes").join("plane0");
         fs::create_dir_all(&plane0)
             .map_err(|err| annotate_vkms_io_error(err, "creating vkms primary plane", &plane0))?;
@@ -316,17 +480,52 @@ where
 
         before_enable(&device_dir)?;
 
+        let edid_path = connector0.join("edid");
+        let edid_enabled_path = connector0.join("edid_enabled");
+        let mode_status = if edid_path.exists() {
+            match synthesize_vkms_edid_v14(config.width, config.height, config.refresh_rate_hz) {
+                Ok(edid) => {
+                    fs::write(&edid_path, edid).map_err(|err| {
+                        annotate_vkms_io_error(err, "writing vkms connector EDID", &edid_path)
+                    })?;
+                    if edid_enabled_path.exists() {
+                        fs::write(&edid_enabled_path, "1\n").map_err(|err| {
+                            annotate_vkms_io_error(
+                                err,
+                                "enabling vkms connector EDID",
+                                &edid_enabled_path,
+                            )
+                        })?;
+                    }
+                    VirtualDisplayModeStatus::AppliedViaConfigfsEdid
+                }
+                Err(err) => VirtualDisplayModeStatus::KernelDefaultModes {
+                    reason: format!(
+                        "requested {}x{}@{}Hz exceeds EDID 1.4 DTD limits ({err}); using kernel default modes",
+                        config.width, config.height, config.refresh_rate_hz
+                    ),
+                },
+            }
+        } else {
+            VirtualDisplayModeStatus::KernelDefaultModes {
+                reason: "kernel vkms configfs ABI does not expose connectors/connector0/edid; using kernel default drm_add_modes_noedid modes".to_string(),
+            }
+        };
+
         let enabled_path = device_dir.join("enabled");
         fs::write(&enabled_path, "1\n")
             .map_err(|err| annotate_vkms_io_error(err, "enabling vkms device", &enabled_path))?;
 
-        Ok(())
+        Ok(mode_status)
     })();
 
-    if let Err(err) = populate_result {
-        let _ = cleanup_vkms_device_dir(&device_dir, false);
-        return Err(err);
-    }
+    let mode_status = match populate_result {
+        Ok(status) => status,
+        Err(err) => {
+            let _ = cleanup_vkms_device_dir(&device_dir, false);
+            return Err(err);
+        }
+    };
 
     Ok(VirtualDisplayHandle {
         device_name: config.device_name.clone(),
@@ -334,6 +533,7 @@ where
         width: config.width,
         height: config.height,
         refresh_rate_hz: config.refresh_rate_hz,
+        mode_status,
     })
 }
 
@@ -788,5 +988,142 @@ mod tests {
         assert!(dup_err.to_string().contains("already exists"));
         assert!(existing_dir.is_dir());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do-not-delete");
+    }
+
+    #[test]
+    fn test_synthesize_vkms_edid_v14_validates_bounds_and_checksum() {
+        for (width, height, refresh_hz) in [(1920, 1080, 60), (2560, 1440, 120), (3840, 2160, 60)] {
+            let edid = synthesize_vkms_edid_v14(width, height, refresh_hz)
+                .expect("mode within EDID 1.4 DTD bounds should synthesize");
+            assert_eq!(edid.len(), VKMS_EDID_BLOCK_LEN);
+            assert_eq!(
+                &edid[0..8],
+                &[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]
+            );
+            assert_eq!(edid[18], 1);
+            assert_eq!(edid[19], 4);
+            let checksum_sum = edid.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+            assert_eq!(checksum_sum, 0, "EDID checksum modulo 256 must be zero");
+
+            let decoded_width = u32::from(edid[56]) | (u32::from(edid[58] >> 4) << 8);
+            let decoded_height = u32::from(edid[59]) | (u32::from(edid[61] >> 4) << 8);
+            assert_eq!(decoded_width, width);
+            assert_eq!(decoded_height, height);
+            assert_eq!(&edid[77..90], b"Perigee VKMS\n");
+        }
+
+        let wide_err = synthesize_vkms_edid_v14(7680, 4320, 60)
+            .expect_err("7680x4320@60 exceeds EDID 1.4 4095px DTD active limit");
+        assert!(wide_err.to_string().contains("4095"));
+
+        let pclk_err = synthesize_vkms_edid_v14(3840, 2160, 120)
+            .expect_err("3840x2160@120 exceeds EDID 1.4 655.35 MHz DTD pixel clock");
+        assert!(pclk_err.to_string().contains("655.35"));
+    }
+
+    #[test]
+    fn test_provision_vkms_device_applies_edid_when_configfs_attr_present_and_reports_fallback() {
+        let root = TempDirGuard::new("perigee-vkms-edid");
+
+        // (a) Standard tempdir without `connectors/connector0/edid`: must NOT create `edid`
+        // and must truthfully report fallback to kernel default modes.
+        let fallback_cfg = VirtualDisplayConfig {
+            device_name: "perigee-fallback".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_rate_hz: 60,
+        };
+        let fallback_handle = provision_vkms_device_at(root.path(), &fallback_cfg)
+            .expect("provisioning without connector0/edid should succeed");
+        assert!(
+            !fallback_handle
+                .device_dir
+                .join("connectors/connector0/edid")
+                .exists()
+        );
+        match &fallback_handle.mode_status {
+            VirtualDisplayModeStatus::KernelDefaultModes { reason } => {
+                assert!(reason.contains("drm_add_modes_noedid"));
+            }
+            other => panic!("expected KernelDefaultModes, got {other:?}"),
+        }
+        let fallback_msg = format_virtual_display_created(&fallback_handle);
+        assert!(fallback_msg.contains("requested 1920x1080@60Hz not applied:"));
+        teardown_vkms_device_at(root.path(), &fallback_cfg.device_name)
+            .expect("teardown of fallback device should succeed");
+        assert!(!fallback_handle.device_dir.exists());
+
+        // (b) Stub `connectors/connector0/edid` + `edid_enabled` present for 2560x1440@120:
+        // writes 128-byte EDID and "1\n", reports AppliedViaConfigfsEdid, and tears down cleanly.
+        let edid_cfg = VirtualDisplayConfig {
+            device_name: "perigee-edid".to_string(),
+            width: 2560,
+            height: 1440,
+            refresh_rate_hz: 120,
+        };
+        let edid_handle =
+            provision_vkms_device_at_with_hook(root.path(), &edid_cfg, |device_dir| {
+                let connector0 = device_dir.join("connectors/connector0");
+                fs::write(connector0.join("edid"), [])?;
+                fs::write(connector0.join("edid_enabled"), "0\n")?;
+                Ok(())
+            })
+            .expect("provisioning with stub connector0/edid should succeed");
+        assert_eq!(
+            edid_handle.mode_status,
+            VirtualDisplayModeStatus::AppliedViaConfigfsEdid
+        );
+        let expected_edid = synthesize_vkms_edid_v14(2560, 1440, 120).unwrap();
+        let written_edid = fs::read(edid_handle.device_dir.join("connectors/connector0/edid"))
+            .expect("edid attribute should be readable");
+        assert_eq!(written_edid, expected_edid);
+        assert_eq!(
+            fs::read_to_string(
+                edid_handle
+                    .device_dir
+                    .join("connectors/connector0/edid_enabled")
+            )
+            .unwrap(),
+            "1\n"
+        );
+        let edid_msg = format_virtual_display_created(&edid_handle);
+        assert!(edid_msg.contains("applied via configfs EDID: 2560x1440@120Hz"));
+        teardown_vkms_device_at(root.path(), &edid_cfg.device_name)
+            .expect("teardown of EDID device should succeed");
+        assert!(!edid_handle.device_dir.exists());
+
+        // (c) Stub `connectors/connector0/edid` present for 7680x4320@60 (exceeds EDID DTD):
+        // succeeds with KernelDefaultModes mentioning EDID DTD limits without writing `edid`.
+        let oversize_cfg = VirtualDisplayConfig {
+            device_name: "perigee-8k".to_string(),
+            width: 7680,
+            height: 4320,
+            refresh_rate_hz: 60,
+        };
+        let oversize_handle =
+            provision_vkms_device_at_with_hook(root.path(), &oversize_cfg, |device_dir| {
+                fs::write(device_dir.join("connectors/connector0/edid"), [])?;
+                Ok(())
+            })
+            .expect("provisioning with out-of-DTD mode should fall back cleanly");
+        match &oversize_handle.mode_status {
+            VirtualDisplayModeStatus::KernelDefaultModes { reason } => {
+                assert!(reason.contains("EDID 1.4 DTD"));
+            }
+            other => panic!("expected KernelDefaultModes for 8K mode, got {other:?}"),
+        }
+        let untouched_edid = fs::read(
+            oversize_handle
+                .device_dir
+                .join("connectors/connector0/edid"),
+        )
+        .unwrap();
+        assert!(
+            untouched_edid.is_empty(),
+            "edid attribute must not be written when synthesis fails"
+        );
+        teardown_vkms_device_at(root.path(), &oversize_cfg.device_name)
+            .expect("teardown of 8K fallback device should succeed");
+        assert!(!oversize_handle.device_dir.exists());
     }
 }

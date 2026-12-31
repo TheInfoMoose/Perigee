@@ -52,6 +52,8 @@ Live checks (Linux, run inside the Wayland session):
   outputs               List Wayland compositor outputs with geometry, refresh rate, and scale
   headless-check        Inspect kernel/DRM/vkms readiness for headless operation (no root)
   virtual-display       Provision or tear down a Linux vkms configfs virtual display
+                        (--width/--height/--refresh are applied via configfs EDID when
+                        exposed by the kernel; otherwise kernel default vkms modes apply)
 
 Options:
   --bind <ADDR>         UDP socket bind address (default: 127.0.0.1:4433, loopback-only)
@@ -956,14 +958,7 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                     refresh_rate_hz: *refresh_rate_hz,
                 };
                 let handle = crate::headless::provision_vkms_device(&config)?;
-                Ok(format!(
-                    "virtual-display created: {} at {} ({}x{}@{}Hz)",
-                    handle.device_name,
-                    handle.device_dir.display(),
-                    handle.width,
-                    handle.height,
-                    handle.refresh_rate_hz
-                ))
+                Ok(crate::headless::format_virtual_display_created(&handle))
             }
             HostTool::VirtualDisplayRemove { name } => {
                 crate::headless::teardown_vkms_device(name)?;
