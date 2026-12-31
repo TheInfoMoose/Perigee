@@ -114,3 +114,10 @@ title = "Propagate VideoFrameMessage.monitor_id through DecodedFrameSurface and 
 status = "closed"
 severity = "medium"
 created_at = "2026-12-31T02:39:29Z"
+
+[[items.tasks]]
+id = "TASK-0269"
+title = "Resolve session.rs corrupt AV1 test conflict with STEP 21B decode_optional buffering"
+status = "pending"
+severity = "high"
+created_at = "2026-12-31T17:49:07Z"
