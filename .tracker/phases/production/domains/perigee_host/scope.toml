@@ -351,7 +351,7 @@ created_at = "2026-12-31T02:08:04Z"
 [[items.tasks]]
 id = "TASK-0264"
 title = "Track captured monitor ID for layout_sink on resize (BUG-0134) and external OS layout changes (BUG-0136), and harden test_resize_request_rejects_invalid_and_clamps_standin_bounds (TASK-0262, FEAT-0008)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-31T02:39:29Z"
 
