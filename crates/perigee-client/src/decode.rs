@@ -590,6 +590,7 @@ fn extract_rgba_surface(
 
     Ok(DecodedFrameSurface {
         frame_index: frame.frame_id,
+        monitor_id: frame.monitor_id,
         width,
         height,
         format: PixelFormat::Rgba8,
@@ -653,6 +654,7 @@ impl VideoDecoder for ClientVideoDecoder {
         match frame.codec {
             VideoCodec::RawBgra => Ok(DecodedFrameSurface {
                 frame_index: frame.frame_id,
+                monitor_id: frame.monitor_id,
                 width: frame.width,
                 height: frame.height,
                 format: frame.format,
@@ -1327,5 +1329,34 @@ mod tests {
         assert_eq!(surface.format, PixelFormat::Rgba8);
         assert_eq!(surface.data.len(), 128 * 128 * 4);
         assert_eq!(surface.timestamp_us, 33_333);
+        assert_eq!(surface.monitor_id, 1);
+    }
+
+    #[test]
+    fn test_client_video_decoder_propagates_monitor_id() {
+        let frame = VideoFrameMessage {
+            frame_id: 7,
+            monitor_id: 2,
+            timestamp_us: 16_666,
+            codec: VideoCodec::RawBgra,
+            is_keyframe: true,
+            width: 4,
+            height: 4,
+            stride: 16,
+            format: PixelFormat::Bgra8,
+            payload: vec![0x42; 4 * 4 * 4],
+        };
+
+        let mut decoder = ClientVideoDecoder::new();
+        let surface = decoder
+            .decode(&frame)
+            .expect("ClientVideoDecoder should pass RawBgra through");
+        assert_eq!(surface.frame_index, 7);
+        assert_eq!(surface.monitor_id, 2);
+        assert_eq!(surface.width, 4);
+        assert_eq!(surface.height, 4);
+        assert_eq!(surface.format, PixelFormat::Bgra8);
+        assert_eq!(surface.data.len(), 4 * 4 * 4);
+        assert_eq!(surface.timestamp_us, 16_666);
     }
 }

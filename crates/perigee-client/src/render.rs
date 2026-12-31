@@ -49,6 +49,8 @@ pub const MAX_TEXTURE_DIMENSION_2D: u32 = 16_384;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedFrameSurface {
     pub frame_index: u64,
+    /// Remote monitor ID reported on the source [`perigee_protocol::VideoFrameMessage`] (`0` when unspecified).
+    pub monitor_id: u32,
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
@@ -996,6 +998,7 @@ mod tests {
         // DecodedFrameSurface validation and plane repacking to 256-byte alignment
         let surface = DecodedFrameSurface {
             frame_index: 42,
+            monitor_id: 1,
             width: 100,
             height: 4,
             format: PixelFormat::Rgba8,

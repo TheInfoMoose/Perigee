@@ -549,9 +549,13 @@ fn quantize_scale_factor(scale_factor: f32) -> u32 {
     (scale_factor * 1000.0).round() as u32
 }
 
-/// Selects the active remote monitor ID from the latest topology snapshot:
-/// primary monitor if present, otherwise the first monitor, otherwise `0`.
-fn select_active_monitor_id(monitors: &[MonitorInfo]) -> u32 {
+/// Selects the active remote monitor ID: prefers a non-zero streamed monitor ID reported on
+/// decoded video frames, otherwise falls back to the primary monitor from topology, otherwise
+/// the first monitor, otherwise `0`.
+fn select_active_monitor_id(monitors: &[MonitorInfo], streamed_monitor_id: Option<u32>) -> u32 {
+    if let Some(id) = streamed_monitor_id.filter(|&id| id > 0) {
+        return id;
+    }
     monitors
         .iter()
         .find(|m| m.is_primary)
@@ -566,6 +570,7 @@ struct ViewerViewportState {
     surface_size: (u32, u32),
     scale_factor: f32,
     active_monitor_id: u32,
+    streamed_monitor_id: Option<u32>,
     pending_resize_due: Option<Instant>,
     last_sent_resize: Option<(u32, u32, u32, u32)>,
     is_minimized: bool,
@@ -606,6 +611,7 @@ impl ViewerViewportState {
             },
             scale_factor: 1.0,
             active_monitor_id: 0,
+            streamed_monitor_id: None,
             pending_resize_due: None,
             last_sent_resize: None,
             is_minimized,
@@ -694,7 +700,7 @@ impl ViewerViewportState {
         };
         let next_monitor_id = {
             let monitors = rx.borrow_and_update();
-            select_active_monitor_id(&monitors)
+            select_active_monitor_id(&monitors, self.streamed_monitor_id)
         };
         if next_monitor_id != self.active_monitor_id {
             self.active_monitor_id = next_monitor_id;
@@ -802,9 +808,33 @@ impl ViewerViewportState {
         is_viewer_exit_chord(physical_key, logical_key, self.modifiers, state)
     }
 
+    fn record_streamed_monitor_at(&mut self, monitor_id: u32, now: Instant) -> bool {
+        if monitor_id == 0 {
+            return false;
+        }
+        self.streamed_monitor_id = Some(monitor_id);
+        if self.active_monitor_id != monitor_id {
+            self.active_monitor_id = monitor_id;
+            if self.scaling_mode == ViewerScalingMode::Native && self.can_render() {
+                self.pending_resize_due = Some(now);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     fn drain_latest_frame(
         &mut self,
         frame_rx: &mut tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+    ) -> FrameDrainOutcome {
+        self.drain_latest_frame_at(frame_rx, Instant::now())
+    }
+
+    fn drain_latest_frame_at(
+        &mut self,
+        frame_rx: &mut tokio::sync::mpsc::Receiver<DecodedFrameSurface>,
+        now: Instant,
     ) -> FrameDrainOutcome {
         let mut latest: Option<DecodedFrameSurface> = None;
         let mut disconnected = false;
@@ -827,6 +857,7 @@ impl ViewerViewportState {
 
         let mut title_changed = false;
         if let Some(ref frame) = latest {
+            let _ = self.record_streamed_monitor_at(frame.monitor_id, now);
             let new_size = Some((frame.width, frame.height));
             if self.last_frame_size != new_size {
                 self.last_frame_size = new_size;
@@ -900,10 +931,13 @@ impl ViewerViewportState {
                 ViewerConnectionState::Reconnecting { .. }
             ) && matches!(next, ViewerConnectionState::Connected);
             self.connection_state = next;
-            if reconnected && self.scaling_mode == ViewerScalingMode::Native {
-                self.last_sent_resize = None;
-                if self.can_render() {
-                    self.pending_resize_due = Some(now);
+            if reconnected {
+                self.streamed_monitor_id = None;
+                if self.scaling_mode == ViewerScalingMode::Native {
+                    self.last_sent_resize = None;
+                    if self.can_render() {
+                        self.pending_resize_due = Some(now);
+                    }
                 }
             }
             true
@@ -1462,6 +1496,7 @@ impl ApplicationHandler for ViewerApp {
                 );
                 if let Some(frame) = self.pending_frame.take() {
                     self.state.last_frame_size = Some((frame.width, frame.height));
+                    let _ = self.state.record_streamed_monitor_at(frame.monitor_id, now);
                     gpu.window.set_title(&self.state.current_title());
                     if let Err(err) = gpu.upload_frame(&frame) {
                         warn!(error = %err, "Failed to upload initial pending frame");
@@ -2344,6 +2379,7 @@ mod tests {
             frame_tx
                 .try_send(DecodedFrameSurface {
                     frame_index,
+                    monitor_id: 1,
                     width: 640,
                     height: 360,
                     format: PixelFormat::Rgba8,
@@ -2496,7 +2532,7 @@ mod tests {
         );
 
         // Non-primary fallback selects first monitor; empty selects 0.
-        assert_eq!(select_active_monitor_id(&[]), 0);
+        assert_eq!(select_active_monitor_id(&[], None), 0);
         let fallback_monitors = vec![MonitorInfo {
             monitor_id: 3,
             name: "DP-1".to_string(),
@@ -2508,7 +2544,7 @@ mod tests {
             scale_factor: 1.0,
             is_primary: false,
         }];
-        assert_eq!(select_active_monitor_id(&fallback_monitors), 3);
+        assert_eq!(select_active_monitor_id(&fallback_monitors, None), 3);
 
         // Publish topology with a non-zero primary monitor ID.
         topology_tx
@@ -2587,6 +2623,163 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 scale_factor: 1.75,
+            }
+        );
+        assert!(resize_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_native_scaling_prefers_streamed_non_primary_monitor_and_resets_on_reconnect() {
+        let t0 = Instant::now();
+        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::channel::<ViewerResizeCommand>(8);
+        let (status_tx, mut status_rx) =
+            tokio::sync::watch::channel(ViewerConnectionState::Connected);
+        let (topology_tx, mut topology_rx) = tokio::sync::watch::channel(Vec::<MonitorInfo>::new());
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<DecodedFrameSurface>(8);
+
+        let mut state = ViewerViewportState::new_with_scaling(
+            "Perigee - example.com".to_string(),
+            (1280, 720),
+            ViewerScalingMode::Native,
+        );
+        let _ = state.handle_initial_viewport_at(1280, 720, 1.0, t0);
+
+        let two_monitors = vec![
+            MonitorInfo {
+                monitor_id: 1,
+                name: "DP-1".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_rate_hz: 60,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorInfo {
+                monitor_id: 2,
+                name: "HDMI-1".to_string(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_rate_hz: 60,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ];
+
+        // Pre-frame-1 topology selects primary monitor 1 and emits monitor_id == 1.
+        topology_tx
+            .send(two_monitors.clone())
+            .expect("send initial topology");
+        assert!(state.poll_topology_at(Some(&mut topology_rx), t0));
+        assert_eq!(state.active_monitor_id, 1);
+        assert!(state.flush_pending_resize_at(Some(&resize_tx), t0));
+        assert_eq!(
+            resize_rx.try_recv().expect("pre-frame-1 primary resize"),
+            ViewerResizeCommand {
+                monitor_id: 1,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.0,
+            }
+        );
+
+        // Draining a frame from non-primary monitor 2 updates active_monitor_id to 2 and
+        // flushes an immediate resize command targeting monitor 2.
+        let t1 = t0 + Duration::from_millis(50);
+        frame_tx
+            .try_send(DecodedFrameSurface {
+                frame_index: 1,
+                monitor_id: 2,
+                width: 1920,
+                height: 1080,
+                format: PixelFormat::Rgba8,
+                data: vec![0u8; 4],
+                timestamp_us: 16_666,
+            })
+            .expect("send streamed frame");
+        let outcome = state.drain_latest_frame_at(&mut frame_rx, t1);
+        assert!(outcome.latest.is_some());
+        assert_eq!(state.active_monitor_id, 2);
+        assert_eq!(state.streamed_monitor_id, Some(2));
+        assert!(state.flush_pending_resize_at(Some(&resize_tx), t1));
+        assert_eq!(
+            resize_rx.try_recv().expect("streamed monitor resize"),
+            ViewerResizeCommand {
+                monitor_id: 2,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.0,
+            }
+        );
+
+        // Subsequent topology update with monitor 1 primary keeps active_monitor_id == 2.
+        let t2 = t1 + Duration::from_millis(50);
+        topology_tx
+            .send(two_monitors)
+            .expect("send follow-up topology");
+        assert!(!state.poll_topology_at(Some(&mut topology_rx), t2));
+        assert_eq!(state.active_monitor_id, 2);
+
+        // A frame with unspecified monitor_id (0) does not clobber streamed monitor 2.
+        let t3 = t2 + Duration::from_millis(50);
+        frame_tx
+            .try_send(DecodedFrameSurface {
+                frame_index: 2,
+                monitor_id: 0,
+                width: 1920,
+                height: 1080,
+                format: PixelFormat::Rgba8,
+                data: vec![0u8; 4],
+                timestamp_us: 33_333,
+            })
+            .expect("send unspecified monitor frame");
+        let _ = state.drain_latest_frame_at(&mut frame_rx, t3);
+        assert_eq!(state.active_monitor_id, 2);
+        assert_eq!(state.streamed_monitor_id, Some(2));
+        assert!(!state.flush_pending_resize_at(Some(&resize_tx), t3));
+        assert!(resize_rx.try_recv().is_err());
+
+        // Reconnecting -> Connected resets streamed_monitor_id so a post-reconnect [1 primary]
+        // topology selects monitor 1.
+        let t4 = t3 + Duration::from_millis(50);
+        status_tx
+            .send(ViewerConnectionState::Reconnecting { attempt: 1 })
+            .expect("send reconnecting");
+        assert!(state.poll_connection_state_at(Some(&mut status_rx), t4));
+
+        let t5 = t4 + Duration::from_millis(50);
+        status_tx
+            .send(ViewerConnectionState::Connected)
+            .expect("send connected");
+        assert!(state.poll_connection_state_at(Some(&mut status_rx), t5));
+        assert_eq!(state.streamed_monitor_id, None);
+
+        topology_tx
+            .send(vec![MonitorInfo {
+                monitor_id: 1,
+                name: "DP-1".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_rate_hz: 60,
+                scale_factor: 1.0,
+                is_primary: true,
+            }])
+            .expect("send post-reconnect topology");
+        assert!(state.poll_topology_at(Some(&mut topology_rx), t5));
+        assert_eq!(state.active_monitor_id, 1);
+        assert!(state.flush_pending_resize_at(Some(&resize_tx), t5));
+        assert_eq!(
+            resize_rx.try_recv().expect("post-reconnect primary resize"),
+            ViewerResizeCommand {
+                monitor_id: 1,
+                width: 1280,
+                height: 720,
+                scale_factor: 1.0,
             }
         );
         assert!(resize_rx.try_recv().is_err());

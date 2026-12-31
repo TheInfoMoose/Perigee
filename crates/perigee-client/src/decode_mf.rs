@@ -1069,6 +1069,7 @@ mod win_mf {
                     let bgra = nv12_to_bgra8(&nv12, self.width, self.height, self.stride)?;
                     Ok(PullDecodeOutputResult::Produced(DecodedFrameSurface {
                         frame_index: frame.frame_id,
+                        monitor_id: frame.monitor_id,
                         width: self.width,
                         height: self.height,
                         format: PixelFormat::Bgra8,

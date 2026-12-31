@@ -1316,6 +1316,7 @@ mod tests {
             } else {
                 Ok(Some(DecodedFrameSurface {
                     frame_index: frame.frame_id,
+                    monitor_id: frame.monitor_id,
                     width: frame.width,
                     height: frame.height,
                     format: PixelFormat::Bgra8,
