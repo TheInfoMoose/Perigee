@@ -4,15 +4,15 @@ Dedicated operator runbook for host-only, CI, and live hardware verification gat
 
 ---
 
-## `[USER] 20H` — Phase 20 Cross-Platform CI, Headless `vkms` / Client-Native Scaling & Carried-Over Live Windows/Linux Verification
+## `[USER] 20BE` — Phase 20 + Phase 20b Cross-Platform CI, Headless `vkms` / Client-Native Scaling & Carried-Over Live Windows/Linux Verification
 
-**Covers:** `FEAT-0008` (Phase 20) plus carried-over `[USER] 19BD` live Windows/Linux hardware checks (`BUG-0076`, `BUG-0113`, `BUG-0114`, `BUG-0118`, `BUG-0121`, `BUG-0129`, `BUG-0130`, `FEAT-0005`, `FEAT-0006`, `FEAT-0010`).
+**Covers:** `FEAT-0008` (Phase 20 + Phase 20b fixes `BUG-0134`, `BUG-0135`, `BUG-0136`, `BUG-0137`, `TASK-0262`) plus carried-over `[USER] 19BD` live Windows/Linux hardware checks (`BUG-0076`, `BUG-0113`, `BUG-0114`, `BUG-0118`, `BUG-0121`, `BUG-0129`, `BUG-0130`, `FEAT-0005`, `FEAT-0006`, `FEAT-0010`).
 
 **Prerequisites:**
-- Phase 20 automated steps (`STEP 20A`–`STEP 20G`) are committed on `main`.
+- Phase 20 (`STEP 20A`–`STEP 20G`) and Phase 20b (`STEP 20BA`–`STEP 20BD`) automated steps are committed on `main`.
 - **Starting point:** A terminal on your Linux development workstation in the repository root `/srv/devshare/Perigee`.
 
-### Step 1: Push Phase 20 commits to `origin/main`
+### Step 1: Push Phase 20 and Phase 20b commits to `origin/main`
 
 Run from `/srv/devshare/Perigee`:
 
@@ -53,7 +53,7 @@ If `vkms module: not loaded` or `vkms configfs: not available`, load `vkms` and 
 sudo modprobe vkms
 ```
 
-Create a reversible `perigee0` virtual display via configfs:
+Create a reversible `perigee0` virtual display via configfs and confirm the CLI output truthfully reports whether configfs EDID was applied or kernel default `drm_add_modes_noedid` modes remain active (`BUG-0135`):
 
 ```bash
 sudo ./target/release/perigee-host virtual-display create --name perigee0 --width 1920 --height 1080 --refresh 60
@@ -105,9 +105,10 @@ cargo run --locked -p perigee-cli -- connect <windows-target> --window --scaling
 
 Validate:
 1. Initial desktop renders smoothly in the `wgpu` viewport.
-2. Resize the viewer window to a standard mode supported by the Windows display/virtual display (e.g., `1280x720` or `1920x1080`); wait ~250 ms after releasing the drag and confirm the Windows display switches mode cleanly without disconnecting, and pointer clicks remain accurately aligned.
-3. Resize to an unsupported arbitrary window size and confirm the session continues seamlessly with aspect-preserving letterboxing.
-4. Exit the viewer (`Ctrl+Alt+Shift+Q`) and stop the interactive `perigee-host.exe` (`Ctrl+C`).
+2. Resize the viewer window to a standard mode supported by the Windows display/virtual display (e.g., `1280x720` or `1920x1080`); wait ~250 ms after releasing the drag and confirm the Windows display switches mode cleanly without disconnecting or spurious `scale_factor` flip-flops (`BUG-0137`), and pointer clicks remain accurately aligned.
+3. If your Windows host has multiple monitors, test starting `perigee-host.exe --media live --codec av1 --output 1` and verify `--scaling native` resizes only monitor 2 and keeps mouse clicks aligned on monitor 2 (`BUG-0134`).
+4. Resize to an unsupported arbitrary window size and confirm the session continues seamlessly with aspect-preserving letterboxing.
+5. Exit the viewer (`Ctrl+Alt+Shift+Q`) and stop the interactive `perigee-host.exe` (`Ctrl+C`).
 
 ### Step 6: Install and verify `PerigeeHost` as `LocalSystem` WTS service (`BUG-0076`, `BUG-0129`, `BUG-0130`, `FEAT-0010`)
 
@@ -155,11 +156,11 @@ Connect from Windows (`perigee tui` or `perigee connect --window --reconnect`) t
 2. Auto-reconnect on Linux host restart (confirming viewer reconnects and re-syncs native scaling when `--scaling native` is active).
 3. Bidirectional clipboard sync (text and image) between Linux host and Windows client.
 
-*(Note: Once `[USER] 20H` passes and Phase 20 review closes `FEAT-0008` and verified live items, `TASK-0233` `v0.1.0-rc1` cut and Nebulous `production` → `post_production` transition will be unblocked.)*
+*(Note: Once `[USER] 20BE` passes and Phase 20b review closes `FEAT-0008`, `BUG-0134`–`BUG-0137`, `TASK-0262`, and verified live items, `TASK-0233` `v0.1.0-rc1` cut and Nebulous `production` → `post_production` transition will be unblocked.)*
 
-### Step 8: Hand off to Phase 20 Review
+### Step 8: Hand off to Phase 20b Review
 
 **Expected end state of Step 7:** All CI jobs and live verification checks have completed (or any failure logs have been captured).
 **Context:** Fresh `Neon High` session in `/srv/devshare/Perigee`.
 
-Run `/phase-review` in a fresh `Neon High` session to review Phase 20 and close verified items.
+Run `/phase-review` in a fresh `Neon High` session to review Phase 20b and close verified items.

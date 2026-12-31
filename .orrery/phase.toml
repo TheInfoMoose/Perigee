@@ -1,35 +1,23 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "20"
+phase = "20b"
 
 [[queue]]
-step = "20A"
-item = "TASK-0255"
+step = "20BA"
+item = "TASK-0263"
 
 [[queue]]
-step = "20B"
-item = "TASK-0256"
+step = "20BB"
+item = "TASK-0264"
 
 [[queue]]
-step = "20C"
-item = "TASK-0257"
+step = "20BC"
+item = "TASK-0265"
 
 [[queue]]
-step = "20D"
-item = "TASK-0258"
+step = "20BD"
+item = "TASK-0266"
 
 [[queue]]
-step = "20E"
-item = "TASK-0259"
-
-[[queue]]
-step = "20F"
-item = "TASK-0260"
-
-[[queue]]
-step = "20G"
-item = "TASK-0261"
-
-[[queue]]
-user = "20H"
-title = "Push Phase 20 commits, confirm green cross-platform CI/Clippy, and run live Linux vkms virtual-display + client-native scaling (FEAT-0008) plus carried-over Windows LocalSystem WTS service (BUG-0076, BUG-0129, BUG-0130, FEAT-0010) & Linux/Windows TUI/streaming checks (BUG-0113, BUG-0114, BUG-0118, BUG-0121, FEAT-0005, FEAT-0006) per USER_STEPS.md"
+user = "20BE"
+title = "Push Phase 20 + Phase 20b commits, confirm green cross-platform CI/Clippy, and run live Linux vkms virtual-display + client-native scaling (FEAT-0008, BUG-0134–BUG-0137) plus carried-over Windows LocalSystem WTS service (BUG-0076, BUG-0129, BUG-0130, FEAT-0010) & Linux/Windows TUI/streaming checks (BUG-0113, BUG-0114, BUG-0118, BUG-0121, FEAT-0005, FEAT-0006) per USER_STEPS.md"
