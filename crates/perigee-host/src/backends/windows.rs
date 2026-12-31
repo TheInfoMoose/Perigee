@@ -541,6 +541,63 @@ pub fn select_best_win32_display_mode(
     best
 }
 
+/// Authoritative post-resize geometry and scale factor resolved from enumerated Windows outputs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedDxgiMonitorState {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate_hz: u32,
+    pub scale_factor: f32,
+}
+
+/// Validates that a live DXGI resize request targets the currently captured monitor and resolves
+/// its DXGI output index.
+///
+/// `requested_monitor_id == 0` targets the currently captured monitor by convention. Any non-zero
+/// `requested_monitor_id` that does not match `captured_display_id` is rejected so a single-output
+/// capturer never mutates an uncaptured physical display.
+pub fn resolve_dxgi_resize_target_index(
+    requested_monitor_id: u32,
+    captured_display_id: u32,
+    target_output_index: usize,
+) -> std::result::Result<usize, String> {
+    if requested_monitor_id == 0 || requested_monitor_id == captured_display_id {
+        Ok(target_output_index)
+    } else {
+        Err(format!(
+            "Windows DXGI live resize rejected: requested monitor_id={requested_monitor_id} does not match captured display_id={captured_display_id}"
+        ))
+    }
+}
+
+/// Resolves the authoritative post-resize geometry and scale factor for the captured DXGI monitor
+/// from freshly enumerated Windows outputs, falling back to `fallback` when absent.
+pub fn resolve_refreshed_dxgi_monitor_state(
+    refreshed_monitors: &[MonitorInfo],
+    display_id: u32,
+    target_output_index: usize,
+    fallback: ResolvedDxgiMonitorState,
+) -> ResolvedDxgiMonitorState {
+    if let Some(selected) = refreshed_monitors
+        .iter()
+        .find(|m| m.monitor_id == display_id)
+        .or_else(|| refreshed_monitors.get(target_output_index))
+    {
+        ResolvedDxgiMonitorState {
+            origin_x: selected.x,
+            origin_y: selected.y,
+            width: selected.width,
+            height: selected.height,
+            refresh_rate_hz: selected.refresh_rate_hz,
+            scale_factor: selected.scale_factor,
+        }
+    } else {
+        fallback
+    }
+}
+
 /// Enumerates all desktop-attached Windows DXGI outputs across all adapters.
 ///
 /// On non-Windows platforms this fails closed with an error.
@@ -1216,7 +1273,7 @@ impl FrameCapturer for WindowsDxgiCapturer {
         height: u32,
         scale_factor: f32,
     ) -> Result<ResizeOutcome> {
-        let (width, height, scale_factor) =
+        let (width, height, _scale_factor) =
             validate_and_normalize_resize_request(width, height, scale_factor)?;
 
         if !self.live_mode {
@@ -1228,11 +1285,11 @@ impl FrameCapturer for WindowsDxgiCapturer {
 
         #[cfg(target_os = "windows")]
         {
-            self.apply_live_resize_request(monitor_id, width, height, scale_factor)
+            self.apply_live_resize_request(monitor_id, width, height)
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (monitor_id, width, height, scale_factor);
+            let _ = (monitor_id, width, height);
             Ok(ResizeOutcome::Unsupported(
                 "Windows DXGI live display resize is only available on Windows".to_string(),
             ))
@@ -1247,7 +1304,6 @@ impl WindowsDxgiCapturer {
         monitor_id: u32,
         width: u32,
         height: u32,
-        scale_factor: f32,
     ) -> Result<ResizeOutcome> {
         use windows::Win32::Graphics::Gdi::{
             CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL,
@@ -1255,6 +1311,15 @@ impl WindowsDxgiCapturer {
             EnumDisplaySettingsW,
         };
         use windows::core::PCWSTR;
+
+        let target_idx = match resolve_dxgi_resize_target_index(
+            monitor_id,
+            self.display_id,
+            self.target_output_index,
+        ) {
+            Ok(idx) => idx,
+            Err(reason) => return Ok(ResizeOutcome::Unsupported(reason)),
+        };
 
         let entries = enumerate_dxgi_adapters_and_outputs()?;
         let attached: Vec<_> = entries
@@ -1264,11 +1329,6 @@ impl WindowsDxgiCapturer {
             })
             .collect();
 
-        let target_idx = if monitor_id > 0 {
-            (monitor_id - 1) as usize
-        } else {
-            self.target_output_index
-        };
         let Some((_, target_output, _)) = attached.get(target_idx) else {
             return Ok(ResizeOutcome::Unsupported(format!(
                 "Windows DXGI output index {target_idx} (monitor_id={monitor_id}) not found"
@@ -1350,50 +1410,35 @@ impl WindowsDxgiCapturer {
         // Drop stale DXGI duplication session so the next capture re-acquires at the new mode.
         self.live_session = None;
 
-        let mut refreshed_monitors = enumerate_windows_outputs()?;
-        let target_monitor_id = (target_idx as u32).saturating_add(1);
-        for monitor in &mut refreshed_monitors {
-            if monitor.monitor_id == target_monitor_id {
-                monitor.scale_factor = scale_factor;
-            }
-        }
-
-        let (selected_x, selected_y, selected_w, selected_h, selected_hz) = if let Some(selected) =
-            refreshed_monitors
-                .iter()
-                .find(|m| m.monitor_id == self.display_id)
-                .or_else(|| refreshed_monitors.get(self.target_output_index))
-        {
-            (
-                selected.x,
-                selected.y,
-                selected.width,
-                selected.height,
-                selected.refresh_rate_hz,
-            )
-        } else {
-            (
-                self.origin_x,
-                self.origin_y,
-                best_mode.width,
-                best_mode.height,
-                best_mode.refresh_rate_hz.clamp(1, 500),
-            )
+        let refreshed_monitors = enumerate_windows_outputs()?;
+        let fallback = ResolvedDxgiMonitorState {
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
+            width: best_mode.width,
+            height: best_mode.height,
+            refresh_rate_hz: best_mode.refresh_rate_hz.clamp(1, 500),
+            scale_factor: self.scale_factor,
         };
+        let next_state = resolve_refreshed_dxgi_monitor_state(
+            &refreshed_monitors,
+            self.display_id,
+            self.target_output_index,
+            fallback,
+        );
 
         let mut next_surface = WindowsDxgiSurfaceDescriptor::new_bgra8(
             self.surface.output_index,
-            selected_w,
-            selected_h,
+            next_state.width,
+            next_state.height,
         )?;
         next_surface.is_shared_nt_handle = self.surface.is_shared_nt_handle;
         next_surface.desktop_image_in_system_memory = self.surface.desktop_image_in_system_memory;
 
-        self.origin_x = selected_x;
-        self.origin_y = selected_y;
+        self.origin_x = next_state.origin_x;
+        self.origin_y = next_state.origin_y;
         self.surface = next_surface;
-        self.refresh_rate_hz = selected_hz;
-        self.scale_factor = scale_factor;
+        self.refresh_rate_hz = next_state.refresh_rate_hz;
+        self.scale_factor = next_state.scale_factor;
         self.monitors = refreshed_monitors;
 
         Ok(ResizeOutcome::Applied(self.monitors.clone()))
@@ -3795,5 +3840,67 @@ mod tests {
         );
         // Invalid dimensions still fail validation before live-mode check.
         assert!(capturer.apply_resize_request(1, 100, 100, 1.0).is_err());
+    }
+
+    #[test]
+    fn test_dxgi_resize_target_guard_and_refreshed_scale_preservation() {
+        assert_eq!(resolve_dxgi_resize_target_index(0, 2, 1), Ok(1));
+        assert_eq!(resolve_dxgi_resize_target_index(2, 2, 1), Ok(1));
+
+        let mismatch_err = resolve_dxgi_resize_target_index(1, 2, 1)
+            .expect_err("resize targeting uncaptured monitor must be rejected");
+        assert!(
+            mismatch_err.contains('1') && mismatch_err.contains('2'),
+            "expected mismatch error to mention both requested (1) and captured (2) IDs, got: {mismatch_err}"
+        );
+
+        let refreshed_monitors = vec![
+            MonitorInfo {
+                monitor_id: 1,
+                name: "DISPLAY1".to_string(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.5,
+                refresh_rate_hz: 144,
+                is_primary: true,
+            },
+            MonitorInfo {
+                monitor_id: 2,
+                name: "DISPLAY2".to_string(),
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                refresh_rate_hz: 60,
+                is_primary: false,
+            },
+        ];
+        let fallback = ResolvedDxgiMonitorState {
+            origin_x: 2560,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_rate_hz: 60,
+            scale_factor: 1.75,
+        };
+
+        let resolved = resolve_refreshed_dxgi_monitor_state(&refreshed_monitors, 2, 1, fallback);
+        assert_eq!(
+            resolved,
+            ResolvedDxgiMonitorState {
+                origin_x: 2560,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_rate_hz: 60,
+                scale_factor: 1.0,
+            }
+        );
+
+        let empty_resolved = resolve_refreshed_dxgi_monitor_state(&[], 2, 1, fallback);
+        assert_eq!(empty_resolved, fallback);
     }
 }
