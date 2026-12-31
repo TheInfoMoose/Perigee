@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0267"
 type = "task"
 title = "Constrain Windows Media Foundation H.264 encoding to zero-reorder Baseline (MF_MT_MPEG2_PROFILE = eAVEncH264VProfile_Base, CODECAPI_AVEncMPVDefaultBPictureCount = 0) and cache/prepend Annex-B SPS+PPS parameter sets on mid-stream keyframe/IDR payloads (FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_host"
 created_at = "2026-12-31T17:32:43Z"
-updated_at = "2026-12-31T17:32:43Z"
+updated_at = "2026-12-31T17:44:10Z"
 source_ref = "STEP 21A"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0267@2026-12-31T17:39:07Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2026-12-31"
+commit = "e224a26"
+summary = "STEP 21A: Constrain Windows Media Foundation H.264 encoding to zero-reorder Baseline and prepend cached Annex-B SPS+PPS on mid-stream keyframes (phased check PASS)"

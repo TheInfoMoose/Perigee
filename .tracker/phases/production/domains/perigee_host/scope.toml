@@ -372,6 +372,6 @@ created_at = "2026-12-31T02:39:29Z"
 [[items.tasks]]
 id = "TASK-0267"
 title = "Constrain Windows Media Foundation H.264 encoding to zero-reorder Baseline (MF_MT_MPEG2_PROFILE = eAVEncH264VProfile_Base, CODECAPI_AVEncMPVDefaultBPictureCount = 0) and cache/prepend Annex-B SPS+PPS parameter sets on mid-stream keyframe/IDR payloads (FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-31T17:32:43Z"
