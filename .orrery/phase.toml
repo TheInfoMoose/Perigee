@@ -1,23 +1,15 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "20b"
+phase = "21"
 
 [[queue]]
-step = "20BA"
-item = "TASK-0263"
+step = "21A"
+item = "TASK-0267"
 
 [[queue]]
-step = "20BB"
-item = "TASK-0264"
+step = "21B"
+item = "TASK-0268"
 
 [[queue]]
-step = "20BC"
-item = "TASK-0265"
-
-[[queue]]
-step = "20BD"
-item = "TASK-0266"
-
-[[queue]]
-user = "20BE"
-title = "Push Phase 20 + Phase 20b commits, confirm green cross-platform CI/Clippy, and run live Linux vkms virtual-display + client-native scaling (FEAT-0008, BUG-0134–BUG-0137) plus carried-over Windows LocalSystem WTS service (BUG-0076, BUG-0129, BUG-0130, FEAT-0010) & Linux/Windows TUI/streaming checks (BUG-0113, BUG-0114, BUG-0118, BUG-0121, FEAT-0005, FEAT-0006) per USER_STEPS.md"
+user = "21C"
+title = "Verify live Windows MF H.264 -> Linux vah264dec sustained streaming + dynamic resize (2560x1440 -> 1280x720, zero 2 s timeout stalls) plus carried-over [USER] 20BE live items (BUG-0076, BUG-0113, BUG-0114, BUG-0118, BUG-0121, BUG-0129, BUG-0130, BUG-0134, BUG-0135, BUG-0137, FEAT-0005, FEAT-0006, FEAT-0008, FEAT-0010) on pre-built CI/Dev-PC artifacts per USER_STEPS.md"

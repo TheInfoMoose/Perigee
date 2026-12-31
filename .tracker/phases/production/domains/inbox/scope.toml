@@ -133,3 +133,10 @@ title = "Add ScalingMode field to ProfileFormState/ProfileFormField, show scalin
 status = "closed"
 severity = "medium"
 created_at = "2026-12-30T15:32:28Z"
+
+[[items.tasks]]
+id = "TASK-0268"
+title = "Implement VideoDecoder::decode_optional on Linux GstreamerVideoDecoder (delegated via GstreamerAv1Decoder + ClientVideoDecoder) with bounded non-error buffering tolerance, h264parse SPS/PPS retention, latest-sample draining, bounded stall recovery, and sustained + dynamic-resize H.264 loopback tests (FEAT-0010, FEAT-0008)"
+status = "open"
+severity = "medium"
+created_at = "2026-12-31T17:32:43Z"
