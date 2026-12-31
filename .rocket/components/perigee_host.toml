@@ -86,7 +86,7 @@ external_id = "FEAT-0012"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_host"
-title = "Completed 53 implementation steps"
+title = "Completed 56 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -202,7 +202,7 @@ status = "pending"
 [[external_tasks]]
 external_id = "BUG-0136"
 title = "External OS monitor layout changes do not refresh host input injector layout_sink"
-status = "pending"
+status = "complete"
 
 [[external_tasks]]
 external_id = "BUG-0137"
@@ -227,9 +227,4 @@ status = "pending"
 [[external_tasks]]
 external_id = "TASK-0251"
 title = "Match WindowsWorkerCapturer::is_live_display() to active worker state (current.is_some()) and assert idle/active transitions in unit tests"
-status = "pending"
-
-[[external_tasks]]
-external_id = "TASK-0262"
-title = "Harden test_resize_request_rejects_invalid_and_clamps_standin_bounds to assert post-resize clamped frame"
 status = "pending"
