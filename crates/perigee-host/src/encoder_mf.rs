@@ -125,6 +125,199 @@ pub fn resolve_mf_clean_point(clean_point_attr: Option<u32>) -> bool {
     matches!(clean_point_attr, Some(v) if v != 0)
 }
 
+/// H.264 Baseline profile identifier (`eAVEncH264VProfile_Base` = 66).
+pub const H264_BASELINE_PROFILE_ID: u32 = 66;
+
+/// Default B-picture count forced on Media Foundation H.264 encoders for zero-reorder low latency.
+pub const H264_ZERO_B_PICTURE_COUNT: u32 = 0;
+
+/// Returns `Some(H264_BASELINE_PROFILE_ID)` for `VideoCodec::H264` and `None` for other codecs.
+pub fn mf_h264_zero_reorder_profile(codec: VideoCodec) -> Option<u32> {
+    match codec {
+        VideoCodec::H264 => Some(H264_BASELINE_PROFILE_ID),
+        VideoCodec::AV1 | VideoCodec::RawBgra => None,
+    }
+}
+
+const H264_NAL_TYPE_IDR: u8 = 5;
+const H264_NAL_TYPE_SPS: u8 = 7;
+const H264_NAL_TYPE_PPS: u8 = 8;
+const H264_NAL_TYPE_AUD: u8 = 9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AnnexBNalUnit {
+    start: usize,
+    end: usize,
+    nal_type: u8,
+}
+
+fn parse_annex_b_nal_units(payload: &[u8]) -> Vec<AnnexBNalUnit> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i < payload.len() {
+        if i + 4 <= payload.len() && payload[i..i + 4] == [0, 0, 0, 1] {
+            starts.push((i, 4usize));
+            i += 4;
+        } else if i + 3 <= payload.len() && payload[i..i + 3] == [0, 0, 1] {
+            starts.push((i, 3usize));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut nals = Vec::with_capacity(starts.len());
+    for (idx, &(start, sc_len)) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).map_or(payload.len(), |&(next, _)| next);
+        let header_pos = start + sc_len;
+        if header_pos < end {
+            nals.push(AnnexBNalUnit {
+                start,
+                end,
+                nal_type: payload[header_pos] & 0x1F,
+            });
+        }
+    }
+    nals
+}
+
+/// Caches Annex-B H.264 SPS (NAL type 7) and PPS (NAL type 8) parameter sets extracted from
+/// encoded access units and prepends missing parameter sets onto mid-stream keyframe / IDR
+/// access units so decoders always receive self-contained IDR recovery frames.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct H264AnnexBParamSetCache {
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl H264AnnexBParamSetCache {
+    /// Creates an empty parameter-set cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears any cached SPS and PPS parameter sets.
+    pub fn clear(&mut self) {
+        self.sps = None;
+        self.pps = None;
+    }
+
+    /// Returns whether an SPS (NAL type 7) parameter set is currently cached.
+    pub fn has_sps(&self) -> bool {
+        self.sps.is_some()
+    }
+
+    /// Returns whether a PPS (NAL type 8) parameter set is currently cached.
+    pub fn has_pps(&self) -> bool {
+        self.pps.is_some()
+    }
+
+    /// Scans an Annex-B H.264 access unit, updates cached SPS/PPS parameter sets when present,
+    /// and prepends any missing cached SPS/PPS onto keyframe or IDR access units.
+    pub fn process_access_unit(&mut self, payload: Vec<u8>, is_keyframe: bool) -> Vec<u8> {
+        if payload.is_empty() {
+            return payload;
+        }
+
+        let nals = parse_annex_b_nal_units(&payload);
+        if nals.is_empty() {
+            return payload;
+        }
+
+        let mut sps_bytes = Vec::new();
+        let mut pps_bytes = Vec::new();
+        let mut has_sps_in_au = false;
+        let mut has_pps_in_au = false;
+        let mut contains_idr = false;
+        let mut last_sps_end: Option<usize> = None;
+
+        for nal in &nals {
+            match nal.nal_type {
+                H264_NAL_TYPE_SPS => {
+                    has_sps_in_au = true;
+                    sps_bytes.extend_from_slice(&payload[nal.start..nal.end]);
+                    last_sps_end = Some(nal.end);
+                }
+                H264_NAL_TYPE_PPS => {
+                    has_pps_in_au = true;
+                    pps_bytes.extend_from_slice(&payload[nal.start..nal.end]);
+                }
+                H264_NAL_TYPE_IDR => {
+                    contains_idr = true;
+                }
+                _ => {}
+            }
+        }
+
+        if has_sps_in_au {
+            self.sps = Some(sps_bytes);
+        }
+        if has_pps_in_au {
+            self.pps = Some(pps_bytes);
+        }
+
+        if !is_keyframe && !contains_idr {
+            return payload;
+        }
+
+        if has_sps_in_au && has_pps_in_au {
+            return payload;
+        }
+
+        let mut aud_insert_offset = 0;
+        for nal in &nals {
+            if nal.nal_type == H264_NAL_TYPE_AUD && nal.start == aud_insert_offset {
+                aud_insert_offset = nal.end;
+            } else {
+                break;
+            }
+        }
+
+        match (has_sps_in_au, has_pps_in_au) {
+            (false, false) => {
+                let cached_sps = self.sps.as_deref();
+                let cached_pps = self.pps.as_deref();
+                if cached_sps.is_none() && cached_pps.is_none() {
+                    return payload;
+                }
+                let extra = cached_sps.map_or(0, <[u8]>::len) + cached_pps.map_or(0, <[u8]>::len);
+                let mut out = Vec::with_capacity(payload.len() + extra);
+                out.extend_from_slice(&payload[..aud_insert_offset]);
+                if let Some(sps) = cached_sps {
+                    out.extend_from_slice(sps);
+                }
+                if let Some(pps) = cached_pps {
+                    out.extend_from_slice(pps);
+                }
+                out.extend_from_slice(&payload[aud_insert_offset..]);
+                out
+            }
+            (false, true) => {
+                let Some(sps) = self.sps.as_deref() else {
+                    return payload;
+                };
+                let mut out = Vec::with_capacity(payload.len() + sps.len());
+                out.extend_from_slice(&payload[..aud_insert_offset]);
+                out.extend_from_slice(sps);
+                out.extend_from_slice(&payload[aud_insert_offset..]);
+                out
+            }
+            (true, false) => {
+                let Some(pps) = self.pps.as_deref() else {
+                    return payload;
+                };
+                let insert_offset = last_sps_end.unwrap_or(aud_insert_offset);
+                let mut out = Vec::with_capacity(payload.len() + pps.len());
+                out.extend_from_slice(&payload[..insert_offset]);
+                out.extend_from_slice(pps);
+                out.extend_from_slice(&payload[insert_offset..]);
+                out
+            }
+            (true, true) => payload,
+        }
+    }
+}
+
 /// Maximum tracked pipeline depth for Media Foundation encoder keyframe lookahead.
 pub const MAX_MF_KEYFRAME_PIPELINE_DEPTH: u32 = 8;
 
@@ -484,11 +677,12 @@ mod win_mf {
     use windows::Win32::Foundation::{E_NOTIMPL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-        IMFMediaEventGenerator, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
-        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncVideoForceKeyFrame,
+        CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFSample,
+        IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+        MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
         MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
         MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
         MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
@@ -498,7 +692,7 @@ mod win_mf {
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
         MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-        eAVEncCommonRateControlMode_CBR,
+        eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -509,9 +703,10 @@ mod win_mf {
     use perigee_protocol::{PixelFormat, VideoCodec, VideoFrameMessage};
 
     use super::{
-        MAX_MF_ASYNC_EVENT_POLLS, MF_E_NO_EVENTS_AVAILABLE_RAW, MfAsyncEventState, MfBackendKind,
-        MfEncodeOutcomeAction, MfEncodeStepOutcome, MfEncoderCandidate, MfKeyframePipelineState,
-        MfWorkerDisposition, classify_mf_encode_error, resolve_mf_clean_point,
+        H264_ZERO_B_PICTURE_COUNT, H264AnnexBParamSetCache, MAX_MF_ASYNC_EVENT_POLLS,
+        MF_E_NO_EVENTS_AVAILABLE_RAW, MfAsyncEventState, MfBackendKind, MfEncodeOutcomeAction,
+        MfEncodeStepOutcome, MfEncoderCandidate, MfKeyframePipelineState, MfWorkerDisposition,
+        classify_mf_encode_error, mf_h264_zero_reorder_profile, resolve_mf_clean_point,
     };
     use crate::CapturedFrame;
     use crate::encoder::{EncoderConfig, bgra_or_rgba_to_nv12};
@@ -707,6 +902,8 @@ mod win_mf {
         is_async: bool,
         event_state: MfAsyncEventState,
         pending_outputs: VecDeque<(Vec<u8>, bool)>,
+        codec: VideoCodec,
+        h264_param_sets: H264AnnexBParamSetCache,
         backend: MfBackendKind,
         name: String,
         input_stream_id: u32,
@@ -843,6 +1040,11 @@ mod win_mf {
                     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
+                    if config.codec == VideoCodec::H264 {
+                        let zero_b_pictures = VARIANT::from(H264_ZERO_B_PICTURE_COUNT);
+                        let _ =
+                            api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b_pictures);
+                    }
                 }
             }
 
@@ -869,6 +1071,9 @@ mod win_mf {
             unsafe {
                 out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 out_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+                if mf_h264_zero_reorder_profile(config.codec).is_some() {
+                    out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
+                }
                 out_type.SetUINT32(
                     &MF_MT_AVG_BITRATE,
                     config.target_bitrate_kbps.saturating_mul(1000),
@@ -905,6 +1110,8 @@ mod win_mf {
                 is_async,
                 event_state: MfAsyncEventState::default(),
                 pending_outputs: VecDeque::new(),
+                codec: config.codec,
+                h264_param_sets: H264AnnexBParamSetCache::new(),
                 backend: item.candidate.backend,
                 name: item.candidate.name,
                 input_stream_id,
@@ -1111,13 +1318,19 @@ mod win_mf {
                 Ok(()) => {
                     let sample = produced_sample
                         .ok_or_else(|| anyhow!("MFT ProcessOutput returned no sample"))?;
-                    let (payload, is_keyframe) = extract_sample_payload(&sample)?;
+                    let (mut payload, is_keyframe) = extract_sample_payload(&sample)?;
+                    if self.codec == VideoCodec::H264 {
+                        payload = self
+                            .h264_param_sets
+                            .process_access_unit(payload, is_keyframe);
+                    }
                     Ok(PullOutputResult::Produced {
                         payload,
                         is_keyframe,
                     })
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.h264_param_sets.clear();
                     // SAFETY: Renegotiating updated output media type after stream change.
                     let new_out = unsafe {
                         self.transform
@@ -1988,5 +2201,119 @@ mod tests {
         assert_eq!(pipeline.awaiting_keyframe_window(), None);
         assert!(!pipeline.should_force_keyframe_on_input(false));
         assert!(pipeline.should_force_keyframe_on_input(true));
+    }
+
+    #[test]
+    fn test_mf_h264_zero_reorder_profile_and_param_set_cache_prepends_missing_sps_pps() {
+        assert_eq!(
+            mf_h264_zero_reorder_profile(VideoCodec::H264),
+            Some(H264_BASELINE_PROFILE_ID)
+        );
+        assert_eq!(H264_BASELINE_PROFILE_ID, 66);
+        assert_eq!(H264_ZERO_B_PICTURE_COUNT, 0);
+        assert_eq!(mf_h264_zero_reorder_profile(VideoCodec::AV1), None);
+        assert_eq!(mf_h264_zero_reorder_profile(VideoCodec::RawBgra), None);
+
+        let mut cache = H264AnnexBParamSetCache::new();
+        assert!(!cache.has_sps());
+        assert!(!cache.has_pps());
+
+        // 4-byte Annex-B SPS containing an emulation-prevention sequence (00 00 03),
+        // followed by a 3-byte Annex-B PPS and a 4-byte Annex-B IDR slice.
+        let sps = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x03, 0x1F];
+        let pps = vec![0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80];
+        let idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+        let aud = vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10];
+        let p_frame = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x33];
+
+        // Initial keyframe with SPS + PPS + IDR: cached with zero duplication.
+        let mut initial_kf = Vec::new();
+        initial_kf.extend_from_slice(&sps);
+        initial_kf.extend_from_slice(&pps);
+        initial_kf.extend_from_slice(&idr);
+        let processed_initial = cache.process_access_unit(initial_kf.clone(), true);
+        assert_eq!(processed_initial, initial_kf);
+        assert!(cache.has_sps());
+        assert!(cache.has_pps());
+
+        // Non-IDR P-frame must be returned unmodified.
+        assert_eq!(cache.process_access_unit(p_frame.clone(), false), p_frame);
+
+        // Mid-stream forced IDR without SPS/PPS: prepends [SPS][PPS] for both
+        // is_keyframe = true and is_keyframe = false.
+        let mut expected_idr = Vec::new();
+        expected_idr.extend_from_slice(&sps);
+        expected_idr.extend_from_slice(&pps);
+        expected_idr.extend_from_slice(&idr);
+        assert_eq!(cache.process_access_unit(idr.clone(), true), expected_idr);
+        assert_eq!(cache.process_access_unit(idr.clone(), false), expected_idr);
+
+        // Leading AUD + IDR preserves [AUD][SPS][PPS][IDR] ordering.
+        let mut aud_idr = Vec::new();
+        aud_idr.extend_from_slice(&aud);
+        aud_idr.extend_from_slice(&idr);
+        let mut expected_aud_idr = Vec::new();
+        expected_aud_idr.extend_from_slice(&aud);
+        expected_aud_idr.extend_from_slice(&sps);
+        expected_aud_idr.extend_from_slice(&pps);
+        expected_aud_idr.extend_from_slice(&idr);
+        assert_eq!(cache.process_access_unit(aud_idr, true), expected_aud_idr);
+
+        // SPS-only IDR updates cached SPS and inserts cached PPS immediately after SPS.
+        let sps_v2 = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x28];
+        let mut sps_only_idr = Vec::new();
+        sps_only_idr.extend_from_slice(&sps_v2);
+        sps_only_idr.extend_from_slice(&idr);
+        let mut expected_sps_v2_idr = Vec::new();
+        expected_sps_v2_idr.extend_from_slice(&sps_v2);
+        expected_sps_v2_idr.extend_from_slice(&pps);
+        expected_sps_v2_idr.extend_from_slice(&idr);
+        assert_eq!(
+            cache.process_access_unit(sps_only_idr, true),
+            expected_sps_v2_idr
+        );
+        // Subsequent IDR-only payload uses the updated SPS.
+        assert_eq!(
+            cache.process_access_unit(idr.clone(), true),
+            expected_sps_v2_idr
+        );
+
+        // PPS-only IDR updates cached PPS and inserts cached SPS before PPS.
+        let pps_v2 = vec![0x00, 0x00, 0x01, 0x68, 0xEE, 0x06, 0xF2];
+        let mut pps_only_idr = Vec::new();
+        pps_only_idr.extend_from_slice(&pps_v2);
+        pps_only_idr.extend_from_slice(&idr);
+        let mut expected_pps_v2_idr = Vec::new();
+        expected_pps_v2_idr.extend_from_slice(&sps_v2);
+        expected_pps_v2_idr.extend_from_slice(&pps_v2);
+        expected_pps_v2_idr.extend_from_slice(&idr);
+        assert_eq!(
+            cache.process_access_unit(pps_only_idr, true),
+            expected_pps_v2_idr
+        );
+
+        // Empty, non-Annex-B, and truncated start-code payloads never panic and stay unmodified.
+        assert_eq!(
+            cache.process_access_unit(Vec::new(), true),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            cache.process_access_unit(vec![0xDE, 0xAD, 0xBE, 0xEF], true),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        assert_eq!(
+            cache.process_access_unit(vec![0x00, 0x00, 0x01], true),
+            vec![0x00, 0x00, 0x01]
+        );
+        assert_eq!(
+            cache.process_access_unit(vec![0x00, 0x00, 0x00, 0x01], false),
+            vec![0x00, 0x00, 0x00, 0x01]
+        );
+
+        // clear() resets cached parameter sets so stale SPS/PPS are no longer prepended.
+        cache.clear();
+        assert!(!cache.has_sps());
+        assert!(!cache.has_pps());
+        assert_eq!(cache.process_access_unit(idr.clone(), true), idr);
     }
 }
