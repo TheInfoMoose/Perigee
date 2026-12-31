@@ -358,7 +358,7 @@ created_at = "2026-12-31T02:39:29Z"
 [[items.tasks]]
 id = "TASK-0265"
 title = "Guard Windows DXGI live resize against mutating uncaptured monitors (BUG-0134) and preserve authoritative enumerated scale_factor (BUG-0137, FEAT-0008)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2026-12-31T02:39:29Z"
 
