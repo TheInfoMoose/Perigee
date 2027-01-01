@@ -1263,3 +1263,151 @@ async fn test_loopback_topology_layout_and_dynamic_resize() {
 
     let _ = std::fs::remove_dir_all(&config_dir);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_host_and_client_h264_sustained_and_resize_roundtrip() {
+    let config_dir = std::env::temp_dir().join(format!(
+        "perigee-loopback-h264-resize-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&config_dir);
+    let client = Arc::new(NodeIdentity::generate().expect("client identity"));
+    TrustedKeys::load(config_dir.join(TRUSTED_CLIENTS_FILE_NAME))
+        .expect("load trust file")
+        .add(client.public_key(), "loopback-h264-resize-client")
+        .expect("trust the loopback client");
+
+    let host_opts = HostOptions {
+        bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+        config_dir: Some(config_dir.clone()),
+        media: MediaMode::StandIn,
+        codec: HostCodec::H264,
+        ..Default::default()
+    };
+    let (daemon, listener) = bind_host(&host_opts).expect("bind_host should succeed");
+    let addr = listener
+        .local_addr()
+        .expect("listener.local_addr should succeed");
+    let host_key = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))
+        .expect("host identity")
+        .public_key();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_for_host = daemon.clone();
+    let host_task = tokio::spawn(async move {
+        run_host(daemon_for_host, listener, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let mut connect_opts = trusted_options(&addr, &client, host_key);
+    connect_opts.session = SessionConfig {
+        host_address: addr.to_string(),
+        preferred_video_codec: VideoCodec::H264,
+        enable_clipboard: false,
+        ..Default::default()
+    };
+
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_with_channel_manager(
+            connect_opts,
+            Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect should succeed");
+
+    assert_eq!(session.state(), SessionState::Active);
+
+    let mut video_rx = session
+        .take_video_rx()
+        .expect("video_rx should be available");
+
+    // 1. Verify >= 5 sustained initial 320x180 H.264 decoded Rgba8 frames arrive.
+    let mut initial_frames = 0usize;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while initial_frames < 5 {
+            let frame = video_rx
+                .recv()
+                .await
+                .expect("video_rx closed before delivering 5 initial H.264 frames");
+            frame
+                .validate()
+                .expect("initial decoded H.264 frame must be valid");
+            assert_eq!(frame.format, PixelFormat::Rgba8);
+            assert_eq!(frame.width, perigee_host::STANDIN_FRAME_WIDTH);
+            assert_eq!(frame.height, perigee_host::STANDIN_FRAME_HEIGHT);
+            assert_eq!(
+                frame.data.len(),
+                (perigee_host::STANDIN_FRAME_WIDTH * perigee_host::STANDIN_FRAME_HEIGHT * 4)
+                    as usize
+            );
+            initial_frames += 1;
+        }
+    })
+    .await
+    .expect("timed out waiting for 5 initial 320x180 H.264 frames");
+    assert!(initial_frames >= 5);
+
+    // 2. Request dynamic resize to 640x360 and verify >= 5 post-resize H.264 decoded frames arrive.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_resize_request(1, 640, 360, 1.0),
+    )
+    .await
+    .expect("send_resize_request timed out")
+    .expect("send_resize_request should succeed");
+
+    let mut resized_frames = 0usize;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while resized_frames < 5 {
+            let frame = video_rx
+                .recv()
+                .await
+                .expect("video_rx closed before delivering 5 resized H.264 frames");
+            frame
+                .validate()
+                .expect("post-resize decoded H.264 frame must be valid");
+            assert_eq!(frame.format, PixelFormat::Rgba8);
+            if frame.width == 640 && frame.height == 360 {
+                assert_eq!(frame.data.len(), (640 * 360 * 4) as usize);
+                resized_frames += 1;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for 5 post-resize 640x360 H.264 frames");
+    assert!(resized_frames >= 5);
+
+    // 3. Clean disconnect and zero leaked sessions.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session.disconnect("h264 sustained resize test done"),
+    )
+    .await
+    .expect("session.disconnect timed out");
+    assert!(session.bridge.tasks_finished());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.active_session_count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for active_session_count == 0 after disconnect");
+    assert_eq!(daemon.active_session_count().await, 0);
+
+    let _ = shutdown_tx.send(());
+    let host_result = tokio::time::timeout(Duration::from_secs(5), host_task)
+        .await
+        .expect("run_host timed out on shutdown")
+        .expect("run_host task panicked");
+    assert!(host_result.is_ok());
+    assert_eq!(daemon.active_session_count().await, 0);
+
+    let _ = std::fs::remove_dir_all(&config_dir);
+}

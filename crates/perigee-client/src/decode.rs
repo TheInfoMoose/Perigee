@@ -34,7 +34,98 @@ use crate::render::DecodedFrameSurface;
 #[cfg(target_os = "linux")]
 const PULL_SAMPLE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(2);
 #[cfg(target_os = "linux")]
+const OPTIONAL_INITIAL_KEYFRAME_TIMEOUT: gst::ClockTime = gst::ClockTime::from_mseconds(500);
+#[cfg(target_os = "linux")]
+const OPTIONAL_PULL_SAMPLE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_mseconds(150);
+#[cfg(target_os = "linux")]
 const APPSINK_MAX_BUFFERS: u32 = 2;
+
+/// Maximum consecutive non-error empty `appsink` pulls tolerated by `GstreamerVideoDecoder::decode_optional`
+/// before tearing down the pipeline and reporting a stall (triggering `ControlMessage::LossReport`).
+pub const MAX_GST_CONSECUTIVE_BUFFERED_FRAMES: u32 = 6;
+
+/// Decision returned by [`GstDecodeBufferingState::on_non_error_timeout`] when `appsink` yields
+/// no sample within the optional pull window and the GStreamer bus reports no error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GstDecodeBufferingAction {
+    /// Keep the active pipeline alive (`h264parse` SPS/PPS and decoder DPB intact) and return `Ok(None)`.
+    BufferKeepPipeline,
+    /// Consecutive empty pulls exceeded `MAX_GST_CONSECUTIVE_BUFFERED_FRAMES`: tear down the
+    /// pipeline, preserve the current decoder element (e.g., post-decode `vah264dec`/`vaav1dec`
+    /// or pre-keyframe orphan frames), and return `Err` so `ClientSessionPipeline` sends `LossReport`.
+    TearDownAndReportStall,
+    /// Consecutive empty pulls exceeded `MAX_GST_CONSECUTIVE_BUFFERED_FRAMES` before any frame
+    /// decoded on a hardware decoder after receiving a keyframe: tear down and switch to software.
+    TearDownAndFallbackToSoftware,
+}
+
+/// Tracks bounded non-error buffering state and pre-decode keyframe history across
+/// `GstreamerVideoDecoder::decode_optional` calls.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GstDecodeBufferingState {
+    consecutive_buffered_frames: u32,
+    saw_keyframe_since_open: bool,
+}
+
+impl GstDecodeBufferingState {
+    /// Creates a new buffering state with zero buffered frames and no keyframe seen yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of consecutive non-error empty `appsink` pulls since the last decoded
+    /// frame or pipeline reset.
+    pub fn consecutive_buffered_frames(&self) -> u32 {
+        self.consecutive_buffered_frames
+    }
+
+    /// Returns whether at least one keyframe has been submitted since the current pipeline opened.
+    pub fn saw_keyframe_since_open(&self) -> bool {
+        self.saw_keyframe_since_open
+    }
+
+    /// Resets buffering counters and keyframe history after pipeline teardown.
+    pub fn on_pipeline_reset(&mut self) {
+        self.consecutive_buffered_frames = 0;
+        self.saw_keyframe_since_open = false;
+    }
+
+    /// Clears the consecutive buffered frame counter after a decoded sample is produced.
+    pub fn on_frame_decoded(&mut self) {
+        self.consecutive_buffered_frames = 0;
+    }
+
+    /// Records an incoming frame's keyframe flag before decode.
+    pub fn on_input_frame(&mut self, is_keyframe: bool) {
+        if is_keyframe {
+            self.saw_keyframe_since_open = true;
+        }
+    }
+
+    /// Advances the consecutive non-error timeout counter and returns the bounded recovery action.
+    pub fn on_non_error_timeout(
+        &mut self,
+        is_hardware_decoder: bool,
+        has_decoded_frame: bool,
+        is_keyframe: bool,
+    ) -> GstDecodeBufferingAction {
+        if is_keyframe {
+            self.saw_keyframe_since_open = true;
+        }
+        self.consecutive_buffered_frames = self.consecutive_buffered_frames.saturating_add(1);
+        if self.consecutive_buffered_frames <= MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            return GstDecodeBufferingAction::BufferKeepPipeline;
+        }
+        let should_fallback =
+            is_hardware_decoder && !has_decoded_frame && self.saw_keyframe_since_open;
+        self.on_pipeline_reset();
+        if should_fallback {
+            GstDecodeBufferingAction::TearDownAndFallbackToSoftware
+        } else {
+            GstDecodeBufferingAction::TearDownAndReportStall
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 static GST_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
@@ -165,6 +256,7 @@ pub struct GstreamerVideoDecoder {
     element_name: &'static str,
     active: Option<ActiveDecoderPipeline>,
     has_decoded_frame: bool,
+    buffering: GstDecodeBufferingState,
 }
 
 #[cfg(target_os = "linux")]
@@ -209,6 +301,7 @@ impl GstreamerVideoDecoder {
             element_name,
             active: Some(active),
             has_decoded_frame: false,
+            buffering: GstDecodeBufferingState::new(),
         })
     }
 
@@ -226,6 +319,7 @@ impl GstreamerVideoDecoder {
         if let Some(active) = self.active.take() {
             active.shutdown();
         }
+        self.buffering.on_pipeline_reset();
     }
 
     fn fallback_to_software(&mut self, reason: &anyhow::Error) -> Result<()> {
@@ -366,6 +460,15 @@ impl GstreamerVideoDecoder {
         &mut self,
         frame: &VideoFrameMessage,
     ) -> std::result::Result<DecodedFrameSurface, DecodeError> {
+        self.decode_once_with_timeout(frame, PULL_SAMPLE_TIMEOUT, true)
+    }
+
+    fn decode_once_with_timeout(
+        &mut self,
+        frame: &VideoFrameMessage,
+        timeout: gst::ClockTime,
+        tear_down_on_timeout: bool,
+    ) -> std::result::Result<DecodedFrameSurface, DecodeError> {
         let mut gst_buf = gst::Buffer::with_size(frame.payload.len())
             .context("failed to allocate GStreamer buffer for compressed frame")
             .map_err(DecodeError::Pipeline)?;
@@ -401,8 +504,16 @@ impl GstreamerVideoDecoder {
                 .as_ref()
                 .ok_or_else(|| anyhow!("GStreamer decoder pipeline missing after push"))
                 .map_err(DecodeError::Pipeline)?;
-            match active.appsink.try_pull_sample(PULL_SAMPLE_TIMEOUT) {
-                Some(sample) => Ok(sample),
+            match active.appsink.try_pull_sample(timeout) {
+                Some(mut sample) => {
+                    for _ in 0..APPSINK_MAX_BUFFERS {
+                        match active.appsink.try_pull_sample(gst::ClockTime::ZERO) {
+                            Some(newer) => sample = newer,
+                            None => break,
+                        }
+                    }
+                    Ok(sample)
+                }
                 None => {
                     if let Some(bus_err) = poll_bus_error(&active.pipeline) {
                         Err(DecodeError::Pipeline(anyhow!(
@@ -411,8 +522,8 @@ impl GstreamerVideoDecoder {
                         )))
                     } else {
                         Err(DecodeError::TimeoutOrInput(anyhow!(
-                            "timed out waiting for decoded RGBA frame from GStreamer appsink after {}s",
-                            PULL_SAMPLE_TIMEOUT.seconds()
+                            "timed out waiting for decoded RGBA frame from GStreamer appsink after {}ms",
+                            timeout.mseconds()
                         )))
                     }
                 }
@@ -422,12 +533,20 @@ impl GstreamerVideoDecoder {
         let sample = match sample {
             Ok(sample) => sample,
             Err(err) => {
-                self.tear_down_pipeline();
+                if err.is_pipeline_error() || tear_down_on_timeout {
+                    self.tear_down_pipeline();
+                }
                 return Err(err);
             }
         };
 
-        extract_rgba_surface(frame, &sample).map_err(DecodeError::Pipeline)
+        match extract_rgba_surface(frame, &sample) {
+            Ok(surface) => Ok(surface),
+            Err(err) => {
+                self.tear_down_pipeline();
+                Err(DecodeError::Pipeline(err))
+            }
+        }
     }
 }
 
@@ -455,6 +574,7 @@ impl VideoDecoder for GstreamerVideoDecoder {
         match self.decode_once(frame) {
             Ok(surface) => {
                 self.has_decoded_frame = true;
+                self.buffering.on_frame_decoded();
                 Ok(surface)
             }
             Err(err)
@@ -468,6 +588,7 @@ impl VideoDecoder for GstreamerVideoDecoder {
                 self.fallback_to_software(err.as_anyhow())?;
                 let surface = self.decode_once(frame).map_err(DecodeError::into_anyhow)?;
                 self.has_decoded_frame = true;
+                self.buffering.on_frame_decoded();
                 Ok(surface)
             }
             Err(err)
@@ -487,12 +608,115 @@ impl VideoDecoder for GstreamerVideoDecoder {
                     );
                     self.tear_down_pipeline();
                     sw_decoder.has_decoded_frame = true;
+                    sw_decoder.buffering.on_frame_decoded();
                     *self = sw_decoder;
                     return Ok(surface);
                 }
                 Err(err.into_anyhow())
             }
             Err(err) => Err(err.into_anyhow()),
+        }
+    }
+
+    fn decode_optional(
+        &mut self,
+        frame: &VideoFrameMessage,
+    ) -> Result<Option<DecodedFrameSurface>> {
+        if frame.codec != self.codec {
+            bail!(
+                "GstreamerVideoDecoder configured for {:?}, got {:?}",
+                self.codec,
+                frame.codec
+            );
+        }
+        if frame.payload.is_empty() {
+            bail!("cannot decode empty {:?} frame payload", frame.codec);
+        }
+
+        let had_keyframe_before = frame.is_keyframe || self.buffering.saw_keyframe_since_open();
+        let timeout = if !self.has_decoded_frame
+            && frame.is_keyframe
+            && self.buffering.consecutive_buffered_frames() == 0
+        {
+            OPTIONAL_INITIAL_KEYFRAME_TIMEOUT
+        } else {
+            OPTIONAL_PULL_SAMPLE_TIMEOUT
+        };
+        self.buffering.on_input_frame(frame.is_keyframe);
+
+        match self.decode_once_with_timeout(frame, timeout, false) {
+            Ok(surface) => {
+                self.has_decoded_frame = true;
+                self.buffering.on_frame_decoded();
+                Ok(Some(surface))
+            }
+            Err(DecodeError::TimeoutOrInput(err)) => {
+                match self.buffering.on_non_error_timeout(
+                    is_hardware_decoder_element(self.element_name),
+                    self.has_decoded_frame,
+                    frame.is_keyframe,
+                ) {
+                    GstDecodeBufferingAction::BufferKeepPipeline => {
+                        debug!(
+                            codec = ?self.codec,
+                            element = self.element_name,
+                            frame_id = frame.frame_id,
+                            buffered_frames = self.buffering.consecutive_buffered_frames(),
+                            "GStreamer decoder buffered frame without error; keeping pipeline alive"
+                        );
+                        Ok(None)
+                    }
+                    GstDecodeBufferingAction::TearDownAndReportStall => {
+                        self.tear_down_pipeline();
+                        Err(anyhow!(
+                            "GStreamer {:?} decoder appsink timed out / stalled after exceeding {} consecutive buffered frames: {err}",
+                            self.codec,
+                            MAX_GST_CONSECUTIVE_BUFFERED_FRAMES
+                        ))
+                    }
+                    GstDecodeBufferingAction::TearDownAndFallbackToSoftware => {
+                        let stall_err = anyhow!(
+                            "GStreamer {:?} decoder appsink timed out / stalled after exceeding {} consecutive buffered frames: {err}",
+                            self.codec,
+                            MAX_GST_CONSECUTIVE_BUFFERED_FRAMES
+                        );
+                        if frame.is_keyframe
+                            && let Ok(mut sw_decoder) = Self::new(self.codec, false)
+                            && let Ok(surface) = sw_decoder.decode_once(frame)
+                        {
+                            warn!(
+                                codec = ?self.codec,
+                                from = self.element_name,
+                                to = sw_decoder.element_name,
+                                error = %stall_err,
+                                "Hardware GStreamer decoder stalled on initial keyframe; falling back to software"
+                            );
+                            self.tear_down_pipeline();
+                            sw_decoder.has_decoded_frame = true;
+                            sw_decoder.buffering.on_frame_decoded();
+                            *self = sw_decoder;
+                            return Ok(Some(surface));
+                        }
+                        self.fallback_to_software(&stall_err)?;
+                        Err(stall_err)
+                    }
+                }
+            }
+            Err(DecodeError::Pipeline(err)) => {
+                if is_hardware_decoder_element(self.element_name)
+                    && !self.has_decoded_frame
+                    && had_keyframe_before
+                {
+                    self.fallback_to_software(&err)?;
+                    if frame.is_keyframe {
+                        let surface = self.decode_once(frame).map_err(DecodeError::into_anyhow)?;
+                        self.has_decoded_frame = true;
+                        self.buffering.on_frame_decoded();
+                        return Ok(Some(surface));
+                    }
+                }
+                Err(err)
+            }
         }
     }
 }
@@ -603,6 +827,13 @@ fn extract_rgba_surface(
 impl VideoDecoder for GstreamerAv1Decoder {
     fn decode(&mut self, frame: &VideoFrameMessage) -> Result<DecodedFrameSurface> {
         self.inner.decode(frame)
+    }
+
+    fn decode_optional(
+        &mut self,
+        frame: &VideoFrameMessage,
+    ) -> Result<Option<DecodedFrameSurface>> {
+        self.inner.decode_optional(frame)
     }
 }
 
@@ -715,6 +946,29 @@ impl VideoDecoder for ClientVideoDecoder {
         &mut self,
         frame: &VideoFrameMessage,
     ) -> Result<Option<DecodedFrameSurface>> {
+        #[cfg(target_os = "linux")]
+        match frame.codec {
+            VideoCodec::AV1 => {
+                let decoder = match self.av1_decoder.as_mut() {
+                    Some(decoder) => decoder,
+                    None => self
+                        .av1_decoder
+                        .insert(GstreamerVideoDecoder::new(VideoCodec::AV1, true)?),
+                };
+                return decoder.decode_optional(frame);
+            }
+            VideoCodec::H264 => {
+                let decoder = match self.h264_decoder.as_mut() {
+                    Some(decoder) => decoder,
+                    None => self
+                        .h264_decoder
+                        .insert(GstreamerVideoDecoder::new(VideoCodec::H264, true)?),
+                };
+                return decoder.decode_optional(frame);
+            }
+            _ => {}
+        }
+
         #[cfg(target_os = "windows")]
         match frame.codec {
             VideoCodec::AV1 => {
@@ -1358,5 +1612,330 @@ mod tests {
         assert_eq!(surface.format, PixelFormat::Bgra8);
         assert_eq!(surface.data.len(), 4 * 4 * 4);
         assert_eq!(surface.timestamp_us, 16_666);
+    }
+
+    #[test]
+    fn test_gst_decode_buffering_state_bounds_and_fallback_decisions() {
+        let mut state = GstDecodeBufferingState::new();
+        assert_eq!(state.consecutive_buffered_frames(), 0);
+        assert!(!state.saw_keyframe_since_open());
+
+        // 1..=MAX_GST_CONSECUTIVE_BUFFERED_FRAMES keep the pipeline alive.
+        for i in 1..=MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            let action = state.on_non_error_timeout(true, true, i == 1);
+            assert_eq!(action, GstDecodeBufferingAction::BufferKeepPipeline);
+            assert_eq!(state.consecutive_buffered_frames(), i);
+            assert!(state.saw_keyframe_since_open());
+        }
+
+        // A decoded frame resets the consecutive buffered count while preserving keyframe history.
+        state.on_frame_decoded();
+        assert_eq!(state.consecutive_buffered_frames(), 0);
+        assert!(state.saw_keyframe_since_open());
+
+        // Post-decode stall (has_decoded_frame = true) tears down and reports stall (no SW fallback).
+        for _ in 0..MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            assert_eq!(
+                state.on_non_error_timeout(true, true, false),
+                GstDecodeBufferingAction::BufferKeepPipeline
+            );
+        }
+        assert_eq!(
+            state.on_non_error_timeout(true, true, false),
+            GstDecodeBufferingAction::TearDownAndReportStall
+        );
+        assert_eq!(state.consecutive_buffered_frames(), 0);
+        assert!(!state.saw_keyframe_since_open());
+
+        // Pre-keyframe orphan stall (saw_keyframe_since_open = false) preserves HW decoder.
+        for _ in 0..MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            assert_eq!(
+                state.on_non_error_timeout(true, false, false),
+                GstDecodeBufferingAction::BufferKeepPipeline
+            );
+        }
+        assert_eq!(
+            state.on_non_error_timeout(true, false, false),
+            GstDecodeBufferingAction::TearDownAndReportStall
+        );
+        assert_eq!(state.consecutive_buffered_frames(), 0);
+        assert!(!state.saw_keyframe_since_open());
+
+        // Pre-decode HW stall after seeing a keyframe triggers software fallback.
+        state.on_input_frame(true);
+        assert!(state.saw_keyframe_since_open());
+        for _ in 0..MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            assert_eq!(
+                state.on_non_error_timeout(true, false, false),
+                GstDecodeBufferingAction::BufferKeepPipeline
+            );
+        }
+        assert_eq!(
+            state.on_non_error_timeout(true, false, false),
+            GstDecodeBufferingAction::TearDownAndFallbackToSoftware
+        );
+        assert_eq!(state.consecutive_buffered_frames(), 0);
+        assert!(!state.saw_keyframe_since_open());
+
+        // Software decoder never requests HW->SW fallback even after seeing a keyframe.
+        state.on_input_frame(true);
+        for _ in 0..MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            assert_eq!(
+                state.on_non_error_timeout(false, false, false),
+                GstDecodeBufferingAction::BufferKeepPipeline
+            );
+        }
+        assert_eq!(
+            state.on_non_error_timeout(false, false, false),
+            GstDecodeBufferingAction::TearDownAndReportStall
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn partition_annex_b_sps_pps(payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut nal_starts: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < payload.len() {
+            if i + 4 <= payload.len() && payload[i..i + 4] == [0x00, 0x00, 0x00, 0x01] {
+                nal_starts.push((i, i + 4));
+                i += 4;
+            } else if i + 3 <= payload.len() && payload[i..i + 3] == [0x00, 0x00, 0x01] {
+                nal_starts.push((i, i + 3));
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+
+        let mut param_sets = Vec::new();
+        let mut non_param_sets = Vec::with_capacity(payload.len());
+        for (idx, &(start, hdr_pos)) in nal_starts.iter().enumerate() {
+            let end = nal_starts
+                .get(idx + 1)
+                .map_or(payload.len(), |&(next_start, _)| next_start);
+            if hdr_pos < end {
+                let nal_type = payload[hdr_pos] & 0x1F;
+                if nal_type == 7 || nal_type == 8 {
+                    param_sets.extend_from_slice(&payload[start..end]);
+                } else {
+                    non_param_sets.extend_from_slice(&payload[start..end]);
+                }
+            }
+        }
+        (param_sets, non_param_sets)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_gstreamer_h264_decode_optional_preserves_sps_pps_and_recovers_bounded_stall() {
+        let keyframe_payload = encode_synthetic_h264_keyframe(128, 128);
+        let (sps_pps_payload, stripped_idr_payload) = partition_annex_b_sps_pps(&keyframe_payload);
+        assert!(
+            !sps_pps_payload.is_empty()
+                && !stripped_idr_payload.is_empty()
+                && stripped_idr_payload.len() < keyframe_payload.len(),
+            "synthetic H.264 keyframe should contain SPS/PPS NAL units to strip"
+        );
+
+        let keyframe = VideoFrameMessage {
+            frame_id: 1,
+            monitor_id: 1,
+            timestamp_us: 33_333,
+            codec: VideoCodec::H264,
+            is_keyframe: true,
+            width: 128,
+            height: 128,
+            stride: 128,
+            format: PixelFormat::NV12,
+            payload: keyframe_payload,
+        };
+        let aud_frame = VideoFrameMessage {
+            frame_id: 2,
+            monitor_id: 1,
+            timestamp_us: 66_666,
+            codec: VideoCodec::H264,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            stride: 128,
+            format: PixelFormat::NV12,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10],
+        };
+        let stripped_idr_frame = VideoFrameMessage {
+            frame_id: 3,
+            monitor_id: 1,
+            timestamp_us: 100_000,
+            codec: VideoCodec::H264,
+            is_keyframe: true,
+            width: 128,
+            height: 128,
+            stride: 128,
+            format: PixelFormat::NV12,
+            payload: stripped_idr_payload,
+        };
+
+        // 1. Decode initial keyframe (with SPS+PPS) via decode_optional.
+        let mut decoder = GstreamerVideoDecoder::new(VideoCodec::H264, false)
+            .expect("software H.264 decoder should initialize");
+        let first = decoder
+            .decode_optional(&keyframe)
+            .expect("initial H.264 keyframe should succeed")
+            .expect("initial H.264 keyframe should produce a surface");
+        assert_eq!(first.width, 128);
+        assert_eq!(first.height, 128);
+        assert!(decoder.has_decoded_frame);
+        assert_eq!(decoder.buffering.consecutive_buffered_frames(), 0);
+
+        // 2. Non-outputting AUD NAL buffers without tearing down h264parse.
+        let buffered = decoder
+            .decode_optional(&aud_frame)
+            .expect("single AUD NAL should buffer without error");
+        assert!(buffered.is_none());
+        assert!(decoder.active.is_some());
+        assert_eq!(decoder.buffering.consecutive_buffered_frames(), 1);
+
+        // 3. Stripped IDR payload decodes using h264parse's retained cached SPS/PPS.
+        let second = decoder
+            .decode_optional(&stripped_idr_frame)
+            .expect("stripped IDR should decode using retained SPS/PPS")
+            .expect("stripped IDR should produce a decoded surface");
+        assert_eq!(second.width, 128);
+        assert_eq!(second.height, 128);
+        assert_eq!(decoder.buffering.consecutive_buffered_frames(), 0);
+
+        // 4. Post-decode bounded stall tears down pipeline while preserving vah264dec.
+        decoder.element_name = "vah264dec";
+        for i in 1..=MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            let mut stall_aud = aud_frame.clone();
+            stall_aud.frame_id = 10 + u64::from(i);
+            stall_aud.timestamp_us = stall_aud.frame_id * 33_333;
+            let res = decoder
+                .decode_optional(&stall_aud)
+                .expect("bounded buffered AUD should return Ok(None)");
+            assert!(res.is_none());
+            assert!(decoder.active.is_some());
+            assert_eq!(decoder.buffering.consecutive_buffered_frames(), i);
+        }
+        let mut overflow_aud = aud_frame.clone();
+        overflow_aud.frame_id = 10 + u64::from(MAX_GST_CONSECUTIVE_BUFFERED_FRAMES) + 1;
+        overflow_aud.timestamp_us = overflow_aud.frame_id * 33_333;
+        let stall_err = decoder
+            .decode_optional(&overflow_aud)
+            .expect_err("exceeding MAX_GST_CONSECUTIVE_BUFFERED_FRAMES must report stall");
+        assert!(
+            stall_err.to_string().contains("appsink")
+                && stall_err
+                    .to_string()
+                    .contains(&MAX_GST_CONSECUTIVE_BUFFERED_FRAMES.to_string()),
+            "unexpected stall error message: {stall_err}"
+        );
+        assert!(decoder.active.is_none());
+        assert_eq!(decoder.active_element_name(), "vah264dec");
+        assert_eq!(decoder.buffering.consecutive_buffered_frames(), 0);
+
+        // 5. Pre-decode HW keyframe stall falls back to software decoder.
+        let mut hw_stall = GstreamerVideoDecoder::new(VideoCodec::H264, false)
+            .expect("software H.264 decoder should initialize for HW stall test");
+        hw_stall.element_name = "vah264dec";
+        assert!(!hw_stall.has_decoded_frame);
+        for i in 1..=MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            let mut stall_frame = aud_frame.clone();
+            stall_frame.frame_id = 100 + u64::from(i);
+            stall_frame.is_keyframe = i == 1;
+            if i == 1 {
+                stall_frame.payload = sps_pps_payload.clone();
+            }
+            stall_frame.timestamp_us = stall_frame.frame_id * 33_333;
+            let res = hw_stall
+                .decode_optional(&stall_frame)
+                .expect("pre-decode buffered frame should return Ok(None)");
+            assert!(res.is_none());
+        }
+        let mut hw_overflow_aud = aud_frame.clone();
+        hw_overflow_aud.frame_id = 100 + u64::from(MAX_GST_CONSECUTIVE_BUFFERED_FRAMES) + 1;
+        hw_overflow_aud.is_keyframe = false;
+        hw_overflow_aud.timestamp_us = hw_overflow_aud.frame_id * 33_333;
+        assert!(
+            hw_stall.decode_optional(&hw_overflow_aud).is_err(),
+            "pre-decode HW stall must return Err to trigger LossReport"
+        );
+        assert!(hw_stall.active.is_none());
+        assert!(
+            !is_hardware_decoder_element(hw_stall.active_element_name()),
+            "pre-decode HW keyframe stall should fall back to software, got {}",
+            hw_stall.active_element_name()
+        );
+
+        // 6. ClientVideoDecoder::decode_optional delegates to GstreamerVideoDecoder on Linux.
+        // Hardware VA-API decoders (`vah264dec`) may buffer initial frames in their DPB (or fall
+        // back to software after `MAX_GST_CONSECUTIVE_BUFFERED_FRAMES` buffered keyframes), so
+        // pump keyframes up to the bounded buffering limit + 1 until the first surface arrives.
+        let mut client_decoder = ClientVideoDecoder::new();
+        let mut client_first = None;
+        for i in 0..=MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            let mut kf = keyframe.clone();
+            kf.frame_id = 200 + u64::from(i);
+            kf.timestamp_us = kf.frame_id * 33_333;
+            if let Some(surface) = client_decoder.decode_optional(&kf).expect(
+                "ClientVideoDecoder::decode_optional should decode or buffer H.264 keyframe",
+            ) {
+                client_first = Some(surface);
+                break;
+            }
+        }
+        let client_first = client_first
+            .expect("ClientVideoDecoder::decode_optional should return decoded surface");
+        assert_eq!(client_first.width, 128);
+        assert_eq!(client_first.height, 128);
+        assert!(
+            client_decoder.h264_decoder.is_some(),
+            "ClientVideoDecoder::decode_optional should delegate H.264 to GstreamerVideoDecoder"
+        );
+
+        // Push AUD NAL until the decoder buffers without error (`Ok(None)`), allowing any prior
+        // HW DPB frame to flush first while keeping the active GStreamer pipeline alive.
+        let mut saw_buffered_none = false;
+        for i in 0..MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            let mut aud = aud_frame.clone();
+            aud.frame_id = 300 + u64::from(i);
+            aud.timestamp_us = aud.frame_id * 33_333;
+            if client_decoder
+                .decode_optional(&aud)
+                .expect("ClientVideoDecoder::decode_optional should buffer AUD without error")
+                .is_none()
+            {
+                saw_buffered_none = true;
+                break;
+            }
+        }
+        assert!(
+            saw_buffered_none,
+            "ClientVideoDecoder::decode_optional should return Ok(None) for non-outputting AUD"
+        );
+        assert!(
+            client_decoder
+                .h264_decoder
+                .as_ref()
+                .is_some_and(|dec| dec.active.is_some()),
+            "ClientVideoDecoder::decode_optional should keep GStreamer pipeline alive across AUD"
+        );
+
+        let mut client_second = None;
+        for i in 0..MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            let mut idr = stripped_idr_frame.clone();
+            idr.frame_id = 400 + u64::from(i);
+            idr.timestamp_us = idr.frame_id * 33_333;
+            if let Some(surface) = client_decoder
+                .decode_optional(&idr)
+                .expect("ClientVideoDecoder::decode_optional should retain SPS/PPS across AUD")
+            {
+                client_second = Some(surface);
+                break;
+            }
+        }
+        let client_second =
+            client_second.expect("ClientVideoDecoder::decode_optional should decode stripped IDR");
+        assert_eq!(client_second.width, 128);
+        assert_eq!(client_second.height, 128);
     }
 }

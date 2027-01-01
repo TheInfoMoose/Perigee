@@ -1230,22 +1230,30 @@ mod tests {
             WireMessage::Handshake(HandshakeMessage::ClientHello { .. })
         ));
 
-        // Feed a corrupt AV1 payload as frame 1
-        host_to_client_tx
-            .send(WireMessage::Video(VideoFrameMessage {
-                frame_id: 1,
-                monitor_id: 1,
-                timestamp_us: 1000,
-                codec: VideoCodec::AV1,
-                is_keyframe: true,
-                width: 64,
-                height: 64,
-                stride: 64,
-                format: PixelFormat::NV12,
-                payload: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33],
-            }))
-            .await
-            .unwrap();
+        #[cfg(target_os = "linux")]
+        let corrupt_frame_count: u64 =
+            u64::from(crate::decode::MAX_GST_CONSECUTIVE_BUFFERED_FRAMES) + 1;
+        #[cfg(not(target_os = "linux"))]
+        let corrupt_frame_count: u64 = 1;
+
+        // Feed consecutive corrupt AV1 payloads to trigger LossReport within bounded buffering.
+        for frame_id in 1..=corrupt_frame_count {
+            host_to_client_tx
+                .send(WireMessage::Video(VideoFrameMessage {
+                    frame_id,
+                    monitor_id: 1,
+                    timestamp_us: frame_id * 1000,
+                    codec: VideoCodec::AV1,
+                    is_keyframe: frame_id == 1,
+                    width: 64,
+                    height: 64,
+                    stride: 64,
+                    format: PixelFormat::NV12,
+                    payload: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33],
+                }))
+                .await
+                .unwrap();
+        }
 
         let loss_msg = with_timeout(
             "LossReport after corrupt AV1 frame",
@@ -1253,23 +1261,30 @@ mod tests {
         )
         .await
         .expect("client_to_host_rx closed unexpectedly");
-        assert_eq!(
-            loss_msg,
-            WireMessage::Control(ControlMessage::LossReport {
-                missing_frames: vec![1],
-            })
-        );
+        match loss_msg {
+            WireMessage::Control(ControlMessage::LossReport { missing_frames }) => {
+                assert_eq!(missing_frames.len(), 1);
+                assert!(
+                    (1..=corrupt_frame_count).contains(&missing_frames[0]),
+                    "expected missing frame in 1..={corrupt_frame_count}, got {:?}",
+                    missing_frames
+                );
+            }
+            other => panic!("expected LossReport after corrupt AV1 frames, got {other:?}"),
+        }
         assert!(
             !matches!(*state_rx.borrow(), SessionState::Terminated { .. }),
             "corrupt AV1 frame must not terminate the session"
         );
 
+        let next_frame_id = corrupt_frame_count + 1;
+
         // Follow with a valid RawBgra frame and verify delivery
         host_to_client_tx
             .send(WireMessage::Video(VideoFrameMessage {
-                frame_id: 2,
+                frame_id: next_frame_id,
                 monitor_id: 1,
-                timestamp_us: 2000,
+                timestamp_us: next_frame_id * 1000,
                 codec: VideoCodec::RawBgra,
                 is_keyframe: true,
                 width: 4,
@@ -1284,19 +1299,31 @@ mod tests {
         let decoded = with_timeout("valid RawBgra frame", video_rx.recv())
             .await
             .expect("video_rx closed unexpectedly");
-        assert_eq!(decoded.frame_index, 2);
+        assert_eq!(decoded.frame_index, next_frame_id);
         assert_eq!(decoded.width, 4);
         assert_eq!(decoded.height, 4);
         assert_eq!(decoded.format, PixelFormat::Bgra8);
         assert_eq!(decoded.data, vec![0xCC; 64]);
 
-        let ack = with_timeout("FrameAck 2", client_to_host_rx.recv())
-            .await
-            .unwrap();
-        assert!(matches!(
-            ack,
-            WireMessage::Control(ControlMessage::FrameAck { frame_id: 2, .. })
-        ));
+        loop {
+            let msg = with_timeout("FrameAck after corrupt AV1", client_to_host_rx.recv())
+                .await
+                .expect("client_to_host_rx closed unexpectedly");
+            match msg {
+                WireMessage::Control(ControlMessage::LossReport { missing_frames })
+                    if missing_frames.len() == 1
+                        && (1..=corrupt_frame_count).contains(&missing_frames[0]) =>
+                {
+                    continue;
+                }
+                WireMessage::Control(ControlMessage::FrameAck { frame_id, .. })
+                    if frame_id == next_frame_id =>
+                {
+                    break;
+                }
+                other => panic!("expected FrameAck {next_frame_id}, got {other:?}"),
+            }
+        }
     }
 
     #[derive(Default)]
