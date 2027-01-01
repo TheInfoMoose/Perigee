@@ -4,11 +4,11 @@ schema_version = 2
 id = "TASK-0269"
 type = "task"
 title = "Resolve session.rs corrupt AV1 test conflict with STEP 21B decode_optional buffering"
-status = "pending"
+status = "closed"
 severity = "high"
 scope_ref = "perigee_client"
 created_at = "2026-12-31T17:49:07Z"
-updated_at = "2026-12-31T17:49:10Z"
+updated_at = "2027-01-01T14:35:43Z"
 
 [effort]
 logged_time_minutes = 0
@@ -16,4 +16,8 @@ iteration_count = 1
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2027-01-01"
+commit = "9f192c9"
+summary = "Added crates/perigee-client/src/session.rs (test-only update in mod tests::test_session_pipeline_handles_corrupt_av1_without_crashing) to STEP 21B ALLOWED_FILES, READ_ONLY_REFS, and Contract & Behavior; marked STEP 21B Restaged: 1 and restaged STEP 21B + [USER] 21C in Orrery."
