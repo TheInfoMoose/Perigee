@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0268"
 type = "task"
 title = "Implement VideoDecoder::decode_optional on Linux GstreamerVideoDecoder (delegated via GstreamerAv1Decoder + ClientVideoDecoder) with bounded non-error buffering tolerance, h264parse SPS/PPS retention, latest-sample draining, bounded stall recovery, and sustained + dynamic-resize H.264 loopback tests (FEAT-0010, FEAT-0008)"
-status = "pending"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2026-12-31T17:32:43Z"
-updated_at = "2026-12-31T23:14:20Z"
+updated_at = "2027-01-01T14:46:05Z"
 source_ref = "STEP 21B"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 480
 iteration_count = 1
+last_timer_session = "TASK-0268@2026-12-31T17:44:10Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2027-01-01"
+commit = "3633377"
+summary = "STEP 21B: Implement bounded non-error `decode_optional` buffering and stall recovery on Linux `GstreamerVideoDecoder` with H.264 sustained + resize loopback tests (phased check PASS)"
