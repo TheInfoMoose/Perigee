@@ -101,6 +101,11 @@ title = "Add cross-platform cargo clippy -- -D warnings to windows-latest and ma
 status = "complete"
 
 [[external_tasks]]
+external_id = "BUG-0143"
+title = "Windows release binaries dynamically link VCRUNTIME140.dll, failing (0xC0000135) on clean Windows installs"
+status = "pending"
+
+[[external_tasks]]
 external_id = "TASK-0233"
 title = "Retire legacy rFerram v0.0.3-rc1 GitHub Release/tag and cut Perigee v0.1.0-rc1 via release.yml"
 status = "pending"

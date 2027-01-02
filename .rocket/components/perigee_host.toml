@@ -86,7 +86,7 @@ external_id = "FEAT-0012"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_host"
-title = "Completed 56 implementation steps"
+title = "Completed 57 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -207,6 +207,11 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0137"
 title = "Windows live apply_live_resize_request causes spurious scale_factor flip-flop in DisplayLayout"
+status = "pending"
+
+[[external_tasks]]
+external_id = "BUG-0144"
+title = "Windows LocalSystem WTS service (WindowsWorkerCapturer) does not forward apply_resize_request"
 status = "pending"
 
 [[external_tasks]]

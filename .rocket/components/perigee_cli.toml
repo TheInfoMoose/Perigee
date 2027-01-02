@@ -44,3 +44,8 @@ status = "pending"
 external_id = "TASK-0244"
 title = "Harden wide Connection Details test with 84x22 boundary and Local Node Key hex tail check"
 status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0270"
+title = "Harden H.264 sustained + dynamic-resize loopback test to assert absence of decode stalls"
+status = "pending"

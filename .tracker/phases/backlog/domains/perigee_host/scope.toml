@@ -76,6 +76,13 @@ status = "pending"
 severity = "low"
 created_at = "2026-12-30T11:39:16Z"
 
+[[items.bugs]]
+id = "BUG-0146"
+title = "H264AnnexBParamSetCache inserts SPS/PPS before AUD when preceded by leading zero_byte padding"
+status = "pending"
+severity = "low"
+created_at = "2027-01-02T02:30:09Z"
+
 [[items.tasks]]
 id = "TASK-0188"
 title = "Proxy host clipboard read/write through per-seat capture-worker/capture-broker under MediaMode::FollowSeat (FEAT-0006)"

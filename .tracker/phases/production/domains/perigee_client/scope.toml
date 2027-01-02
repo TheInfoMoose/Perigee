@@ -52,6 +52,13 @@ status = "closed"
 severity = "high"
 created_at = "2026-12-30T04:34:34Z"
 
+[[items.bugs]]
+id = "BUG-0145"
+title = "Corrupt or slice-less initial keyframe permanently downgrades Linux VA-API HW decoding to software"
+status = "pending"
+severity = "medium"
+created_at = "2027-01-02T02:30:09Z"
+
 [[items.tasks]]
 id = "TASK-0198"
 title = "Implement ReconnectPolicy and connect_with_reconnect (SessionState::Reconnecting bounded exponential backoff with cancellation) in perigee-client (FEAT-0005)"

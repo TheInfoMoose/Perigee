@@ -68,6 +68,11 @@ title = "Windows Clippy unused_imports error: bail unused in perigee-client/src/
 status = "complete"
 
 [[external_tasks]]
+external_id = "BUG-0145"
+title = "Corrupt or slice-less initial keyframe permanently downgrades Linux VA-API HW decoding to software"
+status = "pending"
+
+[[external_tasks]]
 external_id = "TASK-0181"
 title = "Add headless state-machine test for ViewerApp::window_event input dispatch"
 status = "pending"

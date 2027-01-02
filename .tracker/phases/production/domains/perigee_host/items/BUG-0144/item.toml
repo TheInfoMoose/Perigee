@@ -1,0 +1,17 @@
+[item]
+id = "BUG-0144"
+type = "bug"
+title = "Windows LocalSystem WTS service (WindowsWorkerCapturer) does not forward apply_resize_request"
+status = "pending"
+severity = "high"
+scope_ref = "perigee_host"
+created_at = "2027-01-02T02:30:09Z"
+updated_at = "2027-01-02T02:30:09Z"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
