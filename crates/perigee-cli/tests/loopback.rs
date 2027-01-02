@@ -3,9 +3,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use perigee_cli::{ClientPairArgs, ConnectArgs, client_auth_for, run_client_pair};
+use perigee_cli::{
+    ClientPairArgs, ClientPairMethod, ConnectArgs, client_auth_for, run_client_pair,
+    run_client_pair_with_prompts,
+};
 #[cfg(target_os = "linux")]
 use perigee_client::{ClientVideoDecoder, SessionConfig, VideoDecoder};
 use perigee_client::{
@@ -13,12 +17,14 @@ use perigee_client::{
     ReconnectPolicy, SessionState, VirtualChannelManager, connect_with_channel_manager,
     connect_with_reconnect_using,
 };
+use perigee_common::ProfileStore;
 #[cfg(target_os = "linux")]
 use perigee_host::HostCodec;
 use perigee_host::{HostOptions, MediaMode, bind_host, run_host};
 use perigee_net::{
-    ClientAuth, IDENTITY_FILE_NAME, NODE_KEY_LEN, NodeIdentity, PairingWindow,
-    TRUSTED_CLIENTS_FILE_NAME, TrustedKeys,
+    ClientAuth, IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NODE_KEY_LEN, NodeIdentity,
+    OsAuthenticator, PakeTicketStatus, TRUSTED_CLIENTS_FILE_NAME, TrustedKeys, host_sas,
+    read_pake_ticket_status, write_pake_ticket_file,
 };
 #[cfg(target_os = "linux")]
 use perigee_net::{QuicClientTransport, QuicTransportConfig};
@@ -26,6 +32,7 @@ use perigee_net::{QuicClientTransport, QuicTransportConfig};
 use perigee_protocol::{HandshakeMessage, VideoCodec, WireMessage};
 use perigee_protocol::{InputEvent, PixelFormat};
 use tokio::sync::{oneshot, watch};
+use zeroize::Zeroizing;
 
 fn trusted_options(
     addr: &SocketAddr,
@@ -198,24 +205,11 @@ async fn test_real_host_and_client_full_lifecycle() {
 }
 
 #[tokio::test]
-async fn test_pairing_then_connect() {
-    let root = std::env::temp_dir().join(format!("perigee-loopback-pair-{}", std::process::id()));
+async fn test_pake_pairing_then_connect() {
+    let root = std::env::temp_dir().join(format!("perigee-loopback-pake-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let host_dir = root.join("host");
     let client_dir = root.join("client");
-
-    let host_identity =
-        NodeIdentity::load_or_create(&host_dir.join(IDENTITY_FILE_NAME)).expect("host identity");
-    let window = PairingWindow::bind(
-        &host_identity,
-        host_dir.join(TRUSTED_CLIENTS_FILE_NAME),
-        "127.0.0.1:0".parse().expect("valid loopback addr"),
-        Duration::from_secs(30),
-    )
-    .await
-    .expect("bind pairing window");
-    let pair_port = window.local_addr().expect("pairing addr").port();
-    let secret = window.secret().to_string();
 
     let host_opts = HostOptions {
         bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
@@ -224,6 +218,14 @@ async fn test_pairing_then_connect() {
     };
     let (daemon, listener) = bind_host(&host_opts).expect("bind_host should succeed");
     let addr = listener.local_addr().expect("listener addr");
+    let pair_port = daemon
+        .pairing_addr()
+        .expect("embedded pairing listener should be bound")
+        .port();
+    let host_key = NodeIdentity::load_or_create(&host_dir.join(IDENTITY_FILE_NAME))
+        .expect("host identity")
+        .public_key();
+
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let host_task = tokio::spawn(async move {
         run_host(daemon, listener, async {
@@ -232,31 +234,54 @@ async fn test_pairing_then_connect() {
         .await
     });
 
+    // Issue a 6-digit PAKE ticket via pairing_ticket.json handoff to the live running host.
+    let ticket = write_pake_ticket_file(&host_dir, Duration::from_secs(30))
+        .expect("write_pake_ticket_file should succeed");
+
     let pair_args = ClientPairArgs {
         target: addr.to_string(),
-        host_key: host_identity.public_key(),
-        secret,
+        method: ClientPairMethod::Code(ticket.code.clone()),
         label: "testuser-laptop".to_string(),
         pair_port,
+        save_profile: Some("office".to_string()),
         config_dir: Some(client_dir.clone()),
     };
-    let (paired, printed) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(window.run(), run_client_pair(&pair_args))
-    })
-    .await
-    .expect("pairing timed out");
-    let printed = printed.expect("client pairing should succeed");
+    let printed = tokio::time::timeout(Duration::from_secs(10), run_client_pair(&pair_args))
+        .await
+        .expect("PAKE pairing timed out")
+        .expect("PAKE pairing should succeed");
     assert!(printed.contains("pinned"), "got: {printed}");
+    assert!(printed.contains("saved profile 'office'"), "got: {printed}");
+
+    // Verify known_hosts pinned, profiles.json contains "office", and ticket was consumed.
+    let known =
+        TrustedKeys::load(client_dir.join(KNOWN_HOSTS_FILE_NAME)).expect("load known_hosts");
+    let pinned = known
+        .find_by_label(&addr.to_string())
+        .expect("host key should be pinned in known_hosts");
+    assert_eq!(pinned.key, host_key);
+
+    let store = ProfileStore::in_config_dir(&client_dir);
+    let saved_profile = store
+        .find_by_id_or_name("office")
+        .expect("read profiles.json")
+        .expect("profile 'office' should be saved");
+    assert_eq!(saved_profile.host_address, addr.to_string());
+
     let client_key = NodeIdentity::load_or_create(&client_dir.join(IDENTITY_FILE_NAME))
         .expect("client identity")
         .public_key();
-    assert_eq!(
-        paired
-            .expect("host pairing window")
-            .map(|client| client.key),
-        Some(client_key)
-    );
+    let ticket_status =
+        read_pake_ticket_status(&ticket.path, &ticket.ticket_id).expect("read ticket status");
+    match ticket_status {
+        PakeTicketStatus::Consumed(client) => {
+            assert_eq!(client.key, client_key);
+            assert_eq!(client.label, "testuser-laptop");
+        }
+        other => panic!("expected Consumed ticket status, got {other:?}"),
+    }
 
+    // Immediate mTLS QUIC connection succeeds without restarting the host.
     let connect_args = ConnectArgs {
         target: addr.to_string(),
         interface: None,
@@ -279,9 +304,232 @@ async fn test_pairing_then_connect() {
     )
     .await
     .expect("connect timed out")
-    .expect("connect should succeed");
+    .expect("connect should succeed without host restart");
     assert_eq!(session.state(), SessionState::Active);
-    session.disconnect("pairing test done").await;
+    session.disconnect("pake pairing test done").await;
+
+    let _ = shutdown_tx.send(());
+    host_task
+        .await
+        .expect("host task panicked")
+        .expect("host exits cleanly");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+struct MockOsAuth {
+    expected_user: &'static str,
+    expected_pass: &'static str,
+    calls: Arc<AtomicUsize>,
+}
+
+impl OsAuthenticator for MockOsAuth {
+    fn verify(&self, username: &str, password: &str) -> anyhow::Result<bool> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(username == self.expected_user && password == self.expected_pass)
+    }
+}
+
+#[tokio::test]
+async fn test_os_login_enrollment_sas_then_connect() {
+    let root =
+        std::env::temp_dir().join(format!("perigee-loopback-os-login-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let host_dir = root.join("host");
+    let client_dir = root.join("client");
+
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let mock_auth = Arc::new(MockOsAuth {
+        expected_user: "testuser",
+        expected_pass: "correct-pass",
+        calls: Arc::clone(&auth_calls),
+    });
+
+    let host_opts = HostOptions {
+        bind_addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+        config_dir: Some(host_dir.clone()),
+        ..Default::default()
+    };
+    let (daemon, listener) = bind_host(&host_opts).expect("bind_host should succeed");
+    daemon.set_os_authenticator(Some(mock_auth));
+    let addr = listener.local_addr().expect("listener addr");
+    let pair_port = daemon
+        .pairing_addr()
+        .expect("embedded pairing listener should be bound")
+        .port();
+    let host_key = NodeIdentity::load_or_create(&host_dir.join(IDENTITY_FILE_NAME))
+        .expect("host identity")
+        .public_key();
+    let expected_sas = host_sas(&host_key);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let host_task = tokio::spawn(async move {
+        run_host(daemon, listener, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // (a) Wrong --yes-sas aborts BEFORE calling the password callback or OsAuthenticator.
+    let wrong_sas = if expected_sas == "AAAA-BBBB-CCCC" {
+        "DDDD-EEEE-FFFF"
+    } else {
+        "AAAA-BBBB-CCCC"
+    };
+    let pw_calls = Arc::new(AtomicUsize::new(0));
+    let pw_calls_a = Arc::clone(&pw_calls);
+    let wrong_sas_args = ClientPairArgs {
+        target: addr.to_string(),
+        method: ClientPairMethod::OsLogin {
+            username: Some("testuser".to_string()),
+            yes_sas: Some(wrong_sas.to_string()),
+        },
+        label: "testuser-workstation".to_string(),
+        pair_port,
+        save_profile: None,
+        config_dir: Some(client_dir.clone()),
+    };
+    let err_a = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_client_pair_with_prompts(
+            &wrong_sas_args,
+            |_sas| Ok(true),
+            || Ok("testuser".to_string()),
+            move |_user| {
+                pw_calls_a.fetch_add(1, Ordering::SeqCst);
+                Ok(Zeroizing::new("correct-pass".to_string()))
+            },
+        ),
+    )
+    .await
+    .expect("wrong-sas test timed out")
+    .expect_err("wrong --yes-sas must abort");
+    assert!(
+        err_a.to_string().contains("SAS"),
+        "expected SAS mismatch error, got: {err_a}"
+    );
+    assert_eq!(
+        pw_calls.load(Ordering::SeqCst),
+        0,
+        "password callback must not be invoked on SAS mismatch"
+    );
+    assert_eq!(
+        auth_calls.load(Ordering::SeqCst),
+        0,
+        "OsAuthenticator must not be invoked on SAS mismatch"
+    );
+    assert!(
+        TrustedKeys::load(client_dir.join(KNOWN_HOSTS_FILE_NAME))
+            .expect("load known_hosts")
+            .find_by_label(&addr.to_string())
+            .is_none(),
+        "known_hosts must not be pinned on SAS mismatch"
+    );
+
+    // (b) Valid SAS + wrong password fails without pinning known_hosts.
+    let expected_sas_b = expected_sas.clone();
+    let bad_pass_args = ClientPairArgs {
+        target: addr.to_string(),
+        method: ClientPairMethod::OsLogin {
+            username: Some("testuser".to_string()),
+            yes_sas: None,
+        },
+        label: "testuser-workstation".to_string(),
+        pair_port,
+        save_profile: None,
+        config_dir: Some(client_dir.clone()),
+    };
+    let err_b = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_client_pair_with_prompts(
+            &bad_pass_args,
+            move |observed_sas| {
+                assert_eq!(observed_sas, expected_sas_b);
+                Ok(true)
+            },
+            || unreachable!("username was supplied via --user"),
+            |_user| Ok(Zeroizing::new("wrong-pass".to_string())),
+        ),
+    )
+    .await
+    .expect("wrong-password test timed out")
+    .expect_err("wrong password must fail");
+    assert!(
+        err_b.to_string().contains("OS-login enrollment failed")
+            || err_b.to_string().contains("auth"),
+        "unexpected wrong-password error: {err_b}"
+    );
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        TrustedKeys::load(client_dir.join(KNOWN_HOSTS_FILE_NAME))
+            .expect("load known_hosts")
+            .find_by_label(&addr.to_string())
+            .is_none(),
+        "known_hosts must not be pinned on invalid password"
+    );
+
+    // (c) Valid SAS (case/hyphen-insensitive --yes-sas) + valid password enrolls, pins
+    //     known_hosts, and immediately connects over mTLS QUIC without restarting the host.
+    let normalized_sas_variant = expected_sas.replace('-', "").to_ascii_lowercase();
+    let ok_args = ClientPairArgs {
+        target: addr.to_string(),
+        method: ClientPairMethod::OsLogin {
+            username: Some("testuser".to_string()),
+            yes_sas: Some(normalized_sas_variant),
+        },
+        label: "testuser-workstation".to_string(),
+        pair_port,
+        save_profile: None,
+        config_dir: Some(client_dir.clone()),
+    };
+    let printed = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_client_pair_with_prompts(
+            &ok_args,
+            |_sas| unreachable!("--yes-sas skips interactive SAS prompt"),
+            || unreachable!("--user skips interactive username prompt"),
+            |user| {
+                assert_eq!(user, "testuser");
+                Ok(Zeroizing::new("correct-pass".to_string()))
+            },
+        ),
+    )
+    .await
+    .expect("valid os-login enrollment timed out")
+    .expect("valid os-login enrollment should succeed");
+    assert!(printed.contains("pinned"), "got: {printed}");
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 2);
+
+    let pinned = TrustedKeys::load(client_dir.join(KNOWN_HOSTS_FILE_NAME))
+        .expect("load known_hosts")
+        .find_by_label(&addr.to_string())
+        .expect("host key should be pinned in known_hosts");
+    assert_eq!(pinned.key, host_key);
+
+    let connect_args = ConnectArgs {
+        target: addr.to_string(),
+        interface: None,
+        run_for: None,
+        handshake_timeout: perigee_client::DEFAULT_HANDSHAKE_TIMEOUT,
+        host_key: None,
+        config_dir: Some(client_dir.clone()),
+        dump_frame: None,
+        window: false,
+        auto_reconnect: None,
+        scaling_mode: None,
+    };
+    let auth = client_auth_for(&connect_args).expect("auth from OS-login enrollment pin");
+    let session = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_with_channel_manager(
+            ConnectOptions::new(addr.to_string(), auth),
+            Arc::new(VirtualChannelManager::new_in_memory()),
+        ),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect should succeed immediately without host restart");
+    assert_eq!(session.state(), SessionState::Active);
+    session.disconnect("os-login enrollment test done").await;
 
     let _ = shutdown_tx.send(());
     host_task

@@ -1,17 +1,22 @@
 //! Argument parsing for the `perigee` command-line tool.
 
+use std::fmt;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use perigee_common::{ConnectionProfile, ProfileStore, ScalingMode, parse_scaling_mode};
 use perigee_host::{HostCommand, HostOptions, parse_host_args, resolve_host_command};
 use perigee_net::{
     ClientAuth, DEFAULT_PAIRING_PORT, IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NODE_KEY_LEN,
-    NodeIdentity, TrustedKeys, default_config_dir, node_key_from_hex, node_key_to_hex,
-    pair_with_host,
+    NodeIdentity, TrustedKeys, begin_os_enrollment, default_config_dir, node_key_from_hex,
+    node_key_to_hex, pair_with_code,
 };
+use zeroize::Zeroizing;
 
 /// Usage text for `perigee --help`.
 pub const USAGE: &str = "\
@@ -35,7 +40,10 @@ Usage:
   perigee trust add <HOST[:PORT]> <KEY> [--config-dir DIR]
   perigee trust list [--config-dir DIR]
   perigee trust remove <HOST[:PORT]> [--config-dir DIR]
-  perigee pair <HOST[:PORT]> <HOST_KEY> <SECRET> --label NAME [--pair-port PORT] [--config-dir DIR]
+  perigee pair <HOST[:PORT]> --code <XXX-XXX> [--label NAME] [--pair-port PORT]
+               [--save-profile NAME] [--config-dir DIR]
+  perigee pair <HOST[:PORT]> --os-login [--user USER] [--yes-sas SAS] [--label NAME]
+               [--pair-port PORT] [--save-profile NAME] [--config-dir DIR]
   perigee host [--bind ADDR] [--interface NAME] [--name NODE] [--config-dir DIR]
   perigee host identity | host trust add <KEY> <LABEL> | host trust list | host trust remove <KEY>
   perigee --help
@@ -47,8 +55,8 @@ Subcommands:
   profile    Manage saved connection profiles in profiles.json (list|add|edit|remove|export|import)
   identity   Print this machine's node key (created on first use)
   trust      Pin a host's node key for a <HOST[:PORT]> target, list or remove pins
-  pair       Pair with a host's pairing window (perigee-host pair): the host trusts this
-             machine under NAME and this machine pins the host for <HOST[:PORT]>
+  pair       Pair with a host using a 6-digit PAKE code (--code) or SAS-confirmed OS login
+             (--os-login): the host trusts this machine and this machine pins the host
   host       Run an embedded Perigee host daemon (accepts perigee-host flags)
 
 Connect options:
@@ -77,14 +85,17 @@ General options:
   -h, --help             Print this help text and exit
   -V, --version          Print version information and exit
 
-Trust is mutual and set up once per pair of machines:
+Pair with a 6-digit code (run `perigee-host pair` on the host):
+  on the client:  perigee pair <HOST[:PORT]> --code <XXX-XXX> [--save-profile <NAME>]
+
+Or enroll with your OS login on the host (confirming the Host SAS before entering password):
+  on the client:  perigee pair <HOST[:PORT]> --os-login [--user <USER>] [--save-profile <NAME>]
+
+For scripted/offline key pinning (escape hatch):
   on the host:    perigee-host identity            -> give KEY to the client
   on the client:  perigee trust add <HOST[:PORT]> <KEY>
   on the client:  perigee identity                 -> give KEY to the host
-  on the host:    perigee-host trust add <KEY> <LABEL>
-
-Or pair once (the host runs perigee-host pair and shows HOST_KEY and SECRET):
-  on the client:  perigee pair <HOST[:PORT]> <HOST_KEY> <SECRET> --label <NAME>";
+  on the host:    perigee-host trust add <KEY> <LABEL>";
 
 /// Parsed arguments for `perigee connect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,17 +190,44 @@ pub enum ClientAdmin {
     },
 }
 
+/// Authentication method for `perigee pair`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ClientPairMethod {
+    /// Pair using a 6-digit SPAKE2-Ed25519 PAKE code (`--code <XXX-XXX>`).
+    Code(Zeroizing<String>),
+    /// Enroll using SAS-confirmed OS login credentials (`--os-login`).
+    OsLogin {
+        username: Option<String>,
+        yes_sas: Option<String>,
+    },
+}
+
+impl fmt::Debug for ClientPairMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code(_) => f.debug_tuple("Code").field(&"<redacted>").finish(),
+            Self::OsLogin { username, yes_sas } => f
+                .debug_struct("OsLogin")
+                .field("username", username)
+                .field("yes_sas", yes_sas)
+                .finish(),
+        }
+    }
+}
+
 /// Parsed arguments for `perigee pair`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientPairArgs {
     /// Connect target the host key is pinned for (default port 4433).
     pub target: String,
-    pub host_key: [u8; NODE_KEY_LEN],
-    pub secret: String,
+    /// Pairing method (`--code <XXX-XXX>` or `--os-login`).
+    pub method: ClientPairMethod,
     /// Name the host lists this machine under in `trusted_clients`.
     pub label: String,
     /// TCP port of the host's pairing window (default 4434).
     pub pair_port: u16,
+    /// Optional friendly profile name to upsert in `profiles.json` on pairing success.
+    pub save_profile: Option<String>,
     pub config_dir: Option<PathBuf>,
 }
 
@@ -740,10 +778,41 @@ fn parse_client_admin(args: &[String]) -> Result<ClientAdmin> {
     }
 }
 
+fn default_client_label_from(candidate: Option<&str>) -> String {
+    if let Some(raw) = candidate {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.chars().any(char::is_whitespace) {
+            return trimmed.to_string();
+        }
+    }
+    "perigee-client".to_string()
+}
+
+fn default_client_label() -> String {
+    let candidate = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok());
+    default_client_label_from(candidate.as_deref())
+}
+
+fn normalize_host_sas(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| *c != '-' && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
 fn parse_pair_args(args: &[String]) -> Result<ClientPairArgs> {
-    let mut label = None;
+    let mut code: Option<Zeroizing<String>> = None;
+    let mut os_login = false;
+    let mut username: Option<String> = None;
+    let mut yes_sas: Option<String> = None;
+    let mut label: Option<String> = None;
     let mut pair_port = DEFAULT_PAIRING_PORT;
-    let mut config_dir = None;
+    let mut save_profile: Option<String> = None;
+    let mut config_dir: Option<PathBuf> = None;
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -753,7 +822,26 @@ fn parse_pair_args(args: &[String]) -> Result<ClientPairArgs> {
             i += 1;
             continue;
         }
-        if !matches!(flag, "--label" | "--pair-port" | "--config-dir") {
+        if flag == "--password" || flag.starts_with("--password=") {
+            bail!(
+                "--password is not supported for security reasons (passwords must never appear in process arguments); omit it to enter the password interactively"
+            );
+        }
+        if flag == "--os-login" {
+            os_login = true;
+            i += 1;
+            continue;
+        }
+        if !matches!(
+            flag,
+            "--code"
+                | "--user"
+                | "--yes-sas"
+                | "--label"
+                | "--pair-port"
+                | "--save-profile"
+                | "--config-dir"
+        ) {
             bail!("unknown argument '{flag}'; run perigee --help");
         }
         let value = match args.get(i + 1) {
@@ -761,30 +849,63 @@ fn parse_pair_args(args: &[String]) -> Result<ClientPairArgs> {
             _ => bail!("{flag} needs a value"),
         };
         match flag {
-            "--label" => label = Some(value.to_string()),
+            "--code" => code = Some(Zeroizing::new(value.to_string())),
+            "--user" => username = Some(value.to_string()),
+            "--yes-sas" => yes_sas = Some(value.to_string()),
+            "--label" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                    bail!("--label must be non-empty and contain no whitespace");
+                }
+                label = Some(trimmed.to_string());
+            }
             "--pair-port" => {
                 pair_port = value
                     .parse()
                     .with_context(|| format!("invalid --pair-port '{value}'"))?;
             }
+            "--save-profile" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    bail!("--save-profile must not be empty");
+                }
+                save_profile = Some(trimmed.to_string());
+            }
             _ => config_dir = Some(PathBuf::from(value)),
         }
         i += 2;
     }
-    let [target, host_key, secret] = positional.as_slice() else {
+
+    let [target] = positional.as_slice() else {
+        if positional.len() > 1 {
+            bail!(
+                "positional <HOST_KEY> <SECRET> arguments are no longer accepted; use `perigee pair <HOST[:PORT]> --code <XXX-XXX>` or `--os-login` (or `perigee trust add <HOST[:PORT]> <KEY>` for manual key pinning)"
+            );
+        }
         bail!(
-            "usage: perigee pair <HOST[:PORT]> <HOST_KEY> <SECRET> --label NAME [--pair-port PORT] [--config-dir DIR]"
+            "usage: perigee pair <HOST[:PORT]> (--code <XXX-XXX> | --os-login [--user USER] [--yes-sas SAS]) [--label NAME] [--pair-port PORT] [--save-profile NAME] [--config-dir DIR]"
         );
     };
-    let Some(label) = label else {
-        bail!("perigee pair needs --label NAME: the name the host lists this machine under");
+
+    let method = match (code, os_login) {
+        (Some(_), true) => bail!("cannot combine --code and --os-login; choose one pairing method"),
+        (None, false) => bail!("perigee pair requires either --code <XXX-XXX> or --os-login"),
+        (Some(code), false) => {
+            if username.is_some() || yes_sas.is_some() {
+                bail!("--user and --yes-sas can only be used with --os-login");
+            }
+            ClientPairMethod::Code(code)
+        }
+        (None, true) => ClientPairMethod::OsLogin { username, yes_sas },
     };
+
+    let label = label.unwrap_or_else(default_client_label);
     Ok(ClientPairArgs {
         target: (*target).to_string(),
-        host_key: node_key_from_hex(host_key)?,
-        secret: (*secret).to_string(),
+        method,
         label,
         pair_port,
+        save_profile,
         config_dir,
     })
 }
@@ -1063,27 +1184,204 @@ pub fn run_client_admin(admin: &ClientAdmin) -> Result<String> {
     }
 }
 
-/// Pairs with the host's pairing window (same IP as `args.target`, port `args.pair_port`), then
-/// pins the host key for `args.target` so `perigee connect` works with no further setup.
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()
+            .context("failed to enable raw terminal mode for masked password entry")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+fn prompt_confirm_host_sas(sas: &str) -> Result<bool> {
+    let mut err = io::stderr();
+    writeln!(err, "Host verification code (SAS): {sas}")?;
+    write!(err, "Trust this host and continue? [y/N]: ")?;
+    err.flush()?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .context("failed to read SAS confirmation")?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn prompt_os_username() -> Result<String> {
+    let mut err = io::stderr();
+    write!(err, "OS username: ")?;
+    err.flush()?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .context("failed to read OS username")?;
+    Ok(line.trim().to_string())
+}
+
+fn prompt_os_password_masked(username: &str) -> Result<Zeroizing<String>> {
+    let mut err = io::stderr();
+    write!(err, "OS password for {username}: ")?;
+    err.flush()?;
+
+    let _raw_guard = RawModeGuard::enter()?;
+    let mut password = Zeroizing::new(String::new());
+    loop {
+        let ev = event::read().context("failed to read password keystroke")?;
+        let Event::Key(key) = ev else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                write!(err, "\r\n")?;
+                err.flush()?;
+                return Ok(password);
+            }
+            KeyCode::Esc => {
+                write!(err, "\r\n")?;
+                err.flush()?;
+                bail!("password entry cancelled");
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                write!(err, "\r\n")?;
+                err.flush()?;
+                bail!("password entry cancelled");
+            }
+            KeyCode::Backspace => {
+                if password.pop().is_some() {
+                    write!(err, "\x08 \x08")?;
+                    err.flush()?;
+                }
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                password.push(c);
+                write!(err, "*")?;
+                err.flush()?;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pairs with the host's pairing listener (same IP as `args.target`, port `args.pair_port`)
+/// using either a 6-digit PAKE code or SAS-confirmed OS-login enrollment, pins the host key
+/// for `args.target`, and optionally saves a connection profile.
 pub async fn run_client_pair(args: &ClientPairArgs) -> Result<String> {
+    run_client_pair_with_prompts(
+        args,
+        prompt_confirm_host_sas,
+        prompt_os_username,
+        prompt_os_password_masked,
+    )
+    .await
+}
+
+/// Testable entry point for [`run_client_pair`] with injectable SAS confirmation, username,
+/// and masked password prompt callbacks.
+pub async fn run_client_pair_with_prompts<FConfirm, FUser, FPass>(
+    args: &ClientPairArgs,
+    mut confirm_sas: FConfirm,
+    mut read_username: FUser,
+    mut read_password: FPass,
+) -> Result<String>
+where
+    FConfirm: FnMut(&str) -> Result<bool>,
+    FUser: FnMut() -> Result<String>,
+    FPass: FnMut(&str) -> Result<Zeroizing<String>>,
+{
     let dir = client_config_dir(&args.config_dir)?;
     let target = perigee_client::canonical_target(&args.target)?;
     let quic_addr = perigee_client::resolve_host_addr(&target)?;
     let pair_addr = SocketAddr::new(quic_addr.ip(), args.pair_port);
     let identity = NodeIdentity::load_or_create(&dir.join(IDENTITY_FILE_NAME))?;
-    pair_with_host(
-        &identity,
-        pair_addr,
-        &args.host_key,
-        &args.secret,
-        &args.label,
-    )
-    .await?;
-    TrustedKeys::load(dir.join(KNOWN_HOSTS_FILE_NAME))?.pin(args.host_key, &target)?;
+
+    let paired = match &args.method {
+        ClientPairMethod::Code(code) => {
+            pair_with_code(&identity, pair_addr, code.as_str(), &args.label).await?
+        }
+        ClientPairMethod::OsLogin { username, yes_sas } => {
+            let session = begin_os_enrollment(pair_addr).await?;
+            let observed_sas = session.host_sas();
+            if let Some(expected_sas) = yes_sas {
+                if normalize_host_sas(expected_sas) != normalize_host_sas(&observed_sas) {
+                    bail!(
+                        "host verification code (SAS) mismatch: expected '{expected_sas}', host presented '{observed_sas}'; aborting without sending credentials"
+                    );
+                }
+            } else if !confirm_sas(&observed_sas)? {
+                bail!(
+                    "host verification code (SAS) not confirmed; aborting without sending credentials"
+                );
+            }
+
+            let resolved_user = match username {
+                Some(u) if !u.trim().is_empty() => u.trim().to_string(),
+                _ => {
+                    let entered = read_username()?;
+                    let trimmed = entered.trim().to_string();
+                    if trimmed.is_empty() {
+                        bail!("OS username must not be empty");
+                    }
+                    trimmed
+                }
+            };
+            let password = read_password(&resolved_user)?;
+            if password.is_empty() {
+                bail!("OS password must not be empty");
+            }
+            session
+                .complete(&identity, &resolved_user, password.as_str(), &args.label)
+                .await?
+        }
+    };
+
+    TrustedKeys::load(dir.join(KNOWN_HOSTS_FILE_NAME))?.reload_and_pin(paired.host_key, &target)?;
+
+    let saved_profile_note = if let Some(profile_name) = &args.save_profile {
+        let trimmed_name = profile_name.trim();
+        if trimmed_name.is_empty() {
+            bail!("--save-profile name must not be empty");
+        }
+        let store = ProfileStore::in_config_dir(&dir);
+        let profile = match store.find_by_id_or_name(trimmed_name)? {
+            Some(mut existing) => {
+                existing.friendly_name = trimmed_name.to_string();
+                existing.host_address = target.clone();
+                existing
+            }
+            None => ConnectionProfile {
+                friendly_name: trimmed_name.to_string(),
+                host_address: target.clone(),
+                ..ConnectionProfile::default()
+            },
+        };
+        let saved = store.upsert(profile)?;
+        format!(
+            "; saved profile '{}' -> {}",
+            saved.friendly_name, saved.host_address
+        )
+    } else {
+        String::new()
+    };
+
     Ok(format!(
-        "paired with {pair_addr}: the host trusts this machine as {}; pinned {} for {target}",
+        "paired with {pair_addr}: the host trusts this machine as {}; pinned {} (SAS {}) for {target}{saved_profile_note}",
         args.label,
-        node_key_to_hex(&args.host_key)
+        node_key_to_hex(&paired.host_key),
+        paired.host_sas
     ))
 }
 
@@ -1484,14 +1782,14 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_pair_args() {
-        let key = node_key_to_hex(&[0x55; NODE_KEY_LEN]);
-        let parsed = parse_cli_args(
+    fn test_parse_pair_args_code_and_os_login() {
+        // 1. 6-digit PAKE code with explicit label and pair port.
+        let parsed_code = parse_cli_args(
             &s(&[
                 "pair",
                 "192.0.2.10",
-                key.as_str(),
-                "abc123",
+                "--code",
+                "482-910",
                 "--label",
                 "testuser-laptop",
                 "--pair-port",
@@ -1501,32 +1799,125 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            parsed,
+            parsed_code,
             CliCommand::Pair(ClientPairArgs {
                 target: "192.0.2.10".to_string(),
-                host_key: [0x55; NODE_KEY_LEN],
-                secret: "abc123".to_string(),
+                method: ClientPairMethod::Code(Zeroizing::new("482-910".to_string())),
                 label: "testuser-laptop".to_string(),
                 pair_port: 5000,
+                save_profile: None,
                 config_dir: None,
             })
         );
-        assert!(
-            parse_cli_args(&s(&["pair", "192.0.2.10", key.as_str(), "abc123"]), base()).is_err()
+        // Debug redacts the PAKE code.
+        assert!(!format!("{parsed_code:?}").contains("482-910"));
+
+        // 2. OS-login with --user, --yes-sas, --save-profile, and omitted --label (default fallback).
+        let parsed_os = parse_cli_args(
+            &s(&[
+                "pair",
+                "host.example.com:4433",
+                "--os-login",
+                "--user",
+                "testuser",
+                "--yes-sas",
+                "ABCD-EFGH-JKLM",
+                "--save-profile",
+                "work",
+            ]),
+            base(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_os,
+            CliCommand::Pair(ClientPairArgs {
+                target: "host.example.com:4433".to_string(),
+                method: ClientPairMethod::OsLogin {
+                    username: Some("testuser".to_string()),
+                    yes_sas: Some("ABCD-EFGH-JKLM".to_string()),
+                },
+                label: default_client_label(),
+                pair_port: DEFAULT_PAIRING_PORT,
+                save_profile: Some("work".to_string()),
+                config_dir: None,
+            })
         );
-        assert!(parse_cli_args(&s(&["pair", "192.0.2.10", key.as_str()]), base()).is_err());
+        assert!(!default_client_label().is_empty());
+        assert_eq!(default_client_label_from(None), "perigee-client");
+        assert_eq!(default_client_label_from(Some("  ")), "perigee-client");
+        assert_eq!(
+            default_client_label_from(Some("bad host")),
+            "perigee-client"
+        );
+        assert_eq!(
+            default_client_label_from(Some("workstation\n")),
+            "workstation"
+        );
+
+        // 3. Reject --password and --password=... for security.
+        let pw_err = parse_cli_args(
+            &s(&[
+                "pair",
+                "192.0.2.10",
+                "--os-login",
+                "--user",
+                "testuser",
+                "--password",
+                "secret",
+            ]),
+            base(),
+        )
+        .unwrap_err();
+        assert!(
+            pw_err.to_string().contains("--password"),
+            "unexpected error: {pw_err}"
+        );
+        assert!(
+            parse_cli_args(
+                &s(&["pair", "192.0.2.10", "--os-login", "--password=secret",]),
+                base()
+            )
+            .is_err()
+        );
+
+        // 4. Reject legacy positional <HOST_KEY> <SECRET> hex arguments.
+        let key = node_key_to_hex(&[0x55; NODE_KEY_LEN]);
+        let legacy_err = parse_cli_args(
+            &s(&["pair", "192.0.2.10", key.as_str(), "abc123", "--label", "x"]),
+            base(),
+        )
+        .unwrap_err();
+        assert!(
+            legacy_err.to_string().contains("--code"),
+            "unexpected error: {legacy_err}"
+        );
+
+        // 5. Reject missing method, conflicting methods, mismatched flags, and unknown flags.
+        assert!(parse_cli_args(&s(&["pair", "192.0.2.10"]), base()).is_err());
+        assert!(
+            parse_cli_args(
+                &s(&["pair", "192.0.2.10", "--code", "482-910", "--os-login"]),
+                base()
+            )
+            .is_err()
+        );
         assert!(
             parse_cli_args(
                 &s(&[
                     "pair",
                     "192.0.2.10",
-                    key.as_str(),
-                    "abc123",
-                    "--label",
-                    "x",
-                    "--bogus",
-                    "1"
+                    "--code",
+                    "482-910",
+                    "--user",
+                    "testuser",
                 ]),
+                base()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(
+                &s(&["pair", "192.0.2.10", "--code", "482-910", "--bogus", "1",]),
                 base()
             )
             .is_err()
