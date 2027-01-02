@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0276"
 type = "task"
 title = "Keep switched software decoder sticky while returning Err when cached-keyframe fallback fires on non-keyframe stalls/errors so ClientSessionPipeline emits LossReport (BUG-0147)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_client"
 created_at = "2027-01-02T05:03:41Z"
-updated_at = "2027-01-02T05:03:41Z"
+updated_at = "2027-01-02T05:10:27Z"
 source_ref = "STEP 22A"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 2
 iteration_count = 1
+last_timer_session = "TASK-0276@2027-01-02T05:07:32Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2027-01-02"
+commit = "3c2ab72"
+summary = "STEP 22A: Emit `LossReport` while preserving sticky software decoder on cached-keyframe fallback (`BUG-0147`) (phased check PASS)"

@@ -146,6 +146,6 @@ created_at = "2027-01-02T02:49:46Z"
 [[items.tasks]]
 id = "TASK-0276"
 title = "Keep switched software decoder sticky while returning Err when cached-keyframe fallback fires on non-keyframe stalls/errors so ClientSessionPipeline emits LossReport (BUG-0147)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2027-01-02T05:03:41Z"
