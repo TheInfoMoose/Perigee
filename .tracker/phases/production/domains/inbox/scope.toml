@@ -144,7 +144,7 @@ created_at = "2026-12-31T17:32:43Z"
 [[items.tasks]]
 id = "TASK-0277"
 title = "Promote already-locked curve25519-dalek/subtle + workspace serde/serde_json/zeroize/crossterm into crate manifests (offline Cargo.lock sync) and implement RFC 9382 SPAKE2-Ed25519 + Host SAS (pake.rs) in perigee-link (Carbon escalation candidate)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2027-01-02T05:03:41Z"
 
