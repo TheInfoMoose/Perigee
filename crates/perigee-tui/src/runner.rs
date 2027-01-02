@@ -1,9 +1,11 @@
-//! Live TUI event loop, SSH pairing execution, and reusable `ViewerEventLoop` session handoff.
+//! Live TUI event loop, zero-hex PAKE / OS-login pairing execution, and reusable
+//! `ViewerEventLoop` session handoff.
 //!
-//! Coordinates terminal suspend/restore via [`TerminalModeGuard`], executes SSH pairing via
-//! `perigee_net::pair_with_host`, and drives `perigee_client::connect_with_reconnect` alongside
-//! `perigee_client::ViewerEventLoop` so users can connect, disconnect, and reconnect repeatedly
-//! within a single TUI session without writing raw output to stdout/stderr.
+//! Coordinates terminal suspend/restore via [`TerminalModeGuard`], executes 6-digit PAKE pairing
+//! via `perigee_net::pair_with_code` and 2-step SAS-confirmed OS-login enrollment via
+//! `perigee_net::begin_os_enrollment`, and drives `perigee_client::connect_with_reconnect`
+//! alongside `perigee_client::ViewerEventLoop` so users can connect, disconnect, and reconnect
+//! repeatedly within a single TUI session without writing raw output to stdout/stderr.
 
 use std::io;
 use std::net::SocketAddr;
@@ -20,14 +22,17 @@ use perigee_client::{
     load_client_auth, resolve_host_addr,
 };
 use perigee_common::{ConnectionProfile, ScalingMode};
-use perigee_net::{IDENTITY_FILE_NAME, NodeIdentity, pair_with_host};
+use perigee_net::{
+    IDENTITY_FILE_NAME, NodeIdentity, OsEnrollmentSession, PairedHost, begin_os_enrollment,
+    pair_with_code,
+};
 use perigee_protocol::{InputEvent, MonitorInfo};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use tokio::sync::{mpsc, watch};
 
 use crate::app::{SessionOutcome, TuiAction, TuiApp};
-use crate::forms::PairSubmission;
+use crate::forms::{ModalState, OsEnrollmentRequest, PairCodeSubmission, SasConfirmState};
 use crate::terminal::{CrosstermLifecycle, TerminalLifecycle, TerminalModeGuard};
 use crate::ui;
 
@@ -387,6 +392,15 @@ fn spawn_window_topology_forwarder(
     })
 }
 
+/// Live 2-step OS-login enrollment session held across [`ModalState::SasConfirm`] so
+/// credentials are sent over the exact SSH connection whose Host SAS the user verified.
+///
+/// Dropping this struct closes the SSH channel and zeroizes `request.password`.
+struct PendingOsEnrollment {
+    session: OsEnrollmentSession,
+    request: OsEnrollmentRequest,
+}
+
 /// Executes a single [`TuiAction`] emitted by [`TuiApp::handle_key`], suspending and restoring
 /// terminal raw mode around viewer sessions and routing pairing errors back into `app` inline.
 ///
@@ -405,10 +419,46 @@ where
     L: TerminalLifecycle,
     S: SessionLauncher,
 {
-    match action {
-        TuiAction::None => Ok(false),
-        TuiAction::Quit => Ok(true),
+    let mut pending = None;
+    run_tui_action_with_enrollment(
+        action,
+        app,
+        terminal,
+        terminal_guard,
+        launcher,
+        &mut pending,
+    )
+    .await
+}
+
+async fn run_tui_action_with_enrollment<B, L, S>(
+    action: TuiAction,
+    app: &mut TuiApp,
+    terminal: &mut Terminal<B>,
+    terminal_guard: &mut TerminalModeGuard<L>,
+    launcher: &mut S,
+    pending_os_enrollment: &mut Option<PendingOsEnrollment>,
+) -> Result<bool>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    L: TerminalLifecycle,
+    S: SessionLauncher,
+{
+    if !matches!(app.modal(), ModalState::SasConfirm(_))
+        && !matches!(action, TuiAction::BeginOsEnrollment(_))
+    {
+        *pending_os_enrollment = None;
+    }
+
+    let should_quit = match action {
+        TuiAction::None => false,
+        TuiAction::Quit => {
+            *pending_os_enrollment = None;
+            true
+        }
         TuiAction::Connect(profile) => {
+            *pending_os_enrollment = None;
             let profile_name = profile.friendly_name.clone();
             let request = SessionLaunchRequest {
                 profile,
@@ -421,29 +471,102 @@ where
                 .clear()
                 .context("failed to clear terminal after viewer session")?;
             app.apply_session_outcome(&profile_name, outcome);
-            Ok(false)
+            false
         }
-        TuiAction::PairHost(submission) => {
-            let pair_res = execute_pair_submission(app.config_dir(), &submission).await;
-            app.apply_pair_result(&submission.target, submission.host_key, pair_res);
-            Ok(false)
+        TuiAction::PairWithCode(submission) => {
+            *pending_os_enrollment = None;
+            let pair_res = execute_pair_with_code(app.config_dir(), &submission).await;
+            app.apply_pair_result(&submission.target, pair_res);
+            false
         }
+        TuiAction::BeginOsEnrollment(request) => {
+            *pending_os_enrollment = None;
+            let begin_res = begin_os_enrollment_for_request(&request).await;
+            match begin_res {
+                Ok((canonical, pair_addr, session)) => {
+                    let sas_state = SasConfirmState {
+                        target: request.target.clone(),
+                        canonical_target: canonical,
+                        pair_addr,
+                        username: request.username.clone(),
+                        label: request.label.clone(),
+                        host_key: session.host_key(),
+                        host_sas: session.host_sas(),
+                        error: None,
+                    };
+                    *pending_os_enrollment = Some(PendingOsEnrollment { session, request });
+                    app.open_sas_confirm(sas_state);
+                }
+                Err(err) => {
+                    let target = request.target.clone();
+                    drop(request);
+                    app.apply_pair_result(&target, Err(err));
+                }
+            }
+            false
+        }
+        TuiAction::ConfirmOsEnrollment => {
+            if let Some(pending) = pending_os_enrollment.take() {
+                let target = pending.request.target.clone();
+                let enroll_res = execute_os_enrollment_completion(app.config_dir(), pending).await;
+                app.apply_pair_result(&target, enroll_res);
+            } else {
+                app.apply_pair_result(
+                    "host",
+                    Err(anyhow::anyhow!(
+                        "OS enrollment session expired or closed; press Esc and retry."
+                    )),
+                );
+            }
+            false
+        }
+        TuiAction::CancelOsEnrollment => {
+            *pending_os_enrollment = None;
+            false
+        }
+    };
+
+    if !matches!(app.modal(), ModalState::SasConfirm(_)) {
+        *pending_os_enrollment = None;
     }
+
+    Ok(should_quit)
 }
 
-async fn execute_pair_submission(config_dir: &Path, sub: &PairSubmission) -> Result<()> {
-    let canonical = canonical_target(&sub.target)?;
+fn resolve_pair_addr(target: &str, pairing_port: u16) -> Result<(String, SocketAddr)> {
+    let canonical = canonical_target(target)?;
     let quic_addr = resolve_host_addr(&canonical)?;
-    let pair_addr = SocketAddr::new(quic_addr.ip(), sub.pairing_port);
+    Ok((canonical, SocketAddr::new(quic_addr.ip(), pairing_port)))
+}
+
+async fn execute_pair_with_code(config_dir: &Path, sub: &PairCodeSubmission) -> Result<PairedHost> {
+    let (_canonical, pair_addr) = resolve_pair_addr(&sub.target, sub.pairing_port)?;
     let identity = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))?;
-    pair_with_host(
-        &identity,
-        pair_addr,
-        &sub.host_key,
-        sub.secret.as_str(),
-        &sub.label,
-    )
-    .await
+    pair_with_code(&identity, pair_addr, sub.code.as_str(), &sub.label).await
+}
+
+async fn begin_os_enrollment_for_request(
+    req: &OsEnrollmentRequest,
+) -> Result<(String, SocketAddr, OsEnrollmentSession)> {
+    let (canonical, pair_addr) = resolve_pair_addr(&req.target, req.pairing_port)?;
+    let session = begin_os_enrollment(pair_addr).await?;
+    Ok((canonical, pair_addr, session))
+}
+
+async fn execute_os_enrollment_completion(
+    config_dir: &Path,
+    pending: PendingOsEnrollment,
+) -> Result<PairedHost> {
+    let identity = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))?;
+    pending
+        .session
+        .complete(
+            &identity,
+            &pending.request.username,
+            pending.request.password.as_str(),
+            &pending.request.label,
+        )
+        .await
 }
 
 type BoxedPanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
@@ -489,8 +612,13 @@ pub async fn run_tui(config_dir: PathBuf) -> Result<()> {
         .context("failed to clear initial TUI frame")?;
 
     let mut launcher = LiveSessionLauncher::new(tokio::runtime::Handle::current());
+    let mut pending_os_enrollment: Option<PendingOsEnrollment> = None;
 
     loop {
+        if !matches!(app.modal(), ModalState::SasConfirm(_)) {
+            pending_os_enrollment = None;
+        }
+
         terminal
             .draw(|frame| ui::render(frame, &app))
             .context("failed to draw TUI frame")?;
@@ -505,12 +633,13 @@ pub async fn run_tui(config_dir: PathBuf) -> Result<()> {
             .context("failed to read terminal input event")?;
         if let Event::Key(key) = ev {
             let action = app.handle_key(key);
-            let should_quit = run_tui_action_with_launcher(
+            let should_quit = run_tui_action_with_enrollment(
                 action,
                 &mut app,
                 &mut terminal,
                 &mut terminal_guard,
                 &mut launcher,
+                &mut pending_os_enrollment,
             )
             .await?;
             if should_quit {
@@ -518,6 +647,8 @@ pub async fn run_tui(config_dir: PathBuf) -> Result<()> {
             }
         }
     }
+
+    drop(pending_os_enrollment);
 
     terminal_guard.restore()?;
     Ok(())
@@ -670,13 +801,13 @@ mod tests {
             ]
         );
 
-        // Verify PairHost with an invalid target keeps the TUI alive with an inline [ERR] banner.
+        // Verify PairWithCode with an invalid target keeps the TUI alive with an inline [ERR] banner.
         let quit_pair = run_tui_action_with_launcher(
-            TuiAction::PairHost(PairSubmission {
+            TuiAction::PairWithCode(PairCodeSubmission {
                 target: String::new(),
+                canonical_target: String::new(),
                 pairing_port: 4434,
-                host_key: [0x11; 32],
-                secret: ZeroizingSecret::new("ephemeral-test-secret"),
+                code: ZeroizingSecret::new("123-456"),
                 label: String::from("testuser"),
             }),
             &mut app,
@@ -688,6 +819,143 @@ mod tests {
         .expect("pair action keeps TUI alive");
         assert!(!quit_pair);
         assert_eq!(app.status().kind, StatusKind::Error);
+
+        // Verify live 6-digit PAKE pairing via TuiAction::PairWithCode pins host & saves profile.
+        let host_dir = TempDir::new().expect("host tempdir");
+        let host_identity = NodeIdentity::load_or_create(&host_dir.path().join(IDENTITY_FILE_NAME))
+            .expect("host identity");
+        let window = perigee_net::PakePairingWindow::bind(
+            &host_identity,
+            host_dir.path().join(perigee_net::TRUSTED_CLIENTS_FILE_NAME),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("bind PAKE pairing window");
+        let pake_addr = window.local_addr().expect("local addr");
+        let pake_code = window.code().to_string();
+        let host_task = tokio::spawn(async move { window.run().await });
+
+        let quit_pake = run_tui_action_with_launcher(
+            TuiAction::PairWithCode(PairCodeSubmission {
+                target: String::from("127.0.0.1:4433"),
+                canonical_target: String::from("127.0.0.1:4433"),
+                pairing_port: pake_addr.port(),
+                code: ZeroizingSecret::new(pake_code),
+                label: String::from("testuser"),
+            }),
+            &mut app,
+            &mut terminal,
+            &mut guard,
+            &mut launcher,
+        )
+        .await
+        .expect("PAKE pair action");
+        assert!(!quit_pake);
+        assert_eq!(app.status().kind, StatusKind::Ok);
+        let paired_client = host_task
+            .await
+            .expect("host join")
+            .expect("host window result")
+            .expect("paired client");
+        assert_eq!(paired_client.label, "testuser");
+        assert_eq!(
+            app.pinned_key_for_host("127.0.0.1:4433")
+                .expect("pinned after PAKE")
+                .key,
+            host_identity.public_key()
+        );
+
+        // Verify 2-step BeginOsEnrollment -> ModalState::SasConfirm -> ConfirmOsEnrollment flow.
+        struct StubOsAuth;
+        impl perigee_net::OsAuthenticator for StubOsAuth {
+            fn verify(&self, username: &str, password: &str) -> Result<bool> {
+                Ok(username == "testuser" && password == "correct-test-pass")
+            }
+        }
+
+        let os_host_dir = TempDir::new().expect("os host tempdir");
+        let os_host_identity =
+            NodeIdentity::load_or_create(&os_host_dir.path().join(IDENTITY_FILE_NAME))
+                .expect("os host identity");
+        let service = Arc::new(
+            perigee_net::HostPairingService::new(
+                &os_host_identity,
+                os_host_dir.path().to_path_buf(),
+                Some(Arc::new(StubOsAuth)),
+            )
+            .expect("create HostPairingService"),
+        );
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind os pairing listener");
+        let os_pair_addr = listener.local_addr().expect("os pair addr");
+        let service_task = {
+            let svc = Arc::clone(&service);
+            tokio::spawn(async move { svc.serve_on(listener).await })
+        };
+
+        let mut pending_enrollment = None;
+        let quit_begin = run_tui_action_with_enrollment(
+            TuiAction::BeginOsEnrollment(OsEnrollmentRequest {
+                target: String::from("127.0.0.1:4435"),
+                canonical_target: String::from("127.0.0.1:4435"),
+                pairing_port: os_pair_addr.port(),
+                username: String::from("testuser"),
+                password: ZeroizingSecret::new("correct-test-pass"),
+                label: String::from("tui-os"),
+            }),
+            &mut app,
+            &mut terminal,
+            &mut guard,
+            &mut launcher,
+            &mut pending_enrollment,
+        )
+        .await
+        .expect("begin OS enrollment");
+        assert!(!quit_begin);
+        assert!(pending_enrollment.is_some());
+        match app.modal() {
+            ModalState::SasConfirm(sas) => {
+                assert_eq!(sas.host_key, os_host_identity.public_key());
+                assert_eq!(
+                    sas.host_sas,
+                    perigee_net::host_sas(&os_host_identity.public_key())
+                );
+                assert_eq!(sas.username, "testuser");
+            }
+            other => panic!("expected ModalState::SasConfirm, got {other:?}"),
+        }
+
+        let quit_confirm = run_tui_action_with_enrollment(
+            TuiAction::ConfirmOsEnrollment,
+            &mut app,
+            &mut terminal,
+            &mut guard,
+            &mut launcher,
+            &mut pending_enrollment,
+        )
+        .await
+        .expect("confirm OS enrollment");
+        assert!(!quit_confirm);
+        assert!(pending_enrollment.is_none());
+        assert_eq!(app.modal(), &ModalState::None);
+        assert_eq!(app.status().kind, StatusKind::Ok);
+        assert_eq!(
+            app.pinned_key_for_host("127.0.0.1:4435")
+                .expect("pinned after OS enrollment")
+                .key,
+            os_host_identity.public_key()
+        );
+        assert!(
+            store
+                .list()
+                .expect("list profiles")
+                .iter()
+                .any(|p| p.host_address == "127.0.0.1:4435"),
+            "expected OS-enrolled host to be auto-saved in ProfileStore"
+        );
+        service_task.abort();
     }
 
     #[tokio::test]

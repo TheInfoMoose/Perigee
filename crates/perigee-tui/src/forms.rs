@@ -114,34 +114,80 @@ impl ProfileFormField {
     }
 }
 
-/// Active input field inside the SSH host pairing modal.
+/// Pairing authentication mode in the host pairing modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairMethod {
+    Code,
+    OsLogin,
+}
+
+impl PairMethod {
+    /// Toggles between 6-digit PAKE code and OS-login enrollment modes.
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Code => Self::OsLogin,
+            Self::OsLogin => Self::Code,
+        }
+    }
+}
+
+/// Active input field inside the zero-hex host pairing modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairFormField {
+    Method,
     Target,
     PairingPort,
-    HostKeyHex,
-    Secret,
+    Code,
+    Username,
+    Password,
     Label,
 }
 
 impl PairFormField {
-    fn next(self) -> Self {
-        match self {
-            Self::Target => Self::PairingPort,
-            Self::PairingPort => Self::HostKeyHex,
-            Self::HostKeyHex => Self::Secret,
-            Self::Secret => Self::Label,
-            Self::Label => Self::Target,
+    fn next(self, method: PairMethod) -> Self {
+        match method {
+            PairMethod::Code => match self {
+                Self::Method => Self::Target,
+                Self::Target => Self::PairingPort,
+                Self::PairingPort => Self::Code,
+                Self::Code => Self::Label,
+                Self::Label | Self::Username | Self::Password => Self::Method,
+            },
+            PairMethod::OsLogin => match self {
+                Self::Method => Self::Target,
+                Self::Target => Self::PairingPort,
+                Self::PairingPort => Self::Username,
+                Self::Username => Self::Password,
+                Self::Password => Self::Label,
+                Self::Label | Self::Code => Self::Method,
+            },
         }
     }
 
-    fn prev(self) -> Self {
-        match self {
-            Self::Target => Self::Label,
-            Self::PairingPort => Self::Target,
-            Self::HostKeyHex => Self::PairingPort,
-            Self::Secret => Self::HostKeyHex,
-            Self::Label => Self::Secret,
+    fn prev(self, method: PairMethod) -> Self {
+        match method {
+            PairMethod::Code => match self {
+                Self::Method => Self::Label,
+                Self::Target => Self::Method,
+                Self::PairingPort => Self::Target,
+                Self::Code => Self::PairingPort,
+                Self::Label | Self::Username | Self::Password => Self::Code,
+            },
+            PairMethod::OsLogin => match self {
+                Self::Method => Self::Label,
+                Self::Target => Self::Method,
+                Self::PairingPort => Self::Target,
+                Self::Username => Self::PairingPort,
+                Self::Password => Self::Username,
+                Self::Label | Self::Code => Self::Password,
+            },
+        }
+    }
+
+    fn is_valid_for(self, method: PairMethod) -> bool {
+        match method {
+            PairMethod::Code => !matches!(self, Self::Username | Self::Password),
+            PairMethod::OsLogin => !matches!(self, Self::Code),
         }
     }
 }
@@ -183,17 +229,42 @@ pub enum ModalState {
         host_address: String,
     },
     PairForm(PairFormState),
+    SasConfirm(SasConfirmState),
     TrustManager(TrustManagerState),
 }
 
-/// Validated submission emitted when the user submits the SSH pairing modal.
+/// Validated submission emitted when the user submits the 6-digit PAKE pairing form.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PairSubmission {
+pub struct PairCodeSubmission {
     pub target: String,
+    pub canonical_target: String,
     pub pairing_port: u16,
-    pub host_key: [u8; NODE_KEY_LEN],
-    pub secret: ZeroizingSecret,
+    pub code: ZeroizingSecret,
     pub label: String,
+}
+
+/// Validated request emitted when the user initiates 2-step OS-login enrollment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsEnrollmentRequest {
+    pub target: String,
+    pub canonical_target: String,
+    pub pairing_port: u16,
+    pub username: String,
+    pub password: ZeroizingSecret,
+    pub label: String,
+}
+
+/// State for the 2-step Host SAS confirmation modal shown before transmitting OS credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SasConfirmState {
+    pub target: String,
+    pub canonical_target: String,
+    pub pair_addr: SocketAddr,
+    pub username: String,
+    pub label: String,
+    pub host_key: [u8; NODE_KEY_LEN],
+    pub host_sas: String,
+    pub error: Option<String>,
 }
 
 /// Event emitted by [`ProfileFormState::handle_key`].
@@ -375,17 +446,27 @@ impl ProfileFormState {
 pub(crate) enum PairFormEvent {
     None,
     Cancel,
-    Submit(PairSubmission),
+    SubmitCode(PairCodeSubmission),
+    SubmitOsLogin(OsEnrollmentRequest),
 }
 
-/// State for the SSH host pairing modal form.
+/// Validated submission built by [`PairFormState::validate_and_build`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairFormSubmission {
+    Code(PairCodeSubmission),
+    OsLogin(OsEnrollmentRequest),
+}
+
+/// State for the zero-hex host pairing modal form (6-digit PAKE code or OS-login enrollment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairFormState {
+    pub method: PairMethod,
     pub active_field: PairFormField,
     pub target: String,
     pub pairing_port: String,
-    pub host_key_hex: String,
-    secret: ZeroizingSecret,
+    pub code: ZeroizingSecret,
+    pub username: String,
+    pub password: ZeroizingSecret,
     pub label: String,
     pub error: Option<String>,
 }
@@ -394,26 +475,39 @@ impl PairFormState {
     /// Creates a pairing form optionally pre-filled with the selected profile's host address.
     pub fn for_profile(profile: Option<&ConnectionProfile>) -> Self {
         Self {
-            active_field: PairFormField::Target,
+            method: PairMethod::Code,
+            active_field: PairFormField::Method,
             target: profile
                 .map(|item| item.host_address.clone())
                 .unwrap_or_default(),
             pairing_port: DEFAULT_PAIRING_PORT.to_string(),
-            host_key_hex: String::new(),
-            secret: ZeroizingSecret::default(),
+            code: ZeroizingSecret::default(),
+            username: String::new(),
+            password: ZeroizingSecret::default(),
             label: String::from("perigee-tui"),
             error: None,
         }
     }
 
-    /// Returns a masked representation (`'*'` per character) of the entered pairing secret.
-    pub fn secret_masked(&self) -> String {
-        self.secret.masked()
+    /// Toggles between [`PairMethod::Code`] and [`PairMethod::OsLogin`], keeping `active_field`
+    /// valid for the newly selected mode.
+    pub fn toggle_method(&mut self) {
+        self.method = self.method.toggle();
+        if !self.active_field.is_valid_for(self.method) {
+            self.active_field = PairFormField::Method;
+        }
+        self.error = None;
     }
 
-    /// Validates all pairing inputs and builds a [`PairSubmission`].
-    pub fn validate_and_build(&self) -> Result<PairSubmission, String> {
-        let target = validate_target_syntax(&self.target)?;
+    /// Returns a masked representation (`'*'` per character) of the entered OS password.
+    pub fn password_masked(&self) -> String {
+        self.password.masked()
+    }
+
+    /// Validates all pairing inputs for the active [`PairMethod`] and builds a submission.
+    pub fn validate_and_build(&self) -> Result<PairFormSubmission, String> {
+        let canonical = validate_target_syntax(&self.target)?;
+        let target = self.target.trim().to_string();
 
         let pairing_port: u16 = self
             .pairing_port
@@ -424,13 +518,6 @@ impl PairFormState {
             return Err(String::from("Pairing port must be between 1 and 65535."));
         }
 
-        let host_key = node_key_from_hex(&self.host_key_hex)
-            .map_err(|err| format!("Invalid host key hex: {err}"))?;
-
-        if self.secret.as_str().trim().is_empty() {
-            return Err(String::from("One-time pairing secret must not be empty."));
-        }
-
         let label = self.label.trim();
         if label.is_empty() {
             return Err(String::from("Client label must not be empty."));
@@ -439,13 +526,58 @@ impl PairFormState {
             return Err(String::from("Client label must not contain whitespace."));
         }
 
-        Ok(PairSubmission {
-            target,
-            pairing_port,
-            host_key,
-            secret: self.secret.clone(),
-            label: label.to_string(),
-        })
+        match self.method {
+            PairMethod::Code => {
+                let normalized_digits: String = self
+                    .code
+                    .as_str()
+                    .chars()
+                    .filter(|ch| !ch.is_ascii_whitespace() && *ch != '-')
+                    .collect();
+                if normalized_digits.len() != 6
+                    || !normalized_digits.chars().all(|ch| ch.is_ascii_digit())
+                {
+                    return Err(String::from(
+                        "Pairing code must be exactly 6 digits (e.g. 123-456).",
+                    ));
+                }
+                Ok(PairFormSubmission::Code(PairCodeSubmission {
+                    target,
+                    canonical_target: canonical,
+                    pairing_port,
+                    code: self.code.clone(),
+                    label: label.to_string(),
+                }))
+            }
+            PairMethod::OsLogin => {
+                let username = self.username.trim();
+                if username.is_empty() {
+                    return Err(String::from("OS username must not be empty."));
+                }
+                if username.len() > 256
+                    || username.chars().any(|ch| matches!(ch, '\0' | '\n' | '\r'))
+                {
+                    return Err(String::from("OS username contains invalid characters."));
+                }
+                let password = self.password.as_str();
+                if password.is_empty() {
+                    return Err(String::from("OS password must not be empty."));
+                }
+                if password.len() > 1024
+                    || password.chars().any(|ch| matches!(ch, '\0' | '\n' | '\r'))
+                {
+                    return Err(String::from("OS password contains invalid characters."));
+                }
+                Ok(PairFormSubmission::OsLogin(OsEnrollmentRequest {
+                    target,
+                    canonical_target: canonical,
+                    pairing_port,
+                    username: username.to_string(),
+                    password: self.password.clone(),
+                    label: label.to_string(),
+                }))
+            }
+        }
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> PairFormEvent {
@@ -456,17 +588,27 @@ impl PairFormState {
         match key.code {
             KeyCode::Esc => PairFormEvent::Cancel,
             KeyCode::Tab | KeyCode::Down => {
-                self.active_field = self.active_field.next();
+                self.active_field = self.active_field.next(self.method);
                 PairFormEvent::None
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.active_field = self.active_field.prev();
+                self.active_field = self.active_field.prev(self.method);
+                PairFormEvent::None
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.active_field == PairFormField::Method && no_ctrl_alt =>
+            {
+                self.toggle_method();
                 PairFormEvent::None
             }
             KeyCode::Enter => match self.validate_and_build() {
-                Ok(submission) => {
+                Ok(PairFormSubmission::Code(submission)) => {
                     self.error = None;
-                    PairFormEvent::Submit(submission)
+                    PairFormEvent::SubmitCode(submission)
+                }
+                Ok(PairFormSubmission::OsLogin(request)) => {
+                    self.error = None;
+                    PairFormEvent::SubmitOsLogin(request)
                 }
                 Err(err) => {
                     self.error = Some(err);
@@ -475,10 +617,12 @@ impl PairFormState {
             },
             KeyCode::Char('u' | 'U') if has_ctrl && !has_alt => {
                 match self.active_field {
+                    PairFormField::Method => {}
                     PairFormField::Target => self.target.clear(),
                     PairFormField::PairingPort => self.pairing_port.clear(),
-                    PairFormField::HostKeyHex => self.host_key_hex.clear(),
-                    PairFormField::Secret => self.secret.zeroize(),
+                    PairFormField::Code => self.code.zeroize(),
+                    PairFormField::Username => self.username.clear(),
+                    PairFormField::Password => self.password.zeroize(),
                     PairFormField::Label => self.label.clear(),
                 }
                 self.error = None;
@@ -486,17 +630,21 @@ impl PairFormState {
             }
             KeyCode::Backspace => {
                 match self.active_field {
+                    PairFormField::Method => {}
                     PairFormField::Target => {
                         self.target.pop();
                     }
                     PairFormField::PairingPort => {
                         self.pairing_port.pop();
                     }
-                    PairFormField::HostKeyHex => {
-                        self.host_key_hex.pop();
+                    PairFormField::Code => {
+                        self.code.pop();
                     }
-                    PairFormField::Secret => {
-                        self.secret.pop();
+                    PairFormField::Username => {
+                        self.username.pop();
+                    }
+                    PairFormField::Password => {
+                        self.password.pop();
                     }
                     PairFormField::Label => {
                         self.label.pop();
@@ -507,10 +655,12 @@ impl PairFormState {
             }
             KeyCode::Char(ch) if no_ctrl_alt => {
                 match self.active_field {
+                    PairFormField::Method => {}
                     PairFormField::Target => self.target.push(ch),
                     PairFormField::PairingPort => self.pairing_port.push(ch),
-                    PairFormField::HostKeyHex => self.host_key_hex.push(ch),
-                    PairFormField::Secret => self.secret.push(ch),
+                    PairFormField::Code => self.code.push(ch),
+                    PairFormField::Username => self.username.push(ch),
+                    PairFormField::Password => self.password.push(ch),
                     PairFormField::Label => self.label.push(ch),
                 }
                 self.error = None;

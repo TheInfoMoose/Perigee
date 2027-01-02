@@ -12,8 +12,9 @@ pub mod ui;
 
 pub use app::{FocusArea, SessionOutcome, StatusBanner, StatusKind, TuiAction, TuiApp};
 pub use forms::{
-    ModalState, PairFormField, PairFormState, PairSubmission, ProfileFormField, ProfileFormState,
-    TrustManagerFocus, TrustManagerState, ZeroizingSecret,
+    ModalState, OsEnrollmentRequest, PairCodeSubmission, PairFormField, PairFormState, PairMethod,
+    ProfileFormField, ProfileFormState, SasConfirmState, TrustManagerFocus, TrustManagerState,
+    ZeroizingSecret,
 };
 pub use runner::{
     LiveSessionLauncher, SessionLaunchRequest, SessionLauncher, run_tui,

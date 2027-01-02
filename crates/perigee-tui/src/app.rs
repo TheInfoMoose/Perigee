@@ -10,12 +10,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use perigee_client::canonical_target;
 use perigee_common::{ConnectionProfile, ProfileCatalog, ProfileStore};
 use perigee_net::{
-    IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NODE_KEY_LEN, NodeIdentity, TrustedKey, TrustedKeys,
+    IDENTITY_FILE_NAME, KNOWN_HOSTS_FILE_NAME, NodeIdentity, PairedHost, TrustedKey, TrustedKeys,
 };
 
 use crate::forms::{
-    ModalState, PairFormEvent, PairFormState, PairSubmission, ProfileFormEvent, ProfileFormState,
-    TrustManagerEvent, TrustManagerFocus, TrustManagerState,
+    ModalState, OsEnrollmentRequest, PairCodeSubmission, PairFormEvent, PairFormState,
+    ProfileFormEvent, ProfileFormState, SasConfirmState, TrustManagerEvent, TrustManagerFocus,
+    TrustManagerState,
 };
 
 const PAGE_STEP: usize = 10;
@@ -57,7 +58,10 @@ pub enum TuiAction {
     None,
     Quit,
     Connect(ConnectionProfile),
-    PairHost(PairSubmission),
+    PairWithCode(PairCodeSubmission),
+    BeginOsEnrollment(OsEnrollmentRequest),
+    ConfirmOsEnrollment,
+    CancelOsEnrollment,
 }
 
 /// Core state machine for the Perigee terminal UI.
@@ -209,19 +213,27 @@ impl TuiApp {
         }
     }
 
-    /// Applies the result of an asynchronous SSH host-pairing operation.
+    /// Transitions the modal into the 2-step Host SAS confirmation dialog for OS-login enrollment.
+    pub fn open_sas_confirm(&mut self, state: SasConfirmState) {
+        let sas = state.host_sas.clone();
+        let canonical = state.canonical_target.clone();
+        self.modal = ModalState::SasConfirm(state);
+        self.status = StatusBanner {
+            kind: StatusKind::Info,
+            message: format!("Verify host SAS {sas} for {canonical} before enrolling."),
+        };
+    }
+
+    /// Applies the result of an asynchronous host-pairing or OS-login enrollment operation.
     ///
-    /// On `Ok(())`, pins `host_key` for the canonical target in `known_hosts`, reloads
-    /// `known_hosts`, closes the pairing modal, and sets a [`StatusKind::Ok`] banner.
-    /// On `Err(err)`, surfaces an error status without logging any pairing secret.
-    pub fn apply_pair_result(
-        &mut self,
-        target: &str,
-        host_key: [u8; NODE_KEY_LEN],
-        result: Result<()>,
-    ) {
+    /// On `Ok(paired)`, pins `paired.host_key` for the canonical target in `known_hosts` via
+    /// [`TrustedKeys::reload_and_pin`], ensures a matching [`ConnectionProfile`] exists in
+    /// [`ProfileStore`], reloads profiles and `known_hosts`, closes the pairing/SAS modal, and
+    /// sets a [`StatusKind::Ok`] banner.
+    /// On `Err(err)`, surfaces an error status without logging any pairing code or password.
+    pub fn apply_pair_result(&mut self, target: &str, result: Result<PairedHost>) {
         match result {
-            Ok(()) => {
+            Ok(paired) => {
                 let canonical = match canonical_target(target) {
                     Ok(label) => label,
                     Err(err) => {
@@ -234,7 +246,7 @@ impl TuiApp {
                         return;
                     }
                 };
-                if let Err(err) = self.known_hosts.pin(host_key, &canonical) {
+                if let Err(err) = self.known_hosts.reload_and_pin(paired.host_key, &canonical) {
                     self.status = StatusBanner {
                         kind: StatusKind::Error,
                         message: format!(
@@ -243,31 +255,102 @@ impl TuiApp {
                     };
                     return;
                 }
-                match TrustedKeys::load(self.config_dir.join(KNOWN_HOSTS_FILE_NAME)) {
-                    Ok(reloaded) => {
-                        self.known_hosts = reloaded;
-                    }
+
+                let existing_catalog = match self.profile_store.load() {
+                    Ok(catalog) => catalog,
                     Err(err) => {
                         self.status = StatusBanner {
                             kind: StatusKind::Error,
                             message: format!(
-                                "Paired and pinned {canonical}, but reloading known_hosts failed: {err}"
+                                "Paired and pinned {canonical}, but loading profiles failed: {err}"
                             ),
                         };
                         return;
                     }
+                };
+
+                let existing_profile_id = existing_catalog
+                    .profiles
+                    .iter()
+                    .find(|profile| {
+                        canonical_target(&profile.host_address)
+                            .map(|addr| addr == canonical)
+                            .unwrap_or_else(|_| profile.host_address == canonical)
+                    })
+                    .map(|profile| profile.id.clone());
+
+                let (target_profile_id, created_profile) = if let Some(id) = existing_profile_id {
+                    (id, false)
+                } else {
+                    let friendly_name = unique_profile_name(&existing_catalog.profiles, &canonical);
+                    let new_profile = ConnectionProfile {
+                        friendly_name,
+                        host_address: canonical.clone(),
+                        ..ConnectionProfile::default()
+                    };
+                    match self.profile_store.upsert(new_profile) {
+                        Ok(saved) => (saved.id, true),
+                        Err(err) => {
+                            self.status = StatusBanner {
+                                kind: StatusKind::Error,
+                                message: format!(
+                                    "Paired and pinned {canonical}, but saving connection profile failed: {err}"
+                                ),
+                            };
+                            return;
+                        }
+                    }
+                };
+
+                if let Err(err) = self.reload() {
+                    self.status = StatusBanner {
+                        kind: StatusKind::Error,
+                        message: format!(
+                            "Paired and pinned {canonical}, but reloading state failed: {err}"
+                        ),
+                    };
+                    return;
                 }
-                if matches!(self.modal, ModalState::PairForm(_)) {
+
+                if let Some(new_idx) = self
+                    .visible_profiles()
+                    .iter()
+                    .position(|candidate| candidate.id == target_profile_id)
+                {
+                    self.selected_index = new_idx;
+                }
+
+                if matches!(
+                    self.modal,
+                    ModalState::PairForm(_) | ModalState::SasConfirm(_)
+                ) {
                     self.modal = ModalState::None;
                 }
+
                 self.status = StatusBanner {
                     kind: StatusKind::Ok,
-                    message: format!("Paired and pinned host key for {canonical}."),
+                    message: if created_profile {
+                        format!(
+                            "Paired {canonical} (SAS {}) and saved connection profile.",
+                            paired.host_sas
+                        )
+                    } else {
+                        format!(
+                            "Paired and pinned host key for {canonical} (SAS {}).",
+                            paired.host_sas
+                        )
+                    },
                 };
             }
             Err(err) => {
-                if let ModalState::PairForm(ref mut form) = self.modal {
-                    form.error = Some(format!("Pairing failed: {err}"));
+                match &mut self.modal {
+                    ModalState::PairForm(form) => {
+                        form.error = Some(format!("Pairing failed: {err}"));
+                    }
+                    ModalState::SasConfirm(sas) => {
+                        sas.error = Some(format!("Enrollment failed: {err}"));
+                    }
+                    _ => {}
                 }
                 self.status = StatusBanner {
                     kind: StatusKind::Error,
@@ -716,7 +799,20 @@ impl TuiApp {
                     self.modal = ModalState::None;
                     TuiAction::None
                 }
-                PairFormEvent::Submit(submission) => TuiAction::PairHost(submission),
+                PairFormEvent::SubmitCode(submission) => TuiAction::PairWithCode(submission),
+                PairFormEvent::SubmitOsLogin(request) => TuiAction::BeginOsEnrollment(request),
+            },
+            ModalState::SasConfirm(_) => match key.code {
+                KeyCode::Enter => TuiAction::ConfirmOsEnrollment,
+                KeyCode::Esc => {
+                    self.modal = ModalState::None;
+                    self.status = StatusBanner {
+                        kind: StatusKind::Info,
+                        message: String::from("Cancelled OS-login enrollment."),
+                    };
+                    TuiAction::CancelOsEnrollment
+                }
+                _ => TuiAction::None,
             },
             ModalState::TrustManager(state) => {
                 let event = state.handle_key(key);
@@ -803,11 +899,38 @@ impl TuiApp {
     }
 }
 
+fn unique_profile_name(existing: &[ConnectionProfile], canonical_target: &str) -> String {
+    let base = canonical_target
+        .strip_suffix(":4433")
+        .filter(|prefix| !prefix.is_empty())
+        .unwrap_or(canonical_target);
+    let is_taken = |candidate: &str| {
+        existing
+            .iter()
+            .any(|p| p.friendly_name.eq_ignore_ascii_case(candidate))
+    };
+    if !is_taken(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base} ({suffix})");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use perigee_net::{NODE_KEY_LEN, host_sas};
     use tempfile::tempdir;
 
     use super::*;
+    use crate::forms::{PairFormField, PairMethod};
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1088,85 +1211,173 @@ mod tests {
     }
 
     #[test]
-    fn test_pair_form_validation_secret_redaction_and_apply_pair_result() {
+    fn test_pair_form_code_and_os_login_modes_sas_and_profile_upsert() {
         let dir = tempdir().expect("create temp config dir");
         let store = ProfileStore::in_config_dir(dir.path());
-        store
-            .upsert(make_profile("p1", "Lab Host", "Lab", "192.0.2.42:4433"))
-            .expect("upsert profile");
-
         let mut app = TuiApp::load(dir.path().to_path_buf()).expect("load TuiApp");
 
-        // Open pair form ('p') -> pre-filled from selected profile.
+        // Open pair form ('p') with no saved profiles -> starts in Code mode on Method field.
         assert_eq!(app.handle_key(press(KeyCode::Char('p'))), TuiAction::None);
         match app.modal() {
             ModalState::PairForm(form) => {
-                assert_eq!(form.target, "192.0.2.42:4433");
+                assert_eq!(form.method, PairMethod::Code);
+                assert_eq!(form.active_field, PairFormField::Method);
                 assert_eq!(form.pairing_port, "4434");
                 assert_eq!(form.label, "perigee-tui");
             }
             other => panic!("expected PairForm, got {other:?}"),
         }
 
-        // Navigate to HostKeyHex and enter an invalid hex key -> submit shows inline error.
+        // Fill Target, skip PairingPort, enter invalid code -> inline validation error.
+        app.handle_key(press(KeyCode::Tab)); // Target
+        type_text(&mut app, "192.0.2.42:4433");
         app.handle_key(press(KeyCode::Tab)); // PairingPort
-        app.handle_key(press(KeyCode::Tab)); // HostKeyHex
-        type_text(&mut app, "not-valid-hex");
+        app.handle_key(press(KeyCode::Tab)); // Code
+        type_text(&mut app, "12-34");
         assert_eq!(app.handle_key(press(KeyCode::Enter)), TuiAction::None);
         match app.modal() {
             ModalState::PairForm(form) => {
-                assert!(form.error.is_some(), "expected invalid host key error");
+                assert!(form.error.is_some(), "expected invalid 6-digit code error");
             }
             other => panic!("expected PairForm to stay open, got {other:?}"),
         }
 
-        // Fix HostKeyHex to valid 64-char hex, fill Secret and Label.
-        let expected_key = [0xABu8; NODE_KEY_LEN];
-        let valid_hex = perigee_net::node_key_to_hex(&expected_key);
+        // Fix to valid 6-digit PAKE code and submit -> emits PairWithCode with redacted Debug.
         app.handle_key(ctrl('u'));
-        type_text(&mut app, &valid_hex);
+        type_text(&mut app, "123-456");
+        app.handle_key(press(KeyCode::Tab)); // Label
+        app.handle_key(ctrl('u'));
+        type_text(&mut app, "laptop");
+        let code_sub = match app.handle_key(press(KeyCode::Enter)) {
+            TuiAction::PairWithCode(sub) => sub,
+            other => panic!("expected TuiAction::PairWithCode, got {other:?}"),
+        };
+        assert_eq!(code_sub.target, "192.0.2.42:4433");
+        assert_eq!(code_sub.canonical_target, "192.0.2.42:4433");
+        assert_eq!(code_sub.pairing_port, 4434);
+        assert_eq!(code_sub.code.as_str(), "123-456");
+        assert_eq!(code_sub.label, "laptop");
+        assert!(!format!("{code_sub:?}").contains("123-456"));
 
-        app.handle_key(press(KeyCode::Tab)); // Secret
-        let raw_secret = "test-one-time-secret";
-        type_text(&mut app, raw_secret);
-
-        // Verify masked() renders '*' characters only and Debug never reveals the secret.
+        // Toggle Method to OsLogin via Right/Left/Space on Method field.
+        app.handle_key(press(KeyCode::Tab)); // wraps to Method
+        assert_eq!(app.handle_key(press(KeyCode::Right)), TuiAction::None);
         match app.modal() {
             ModalState::PairForm(form) => {
-                let masked = form.secret_masked();
-                assert_eq!(masked.len(), raw_secret.len());
+                assert_eq!(form.method, PairMethod::OsLogin);
+                assert_eq!(form.active_field, PairFormField::Method);
+            }
+            other => panic!("expected PairForm in OsLogin mode, got {other:?}"),
+        }
+        assert_eq!(app.handle_key(press(KeyCode::Left)), TuiAction::None);
+        assert!(matches!(
+            app.modal(),
+            ModalState::PairForm(f) if f.method == PairMethod::Code
+        ));
+        assert_eq!(app.handle_key(press(KeyCode::Char(' '))), TuiAction::None);
+        assert!(matches!(
+            app.modal(),
+            ModalState::PairForm(f) if f.method == PairMethod::OsLogin
+        ));
+
+        // Navigate OsLogin fields: Method -> Target -> PairingPort -> Username -> Password -> Label.
+        app.handle_key(press(KeyCode::Tab)); // Target
+        app.handle_key(press(KeyCode::Tab)); // PairingPort
+        app.handle_key(press(KeyCode::Tab)); // Username
+        type_text(&mut app, "testuser");
+        app.handle_key(press(KeyCode::Tab)); // Password
+        let raw_password = "ephemeral-os-password";
+        type_text(&mut app, raw_password);
+
+        // Verify password masking and Debug redaction.
+        match app.modal() {
+            ModalState::PairForm(form) => {
+                let masked = form.password_masked();
+                assert_eq!(masked.len(), raw_password.len());
                 assert!(masked.chars().all(|c| c == '*'));
-                assert!(!format!("{form:?}").contains(raw_secret));
+                assert!(!format!("{form:?}").contains(raw_password));
             }
             other => panic!("expected PairForm, got {other:?}"),
         }
 
-        app.handle_key(press(KeyCode::Tab)); // Label
-        app.handle_key(ctrl('u'));
-        type_text(&mut app, "laptop");
-
-        // Submit -> emits TuiAction::PairHost(submission).
-        let submission = match app.handle_key(press(KeyCode::Enter)) {
-            TuiAction::PairHost(sub) => sub,
-            other => panic!("expected TuiAction::PairHost, got {other:?}"),
+        // Submit -> emits TuiAction::BeginOsEnrollment with redacted Debug.
+        let enroll_req = match app.handle_key(press(KeyCode::Enter)) {
+            TuiAction::BeginOsEnrollment(req) => req,
+            other => panic!("expected TuiAction::BeginOsEnrollment, got {other:?}"),
         };
-        assert_eq!(submission.target, "192.0.2.42:4433");
-        assert_eq!(submission.pairing_port, 4434);
-        assert_eq!(submission.host_key, expected_key);
-        assert_eq!(submission.label, "laptop");
-        assert_eq!(submission.secret.as_str(), raw_secret);
-        assert_eq!(submission.secret.masked(), "*".repeat(raw_secret.len()));
-        assert!(!format!("{submission:?}").contains(raw_secret));
+        assert_eq!(enroll_req.target, "192.0.2.42:4433");
+        assert_eq!(enroll_req.canonical_target, "192.0.2.42:4433");
+        assert_eq!(enroll_req.pairing_port, 4434);
+        assert_eq!(enroll_req.username, "testuser");
+        assert_eq!(enroll_req.password.as_str(), raw_password);
+        assert_eq!(enroll_req.label, "laptop");
+        assert!(!format!("{enroll_req:?}").contains(raw_password));
 
-        // Applying Ok(()) pins key in known_hosts, closes modal, and sets StatusKind::Ok.
-        app.apply_pair_result(&submission.target, submission.host_key, Ok(()));
+        // Transition into ModalState::SasConfirm and verify Esc cancels cleanly.
+        let expected_key = [0xABu8; NODE_KEY_LEN];
+        let expected_sas = host_sas(&expected_key);
+        let sas_state = SasConfirmState {
+            target: enroll_req.target.clone(),
+            canonical_target: enroll_req.canonical_target.clone(),
+            pair_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)), 4434),
+            username: enroll_req.username.clone(),
+            label: enroll_req.label.clone(),
+            host_key: expected_key,
+            host_sas: expected_sas.clone(),
+            error: None,
+        };
+        app.open_sas_confirm(sas_state.clone());
+        assert!(matches!(app.modal(), ModalState::SasConfirm(s) if s.host_sas == expected_sas));
+
+        assert_eq!(
+            app.handle_key(press(KeyCode::Esc)),
+            TuiAction::CancelOsEnrollment
+        );
+        assert_eq!(app.modal(), &ModalState::None);
+
+        // Re-open SasConfirm, press Enter -> ConfirmOsEnrollment, then apply_pair_result(Ok).
+        app.open_sas_confirm(sas_state);
+        assert_eq!(
+            app.handle_key(press(KeyCode::Enter)),
+            TuiAction::ConfirmOsEnrollment
+        );
+
+        app.apply_pair_result(
+            &enroll_req.target,
+            Ok(PairedHost {
+                host_key: expected_key,
+                host_sas: expected_sas.clone(),
+            }),
+        );
         assert_eq!(app.modal(), &ModalState::None);
         assert_eq!(app.status().kind, StatusKind::Ok);
+        assert!(app.status().message.contains(&expected_sas));
+
+        // Host key pinned in known_hosts AND ConnectionProfile auto-created in ProfileStore.
         let pinned = app
             .pinned_key_for_host("192.0.2.42:4433")
             .expect("host key should be pinned");
         assert_eq!(pinned.key, expected_key);
         assert_eq!(pinned.label, "192.0.2.42:4433");
+
+        let saved_profiles = store.list().expect("list persisted profiles");
+        assert_eq!(saved_profiles.len(), 1);
+        assert_eq!(saved_profiles[0].host_address, "192.0.2.42:4433");
+        assert_eq!(app.total_profile_count(), 1);
+        assert_eq!(
+            app.selected_profile().expect("auto-selected").host_address,
+            "192.0.2.42:4433"
+        );
+
+        // Re-pairing the same host does NOT create a duplicate profile.
+        app.apply_pair_result(
+            &enroll_req.target,
+            Ok(PairedHost {
+                host_key: expected_key,
+                host_sas: expected_sas,
+            }),
+        );
+        assert_eq!(store.list().expect("list after re-pair").len(), 1);
     }
 
     #[test]

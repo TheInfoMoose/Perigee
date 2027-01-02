@@ -15,8 +15,8 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap}
 
 use crate::app::{FocusArea, StatusKind, TuiApp};
 use crate::forms::{
-    ModalState, PairFormField, PairFormState, ProfileFormField, ProfileFormState,
-    TrustManagerFocus, TrustManagerState,
+    ModalState, PairFormField, PairFormState, PairMethod, ProfileFormField, ProfileFormState,
+    SasConfirmState, TrustManagerFocus, TrustManagerState,
 };
 use crate::theme;
 
@@ -56,6 +56,7 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
             ..
         } => render_confirm_delete_modal(frame, area, friendly_name, host_address),
         ModalState::PairForm(form) => render_pair_form_modal(frame, area, form),
+        ModalState::SasConfirm(sas) => render_sas_confirm_modal(frame, area, sas),
         ModalState::TrustManager(state) => render_trust_manager_modal(frame, area, state),
     }
 }
@@ -517,7 +518,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             "Tab/Up/Down:Field Space:Toggle Ctrl+U:Clear Enter:Save Esc:Cancel"
         }
         ModalState::ConfirmDelete { .. } => "Enter/Y:Delete Esc/N:Cancel",
-        ModalState::PairForm(_) => "Tab/Up/Down:Field Ctrl+U:Clear Enter:Pair Esc:Cancel",
+        ModalState::PairForm(_) => {
+            "Left/Right:Method Tab/Up/Down:Field Ctrl+U:Clear Enter:Pair Esc:Cancel"
+        }
+        ModalState::SasConfirm(_) => "Enter:Trust & Enroll Esc:Cancel",
         ModalState::TrustManager(_) => {
             "Tab:Focus Up/Down:Select A:Pin Del/D:Remove Enter:Save Pin Esc:Close"
         }
@@ -602,22 +606,7 @@ fn render_profile_form_modal(frame: &mut Frame<'_>, area: Rect, form: &ProfileFo
 
     if let Some(ref err) = form.error {
         let max_err_rows = inner_height.saturating_sub(lines.len() + hint_rows).max(1);
-        let mut err_budget = max_err_rows.saturating_mul(inner_width).saturating_sub(6);
-        let mut err_line = Line::from(Span::styled(
-            format!("[ERR] {}", window_single_line(err, err_budget, false)),
-            theme::style_status(StatusKind::Error),
-        ));
-        while inner_width > 0
-            && err_budget > 0
-            && estimate_wrapped_rows(std::slice::from_ref(&err_line), inner_width) > max_err_rows
-        {
-            err_budget = err_budget.saturating_sub(1);
-            err_line = Line::from(Span::styled(
-                format!("[ERR] {}", window_single_line(err, err_budget, false)),
-                theme::style_status(StatusKind::Error),
-            ));
-        }
-        lines.push(err_line);
+        lines.push(fit_error_line(err, max_err_rows, inner_width));
     } else if lines.len() + 1 + hint_rows <= inner_height {
         lines.push(Line::from(""));
     }
@@ -675,19 +664,33 @@ fn render_confirm_delete_modal(
 }
 
 fn render_pair_form_modal(frame: &mut Frame<'_>, area: Rect, form: &PairFormState) {
-    let modal_area = centered_rect(area, 70, 14);
+    let modal_area = centered_rect(
+        area,
+        70u16.min(area.width.saturating_sub(2)),
+        16u16.min(area.height.saturating_sub(2)),
+    );
     frame.render_widget(Clear, modal_area);
 
     let block = Block::bordered()
-        .title(Span::styled(" Pair With Host (SSH) ", theme::style_title()))
+        .title(Span::styled(" Pair With Host ", theme::style_title()))
         .border_style(theme::style_border_active())
         .style(theme::style_base());
     let inner = block.inner(modal_area);
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
 
-    let masked_secret = form.secret_masked();
+    let method_value = match form.method {
+        PairMethod::Code => "< 6-Digit Code >",
+        PairMethod::OsLogin => "< OS Login >",
+    };
+
     let mut lines = vec![
+        form_field_line(
+            "Method",
+            method_value,
+            form.active_field == PairFormField::Method,
+            inner_width,
+        ),
         form_field_line(
             "Target",
             &form.target,
@@ -700,42 +703,133 @@ fn render_pair_form_modal(frame: &mut Frame<'_>, area: Rect, form: &PairFormStat
             form.active_field == PairFormField::PairingPort,
             inner_width,
         ),
-        form_field_line(
-            "Host Key Hex",
-            &form.host_key_hex,
-            form.active_field == PairFormField::HostKeyHex,
-            inner_width,
-        ),
-        form_field_line(
-            "Pairing Secret",
-            &masked_secret,
-            form.active_field == PairFormField::Secret,
-            inner_width,
-        ),
-        form_field_line(
-            "Client Label",
-            &form.label,
-            form.active_field == PairFormField::Label,
-            inner_width,
-        ),
     ];
 
-    let hint = "Tab/Up/Down: Field | Enter: Pair | Esc: Cancel";
-    let hint_rows = hint.chars().count().div_ceil(inner_width.max(1));
+    match form.method {
+        PairMethod::Code => {
+            lines.push(form_field_line(
+                "6-Digit Code",
+                form.code.as_str(),
+                form.active_field == PairFormField::Code,
+                inner_width,
+            ));
+        }
+        PairMethod::OsLogin => {
+            let masked_password = form.password_masked();
+            lines.push(form_field_line(
+                "Username",
+                &form.username,
+                form.active_field == PairFormField::Username,
+                inner_width,
+            ));
+            lines.push(form_field_line(
+                "Password",
+                &masked_password,
+                form.active_field == PairFormField::Password,
+                inner_width,
+            ));
+        }
+    }
+
+    lines.push(form_field_line(
+        "Client Label",
+        &form.label,
+        form.active_field == PairFormField::Label,
+        inner_width,
+    ));
+
+    let hint = "Left/Right: Method | Tab: Field | Enter: Pair | Esc: Cancel";
+    let hint_line = Line::from(Span::styled(hint, theme::style_muted()));
+    let hint_rows = if inner_width == 0 {
+        1
+    } else {
+        estimate_wrapped_rows(std::slice::from_ref(&hint_line), inner_width)
+    };
 
     if let Some(ref err) = form.error {
-        let err_rows = inner_height.saturating_sub(lines.len() + hint_rows).max(1);
-        let err_budget = err_rows.saturating_mul(inner_width).saturating_sub(6);
-        let err_text = window_single_line(err, err_budget, false);
-        lines.push(Line::from(Span::styled(
-            format!("[ERR] {err_text}"),
-            theme::style_status(StatusKind::Error),
-        )));
+        let max_err_rows = inner_height.saturating_sub(lines.len() + hint_rows).max(1);
+        lines.push(fit_error_line(err, max_err_rows, inner_width));
     } else if lines.len() + 1 + hint_rows <= inner_height {
         lines.push(Line::from(""));
     }
 
-    lines.push(Line::from(Span::styled(hint, theme::style_muted())));
+    lines.push(hint_line);
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        modal_area,
+    );
+}
+
+fn render_sas_confirm_modal(frame: &mut Frame<'_>, area: Rect, sas: &SasConfirmState) {
+    let modal_area = centered_rect(
+        area,
+        64u16.min(area.width.saturating_sub(2)),
+        13u16.min(area.height.saturating_sub(2)),
+    );
+    frame.render_widget(Clear, modal_area);
+
+    let block = Block::bordered()
+        .title(Span::styled(" Verify Host SAS ", theme::style_title()))
+        .border_style(theme::style_border_active())
+        .style(theme::style_base());
+    let inner = block.inner(modal_area);
+    let inner_width = usize::from(inner.width);
+    let inner_height = usize::from(inner.height);
+
+    let target_avail = inner_width.saturating_sub("Target: ".len());
+    let user_avail = inner_width.saturating_sub("Username: ".len());
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "[SAS] Verify Host Before Sending Password",
+            theme::style_status(StatusKind::Warn),
+        )),
+        Line::from(vec![
+            Span::styled("Target: ", theme::style_muted()),
+            Span::styled(
+                window_single_line(&sas.canonical_target, target_avail, false),
+                theme::style_base(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Username: ", theme::style_muted()),
+            Span::styled(
+                window_single_line(&sas.username, user_avail, false),
+                theme::style_base(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Host Verification Code:  ", theme::style_muted()),
+            Span::styled(sas.host_sas.as_str(), theme::style_selection()),
+        ]),
+    ];
+
+    let footer = "[Enter] Trust & Enroll   [Esc] Cancel";
+    let footer_line = Line::from(Span::styled(footer, theme::style_muted()));
+    let footer_rows = if inner_width == 0 {
+        1
+    } else {
+        estimate_wrapped_rows(std::slice::from_ref(&footer_line), inner_width)
+    };
+    let header_rows = if inner_width == 0 {
+        lines.len()
+    } else {
+        estimate_wrapped_rows(&lines, inner_width)
+    };
+
+    if let Some(ref err) = sas.error {
+        let max_err_rows = inner_height
+            .saturating_sub(header_rows + footer_rows)
+            .max(1);
+        lines.push(fit_error_line(err, max_err_rows, inner_width));
+    } else if header_rows + 1 + footer_rows <= inner_height {
+        lines.push(Line::from(""));
+    }
+
+    lines.push(footer_line);
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -851,13 +945,8 @@ fn render_trust_manager_modal(frame: &mut Frame<'_>, area: Rect, state: &TrustMa
         ),
     ];
     if let Some(ref err) = state.error {
-        let err_rows = pin_inner_height.saturating_sub(2).max(1);
-        let err_budget = err_rows.saturating_mul(pin_inner_width).saturating_sub(6);
-        let err_text = window_single_line(err, err_budget, false);
-        pin_lines.push(Line::from(Span::styled(
-            format!("[ERR] {err_text}"),
-            theme::style_status(StatusKind::Error),
-        )));
+        let max_err_rows = pin_inner_height.saturating_sub(pin_lines.len()).max(1);
+        pin_lines.push(fit_error_line(err, max_err_rows, pin_inner_width));
     } else {
         pin_lines.push(Line::from(Span::styled(
             "Tab: Focus | Del/D: Remove | Enter: Pin | Esc: Close",
@@ -871,6 +960,27 @@ fn render_trust_manager_modal(frame: &mut Frame<'_>, area: Rect, state: &TrustMa
             .wrap(Wrap { trim: false }),
         sections[1],
     );
+}
+
+/// Fits an `[ERR] <msg>` line within `max_err_rows` under `Wrap { trim: false }` using an
+/// `estimate_wrapped_rows` shrink loop so multi-word error messages never clip past modal bounds.
+fn fit_error_line(err: &str, max_err_rows: usize, inner_width: usize) -> Line<'static> {
+    let mut err_budget = max_err_rows.saturating_mul(inner_width).saturating_sub(6);
+    let mut err_line = Line::from(Span::styled(
+        format!("[ERR] {}", window_single_line(err, err_budget, false)),
+        theme::style_status(StatusKind::Error),
+    ));
+    while inner_width > 0
+        && err_budget > 0
+        && estimate_wrapped_rows(std::slice::from_ref(&err_line), inner_width) > max_err_rows
+    {
+        err_budget = err_budget.saturating_sub(1);
+        err_line = Line::from(Span::styled(
+            format!("[ERR] {}", window_single_line(err, err_budget, false)),
+            theme::style_status(StatusKind::Error),
+        ));
+    }
+    err_line
 }
 
 fn form_field_line(label: &str, value: &str, active: bool, inner_width: usize) -> Line<'static> {
@@ -1176,9 +1286,11 @@ mod tests {
             );
             let _ = app.handle_key(key(KeyCode::Esc));
 
-            // 4. PairForm modal with sensitive secret that MUST NEVER appear in buffer
+            // 4. PairForm modal in OS-login mode with sensitive password that MUST NEVER appear in buffer
             let _ = app.handle_key(key(KeyCode::Char('p')));
-            // Target -> PairingPort -> HostKeyHex -> Secret
+            // Toggle Method -> OS Login, then Method -> Target -> PairingPort -> Username -> Password
+            let _ = app.handle_key(key(KeyCode::Right));
+            let _ = app.handle_key(key(KeyCode::Tab));
             let _ = app.handle_key(key(KeyCode::Tab));
             let _ = app.handle_key(key(KeyCode::Tab));
             let _ = app.handle_key(key(KeyCode::Tab));
@@ -1435,23 +1547,22 @@ mod tests {
         );
         let _ = app.handle_key(key(KeyCode::Esc));
 
-        // (b) PairForm with 64-char hex key, masked secret, and active [ERR] across all 3 viewports.
+        // (b) PairForm in OS-login mode with long target, masked password, and active [ERR] across all 3 viewports.
         let _ = app.handle_key(key(KeyCode::Char('p')));
-        // Target -> PairingPort
+        // Toggle Method -> OS Login
+        let _ = app.handle_key(key(KeyCode::Right));
+        // Method -> Target -> PairingPort
+        let _ = app.handle_key(key(KeyCode::Tab));
         let _ = app.handle_key(key(KeyCode::Tab));
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         type_text(&mut app, "99999");
-        // PairingPort -> HostKeyHex
+        // PairingPort -> Username -> Password
         let _ = app.handle_key(key(KeyCode::Tab));
-        let pair_hex = format!("{}deadbeef", "a".repeat(56));
-        assert_eq!(pair_hex.len(), 64);
-        type_text(&mut app, &pair_hex);
-        // HostKeyHex -> Secret
+        type_text(&mut app, "testuser");
         let _ = app.handle_key(key(KeyCode::Tab));
         type_text(&mut app, "super-secret-value");
-        // Trigger validation error on Enter (invalid pairing port 99999), then focus HostKeyHex.
+        // Trigger validation error on Enter (invalid pairing port 99999).
         let _ = app.handle_key(key(KeyCode::Enter));
-        let _ = app.handle_key(key(KeyCode::Up));
 
         for (width, height) in [
             (MIN_TUI_WIDTH, MIN_TUI_HEIGHT),
@@ -1464,12 +1575,8 @@ mod tests {
                 .expect("render pair form with error");
             let text = buffer_to_text(&terminal);
             assert!(
-                text.contains(".."),
-                "PairForm Host Key Hex window ellipsis missing at {width}x{height}:\n{text}"
-            );
-            assert!(
-                text.contains("deadbeef_"),
-                "PairForm Host Key Hex trailing suffix + cursor missing at {width}x{height}:\n{text}"
+                text.contains("< OS Login >"),
+                "PairForm OS Login mode missing at {width}x{height}:\n{text}"
             );
             assert!(
                 text.contains("[ERR]"),
@@ -1481,7 +1588,7 @@ mod tests {
             );
             assert!(
                 !text.contains("super-secret-value"),
-                "raw pairing secret leaked at {width}x{height}!"
+                "raw OS password leaked at {width}x{height}!"
             );
         }
         let _ = app.handle_key(key(KeyCode::Esc));
@@ -1605,5 +1712,142 @@ mod tests {
             full_wide_details.contains("Scaling: Native"),
             "'Scaling: Native' missing in full Connection Details at 100x28:\n{full_wide_details}"
         );
+    }
+
+    #[test]
+    fn test_tui_pair_sas_and_trust_modals_no_clipping_at_min_viewports() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use crate::forms::ZeroizingSecret;
+
+        let long_multiword_err = "Authentication failed because the remote pairing service \
+            rejected the supplied credentials after validating multiple cryptographic handshake \
+            parameters across the transport boundary; verify the code or host SAS and retry."
+            .repeat(2);
+
+        let viewports = [
+            (MIN_TUI_WIDTH, MIN_TUI_HEIGHT),
+            (WIDE_LAYOUT_BREAKPOINT, MIN_TUI_HEIGHT),
+            (120, 36),
+        ];
+
+        // 1. PairForm in Code mode with long multi-word [ERR].
+        let mut code_form = PairFormState::for_profile(None);
+        code_form.target = String::from("192.0.2.42:4433");
+        code_form.code = ZeroizingSecret::new("123-456");
+        code_form.active_field = PairFormField::Code;
+        code_form.error = Some(long_multiword_err.clone());
+
+        // 2. PairForm in OsLogin mode with masked password + long multi-word [ERR].
+        let mut os_form = PairFormState::for_profile(None);
+        os_form.toggle_method();
+        os_form.target = String::from("host.example.com:4433");
+        os_form.username = String::from("testuser");
+        os_form.password = ZeroizingSecret::new("never-render-plaintext-pw");
+        os_form.active_field = PairFormField::Password;
+        os_form.error = Some(long_multiword_err.clone());
+
+        // 3. SasConfirm modal with full XXXX-XXXX-XXXX SAS code + long multi-word [ERR].
+        let expected_sas = perigee_net::host_sas(&[0x5Au8; 32]);
+        let sas_state = SasConfirmState {
+            target: String::from("host.example.com:4433"),
+            canonical_target: String::from("host.example.com:4433"),
+            pair_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)), 4434),
+            username: String::from("testuser"),
+            label: String::from("perigee-tui"),
+            host_key: [0x5Au8; 32],
+            host_sas: expected_sas.clone(),
+            error: Some(long_multiword_err.clone()),
+        };
+
+        // 4. TrustManager with pinned entry, 64-char hex input, and long multi-word [ERR].
+        let mut trust_state = TrustManagerState::from_entries(vec![perigee_net::TrustedKey {
+            key: [0xCDu8; 32],
+            label: String::from("workstation.example.com:4433"),
+        }]);
+        trust_state.focus = TrustManagerFocus::PinHostKeyHex;
+        trust_state.pin_target = String::from("192.0.2.55:4433");
+        trust_state.pin_host_key_hex = format!("{}cafebabe", "b".repeat(56));
+        trust_state.error = Some(long_multiword_err);
+
+        for (width, height) in viewports {
+            // PairForm (Code)
+            let mut term = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            term.draw(|frame| render_pair_form_modal(frame, frame.area(), &code_form))
+                .expect("render PairForm Code");
+            let text = buffer_to_text(&term);
+            for required in [
+                "< 6-Digit Code >",
+                "192.0.2.42:4433",
+                "123-456",
+                "[ERR]",
+                "Left/Right: Method",
+                "Enter: Pair",
+                "Esc:",
+                "Cancel",
+            ] {
+                assert!(
+                    text.contains(required),
+                    "PairForm(Code) missing '{required}' at {width}x{height}:\n{text}"
+                );
+            }
+
+            // PairForm (OsLogin)
+            let mut term = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            term.draw(|frame| render_pair_form_modal(frame, frame.area(), &os_form))
+                .expect("render PairForm OsLogin");
+            let text = buffer_to_text(&term);
+            for required in [
+                "< OS Login >",
+                "host.example.com:4433",
+                "testuser",
+                "****",
+                "[ERR]",
+                "Enter: Pair",
+                "Esc:",
+                "Cancel",
+            ] {
+                assert!(
+                    text.contains(required),
+                    "PairForm(OsLogin) missing '{required}' at {width}x{height}:\n{text}"
+                );
+            }
+            assert!(
+                !text.contains("never-render-plaintext-pw"),
+                "PairForm(OsLogin) leaked raw password at {width}x{height}"
+            );
+
+            // SasConfirm
+            let mut term = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            term.draw(|frame| render_sas_confirm_modal(frame, frame.area(), &sas_state))
+                .expect("render SasConfirm");
+            let text = buffer_to_text(&term);
+            for required in [
+                "[SAS]",
+                "host.example.com:4433",
+                "testuser",
+                expected_sas.as_str(),
+                "[ERR]",
+                "[Enter] Trust & Enroll",
+                "[Esc] Cancel",
+            ] {
+                assert!(
+                    text.contains(required),
+                    "SasConfirm missing '{required}' at {width}x{height}:\n{text}"
+                );
+            }
+
+            // TrustManager
+            let mut term = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            term.draw(|frame| render_trust_manager_modal(frame, frame.area(), &trust_state))
+                .expect("render TrustManager");
+            let text = buffer_to_text(&term);
+            for required in ["[PINNED]", "192.0.2.55:4433", "..", "cafebabe_", "[ERR]"] {
+                assert!(
+                    text.contains(required),
+                    "TrustManager missing '{required}' at {width}x{height}:\n{text}"
+                );
+            }
+        }
     }
 }
