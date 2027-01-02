@@ -132,6 +132,6 @@ created_at = "2026-12-31T17:49:07Z"
 [[items.tasks]]
 id = "TASK-0274"
 title = "Cache pre-decode initial keyframe on Linux GstreamerVideoDecoder and require successful software probe before switching off vah264dec/vaav1dec on pre-decode stalls or pipeline errors, with corrupt-preservation and stalled-HW-fallback tests (BUG-0145, FEAT-0010)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2027-01-02T02:49:46Z"
