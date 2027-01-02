@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use russh::ChannelStream;
 use russh::client::{AuthResult, Config, Handle, Handler, Msg};
@@ -14,11 +14,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Mutex, watch};
+use zeroize::Zeroize;
 
 use crate::LinkError;
+use crate::pake::{PakeClientState, format_host_sas};
 use crate::protocol::{
     EntryInfo, Request, Response, ShareRootInfo, VolumeEntry, read_frame, write_frame,
 };
+use crate::trust::parse_public_key;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostPin(pub [u8; 32]);
@@ -95,6 +98,188 @@ impl Handler for ClientHandler {
         }
         Ok(matches)
     }
+}
+
+type ObservedHostKey = Arc<StdMutex<Option<(PublicKey, [u8; 32])>>>;
+
+struct UnpinnedEd25519Handler {
+    observed_host_key: ObservedHostKey,
+    rejected: Arc<AtomicBool>,
+}
+
+impl Handler for UnpinnedEd25519Handler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            self.rejected.store(true, Ordering::SeqCst);
+            return Ok(false);
+        };
+        let Some(ed25519) = key.key_data().ed25519() else {
+            self.rejected.store(true, Ordering::SeqCst);
+            return Ok(false);
+        };
+        let mut slot = self
+            .observed_host_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *slot = Some((key.clone(), ed25519.0));
+        Ok(true)
+    }
+}
+
+/// Live verified SSH session held across 2-stage SAS-confirmed OS-login enrollment.
+pub struct OsEnrollmentLink {
+    _handle: Handle<UnpinnedEd25519Handler>,
+    stream: ChannelStream<Msg>,
+    server_pubkey: PublicKey,
+    server_ed25519: [u8; 32],
+}
+
+impl OsEnrollmentLink {
+    /// Returns the SSH server's verified Ed25519 public key observed during handshake.
+    pub fn server_public_key(&self) -> &PublicKey {
+        &self.server_pubkey
+    }
+
+    /// Returns the raw 32-byte Ed25519 public key of the SSH server.
+    pub fn server_ed25519_bytes(&self) -> [u8; 32] {
+        self.server_ed25519
+    }
+
+    /// Returns the deterministic 14-character Host Short Authentication String (`XXXX-XXXX-XXXX`).
+    pub fn host_sas(&self) -> String {
+        format_host_sas(&self.server_ed25519)
+    }
+
+    /// Completes OS-login enrollment over the already-verified SSH channel.
+    pub async fn complete(
+        mut self,
+        username: &str,
+        password: &str,
+        identity: &PrivateKey,
+        label: &str,
+    ) -> Result<PublicKey, LinkError> {
+        if identity.public_key().key_data().ed25519().is_none() {
+            return Err(LinkError::Protocol(
+                "client identity key must be Ed25519".to_string(),
+            ));
+        }
+        let client_pubkey = identity
+            .public_key()
+            .to_openssh()
+            .map_err(|e| LinkError::Protocol(format!("failed to encode public key: {e}")))?;
+
+        let mut req = Request::EnrollOsLogin {
+            username: username.to_string(),
+            password: password.to_string(),
+            client_pubkey,
+            label: label.to_string(),
+        };
+        let write_res = write_frame(&mut self.stream, &req).await;
+        if let Request::EnrollOsLogin {
+            ref mut password, ..
+        } = req
+        {
+            password.zeroize();
+        }
+        write_res?;
+
+        let resp: Response = read_frame(&mut self.stream).await?;
+        match resp {
+            Response::Enrolled { host_pubkey } => {
+                let parsed =
+                    parse_public_key(&host_pubkey).map_err(|_| LinkError::HostKeyMismatch)?;
+                if parsed != self.server_pubkey {
+                    return Err(LinkError::HostKeyMismatch);
+                }
+                Ok(self.server_pubkey)
+            }
+            Response::Error { code, message } => Err(map_pairing_error_response(&code, &message)),
+            _ => Err(LinkError::Protocol(
+                "unexpected response to EnrollOsLogin".to_string(),
+            )),
+        }
+    }
+}
+
+fn map_pairing_error_response(code: &str, message: &str) -> LinkError {
+    match code {
+        "auth_failed" | "disabled" | "rate_limited" | "no_active_ticket" => {
+            LinkError::Auth(format!("{code}: {message}"))
+        }
+        _ => LinkError::Protocol(format!("{code}: {message}")),
+    }
+}
+
+async fn connect_unpinned_ed25519(
+    addr: SocketAddr,
+    auth_user: &str,
+) -> Result<
+    (
+        Handle<UnpinnedEd25519Handler>,
+        ChannelStream<Msg>,
+        PublicKey,
+        [u8; 32],
+    ),
+    LinkError,
+> {
+    let observed_host_key = Arc::new(StdMutex::new(None));
+    let rejected = Arc::new(AtomicBool::new(false));
+    let handler = UnpinnedEd25519Handler {
+        observed_host_key: Arc::clone(&observed_host_key),
+        rejected: Arc::clone(&rejected),
+    };
+    let config = Arc::new(Config::default());
+
+    let mut handle = match russh::client::connect(config, addr, handler).await {
+        Ok(h) => h,
+        Err(e) => {
+            if rejected.load(Ordering::SeqCst) {
+                return Err(LinkError::HostKeyMismatch);
+            }
+            return Err(LinkError::Auth(e.to_string()));
+        }
+    };
+
+    let auth_res = match handle.authenticate_none(auth_user).await {
+        Ok(res) => res,
+        Err(e) => {
+            if rejected.load(Ordering::SeqCst) {
+                return Err(LinkError::HostKeyMismatch);
+            }
+            return Err(LinkError::Auth(e.to_string()));
+        }
+    };
+
+    if !matches!(auth_res, AuthResult::Success) {
+        if rejected.load(Ordering::SeqCst) {
+            return Err(LinkError::HostKeyMismatch);
+        }
+        return Err(LinkError::Auth(format!(
+            "pairing authentication rejected for user {auth_user}"
+        )));
+    }
+
+    let (server_pubkey, server_ed25519) = observed_host_key
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+        .ok_or(LinkError::HostKeyMismatch)?;
+
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| LinkError::Protocol(format!("failed to open session channel: {e}")))?;
+    channel
+        .request_subsystem(true, "perigee-control/1")
+        .await
+        .map_err(|e| LinkError::Protocol(format!("failed to request perigee-control/1: {e}")))?;
+
+    Ok((handle, channel.into_stream(), server_pubkey, server_ed25519))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -246,6 +431,93 @@ impl LinkClient {
             }
             _ => Err(LinkError::Protocol("unexpected response".to_string())),
         }
+    }
+
+    /// Pair with a host using a 6-digit SPAKE2-Ed25519 PAKE code without pre-known hex host keys.
+    pub async fn pair_pake(
+        addr: SocketAddr,
+        code: &str,
+        identity: &PrivateKey,
+        label: &str,
+    ) -> Result<PublicKey, LinkError> {
+        let client_ed25519 = identity
+            .public_key()
+            .key_data()
+            .ed25519()
+            .map(|k| k.0)
+            .ok_or_else(|| {
+                LinkError::Protocol("client identity key must be Ed25519".to_string())
+            })?;
+        let client_pubkey = identity
+            .public_key()
+            .to_openssh()
+            .map_err(|e| LinkError::Protocol(format!("failed to encode public key: {e}")))?;
+
+        let (_handle, mut stream, observed_host_pubkey, observed_host_ed25519) =
+            connect_unpinned_ed25519(addr, "pair-pake").await?;
+
+        let (pake_state, share_a) =
+            PakeClientState::start(code, client_ed25519, observed_host_ed25519)?;
+
+        let start_req = Request::PakeStart {
+            share_a,
+            client_pubkey,
+            label: label.to_string(),
+        };
+        write_frame(&mut stream, &start_req).await?;
+
+        let confirm_a = match read_frame::<_, Response>(&mut stream).await? {
+            Response::PakeChallenge {
+                share_b,
+                confirm_b,
+                host_pubkey,
+            } => {
+                let parsed =
+                    parse_public_key(&host_pubkey).map_err(|_| LinkError::HostKeyMismatch)?;
+                if parsed != observed_host_pubkey {
+                    return Err(LinkError::HostKeyMismatch);
+                }
+                pake_state.finish(&share_b, &confirm_b)?
+            }
+            Response::Error { code, message } => {
+                return Err(map_pairing_error_response(&code, &message));
+            }
+            _ => {
+                return Err(LinkError::Protocol(
+                    "unexpected response to PakeStart".to_string(),
+                ));
+            }
+        };
+
+        let finish_req = Request::PakeFinish { confirm_a };
+        write_frame(&mut stream, &finish_req).await?;
+
+        match read_frame::<_, Response>(&mut stream).await? {
+            Response::Enrolled { host_pubkey } => {
+                let parsed =
+                    parse_public_key(&host_pubkey).map_err(|_| LinkError::HostKeyMismatch)?;
+                if parsed != observed_host_pubkey {
+                    return Err(LinkError::HostKeyMismatch);
+                }
+                Ok(observed_host_pubkey)
+            }
+            Response::Error { code, message } => Err(map_pairing_error_response(&code, &message)),
+            _ => Err(LinkError::Protocol(
+                "unexpected response to PakeFinish".to_string(),
+            )),
+        }
+    }
+
+    /// Connect to a host for 2-stage SAS-confirmed OS-login enrollment without sending credentials.
+    pub async fn begin_os_enrollment(addr: SocketAddr) -> Result<OsEnrollmentLink, LinkError> {
+        let (handle, stream, server_pubkey, server_ed25519) =
+            connect_unpinned_ed25519(addr, "enroll").await?;
+        Ok(OsEnrollmentLink {
+            _handle: handle,
+            stream,
+            server_pubkey,
+            server_ed25519,
+        })
     }
 
     async fn round_trip(&self, req: &Request) -> Result<Response, LinkError> {

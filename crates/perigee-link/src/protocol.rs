@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -6,10 +8,26 @@ use crate::LinkError;
 
 pub const MAX_FRAME: u32 = 1 << 20;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum Request {
     Pair {
+        client_pubkey: String,
+        label: String,
+    },
+    PakeStart {
+        #[serde(with = "hex32")]
+        share_a: [u8; 32],
+        client_pubkey: String,
+        label: String,
+    },
+    PakeFinish {
+        #[serde(with = "hex32")]
+        confirm_a: [u8; 32],
+    },
+    EnrollOsLogin {
+        username: String,
+        password: String,
         client_pubkey: String,
         label: String,
     },
@@ -46,20 +64,133 @@ pub enum Request {
     },
 }
 
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pair {
+                client_pubkey,
+                label,
+            } => f
+                .debug_struct("Pair")
+                .field("client_pubkey", client_pubkey)
+                .field("label", label)
+                .finish(),
+            Self::PakeStart {
+                share_a,
+                client_pubkey,
+                label,
+            } => f
+                .debug_struct("PakeStart")
+                .field("share_a", share_a)
+                .field("client_pubkey", client_pubkey)
+                .field("label", label)
+                .finish(),
+            Self::PakeFinish { confirm_a } => f
+                .debug_struct("PakeFinish")
+                .field("confirm_a", confirm_a)
+                .finish(),
+            Self::EnrollOsLogin {
+                username,
+                password: _,
+                client_pubkey,
+                label,
+            } => f
+                .debug_struct("EnrollOsLogin")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .field("client_pubkey", client_pubkey)
+                .field("label", label)
+                .finish(),
+            Self::Roots => f.write_str("Roots"),
+            Self::List { root_id, rel_path } => f
+                .debug_struct("List")
+                .field("root_id", root_id)
+                .field("rel_path", rel_path)
+                .finish(),
+            Self::Stat { root_id, rel_path } => f
+                .debug_struct("Stat")
+                .field("root_id", root_id)
+                .field("rel_path", rel_path)
+                .finish(),
+            Self::Hash { root_id, rel_path } => f
+                .debug_struct("Hash")
+                .field("root_id", root_id)
+                .field("rel_path", rel_path)
+                .finish(),
+            Self::Exists { root_id, rel_path } => f
+                .debug_struct("Exists")
+                .field("root_id", root_id)
+                .field("rel_path", rel_path)
+                .finish(),
+            Self::Mkdir { root_id, rel_path } => f
+                .debug_struct("Mkdir")
+                .field("root_id", root_id)
+                .field("rel_path", rel_path)
+                .finish(),
+            Self::Volumes => f.write_str("Volumes"),
+            Self::DiskFree { root_id } => f
+                .debug_struct("DiskFree")
+                .field("root_id", root_id)
+                .finish(),
+            Self::BeginUpload {
+                root_id,
+                rel_path,
+                offset,
+                len,
+            } => f
+                .debug_struct("BeginUpload")
+                .field("root_id", root_id)
+                .field("rel_path", rel_path)
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum Response {
     Paired,
-    Roots { roots: Vec<ShareRootInfo> },
-    List { entries: Vec<EntryInfo> },
-    Stat { entry: EntryInfo },
-    Hash { sha256: String },
-    Exists { exists: bool },
+    PakeChallenge {
+        #[serde(with = "hex32")]
+        share_b: [u8; 32],
+        #[serde(with = "hex32")]
+        confirm_b: [u8; 32],
+        host_pubkey: String,
+    },
+    Enrolled {
+        host_pubkey: String,
+    },
+    Roots {
+        roots: Vec<ShareRootInfo>,
+    },
+    List {
+        entries: Vec<EntryInfo>,
+    },
+    Stat {
+        entry: EntryInfo,
+    },
+    Hash {
+        sha256: String,
+    },
+    Exists {
+        exists: bool,
+    },
     Ok,
-    Volumes { volumes: Vec<VolumeEntry> },
-    DiskFree { available_bytes: u64 },
-    UploadGrant { grant: UploadGrant },
-    Error { code: String, message: String },
+    Volumes {
+        volumes: Vec<VolumeEntry>,
+    },
+    DiskFree {
+        available_bytes: u64,
+    },
+    UploadGrant {
+        grant: UploadGrant,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,5 +483,54 @@ mod tests {
 
         let err = read_frame::<_, Request>(&mut rx).await.unwrap_err();
         assert!(matches!(err, LinkError::Io(_)));
+    }
+
+    #[tokio::test]
+    async fn test_protocol_pake_and_enroll_roundtrip_redacts_password() {
+        let secret_pw = "super-secret-test-password-42";
+        let requests = vec![
+            Request::PakeStart {
+                share_a: [0x11u8; 32],
+                client_pubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5".to_string(),
+                label: "testuser-laptop".to_string(),
+            },
+            Request::PakeFinish {
+                confirm_a: [0x22u8; 32],
+            },
+            Request::EnrollOsLogin {
+                username: "testuser".to_string(),
+                password: secret_pw.to_string(),
+                client_pubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5".to_string(),
+                label: "testuser-desktop".to_string(),
+            },
+        ];
+
+        let (mut tx, mut rx) = tokio::io::duplex(64 * 1024);
+        for req in &requests {
+            write_frame(&mut tx, req).await.unwrap();
+            let decoded: Request = read_frame(&mut rx).await.unwrap();
+            assert_eq!(&decoded, req);
+        }
+
+        let enroll_dbg = format!("{:?}", requests[2]);
+        assert!(enroll_dbg.contains("<redacted>"));
+        assert!(!enroll_dbg.contains(secret_pw));
+
+        let responses = vec![
+            Response::PakeChallenge {
+                share_b: [0x33u8; 32],
+                confirm_b: [0x44u8; 32],
+                host_pubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5HOST".to_string(),
+            },
+            Response::Enrolled {
+                host_pubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5HOST".to_string(),
+            },
+        ];
+
+        for resp in &responses {
+            write_frame(&mut tx, resp).await.unwrap();
+            let decoded: Response = read_frame(&mut rx).await.unwrap();
+            assert_eq!(&decoded, resp);
+        }
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write};
 #[cfg(unix)]
@@ -9,8 +10,70 @@ use std::time::{Duration, Instant};
 
 use russh::keys::{HashAlg, PublicKey};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 const PAIR_SECRET_TTL: Duration = Duration::from_secs(600);
+
+/// An active PAKE pairing ticket held by the host pairing handler.
+#[derive(Clone)]
+pub struct ActivePakeTicket {
+    pub ticket_id: String,
+    pub w_bytes: Zeroizing<[u8; 32]>,
+}
+
+impl fmt::Debug for ActivePakeTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActivePakeTicket")
+            .field("ticket_id", &self.ticket_id)
+            .field("w_bytes", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Failure reasons returned by [`PairingHandler`] during PAKE pairing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PakeAuthError {
+    #[error("no active PAKE pairing ticket")]
+    NoActiveTicket,
+    #[error("PAKE pairing rate limited")]
+    RateLimited,
+    #[error("invalid PAKE proof")]
+    InvalidProof,
+    #[error("pairing storage error: {0}")]
+    Storage(String),
+}
+
+/// Failure reasons returned by [`PairingHandler`] during OS-login enrollment.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OsEnrollError {
+    #[error("OS-login enrollment is disabled")]
+    Disabled,
+    #[error("OS-login enrollment rate limited")]
+    RateLimited,
+    #[error("invalid OS credentials")]
+    InvalidCredentials,
+    #[error("enrollment storage error: {0}")]
+    Storage(String),
+}
+
+/// Host-side callbacks for zero-hex 6-digit PAKE pairing and OS-login enrollment.
+pub trait PairingHandler: Send + Sync {
+    fn active_pake_ticket(&self) -> Result<ActivePakeTicket, PakeAuthError>;
+    fn record_pake_failure(&self, ticket_id: &str);
+    fn consume_pake_and_trust(
+        &self,
+        ticket_id: &str,
+        client_key: &PublicKey,
+        label: &str,
+    ) -> Result<(), PakeAuthError>;
+    fn enroll_os_login(
+        &self,
+        username: &str,
+        password: &str,
+        client_key: &PublicKey,
+        label: &str,
+    ) -> Result<(), OsEnrollError>;
+}
 
 pub trait TrustStore: Send + Sync {
     fn is_trusted(&self, key: &PublicKey) -> bool;
