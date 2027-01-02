@@ -24,6 +24,9 @@ pub const PERIGEE_SERVER_NAME: &str = "perigee.host";
 /// File name of the node identity inside the Perigee config directory.
 pub const IDENTITY_FILE_NAME: &str = "identity.key";
 
+/// System-wide host config directory on Unix systems when provisioned (e.g. by systemd/packaging).
+pub const SYSTEM_HOST_CONFIG_DIR_UNIX: &str = "/var/lib/perigee";
+
 /// DER prefix of an Ed25519 `SubjectPublicKeyInfo` (RFC 8410); the 32 key bytes follow it.
 const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -221,6 +224,36 @@ pub fn default_config_dir_with(get: impl Fn(&str) -> Option<String>) -> Option<P
     non_empty("HOME").map(|dir| PathBuf::from(dir).join(".config").join("perigee"))
 }
 
+/// The Perigee host config directory from the process environment and filesystem (see
+/// [`default_host_config_dir_with`]).
+pub fn default_host_config_dir() -> Option<PathBuf> {
+    default_host_config_dir_with(|k| std::env::var(k).ok(), |p| p.is_dir())
+}
+
+/// The Perigee host config directory: `PERIGEE_CONFIG_DIR`, else the unified machine host store
+/// (`%ProgramData%\Perigee` on Windows, [`SYSTEM_HOST_CONFIG_DIR_UNIX`] on Unix) if it already
+/// exists on disk, else the per-user [`default_config_dir_with`] fallback.
+pub fn default_host_config_dir_with(
+    get: impl Fn(&str) -> Option<String>,
+    dir_exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let non_empty = |name: &str| get(name).filter(|value| !value.trim().is_empty());
+    if let Some(dir) = non_empty("PERIGEE_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    let machine_dir = if cfg!(windows) {
+        let program_data =
+            non_empty("ProgramData").unwrap_or_else(|| "C:\\ProgramData".to_string());
+        PathBuf::from(program_data).join("Perigee")
+    } else {
+        PathBuf::from(SYSTEM_HOST_CONFIG_DIR_UNIX)
+    };
+    if dir_exists(&machine_dir) {
+        return Some(machine_dir);
+    }
+    default_config_dir_with(get)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +331,45 @@ mod tests {
                 Some(PathBuf::from("/home/testuser/.config/perigee"))
             );
         }
+    }
+
+    #[test]
+    fn test_default_host_config_dir_precedence() {
+        let env_map = |k: &str| -> Option<String> {
+            match k {
+                "PERIGEE_CONFIG_DIR" => Some("/tmp/perigee-override".to_string()),
+                "HOME" => Some("/home/testuser".to_string()),
+                "APPDATA" => Some("C:\\Users\\testuser\\AppData\\Roaming".to_string()),
+                "ProgramData" => Some("D:\\ProgramData".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            default_host_config_dir_with(env_map, |_| true),
+            Some(PathBuf::from("/tmp/perigee-override"))
+        );
+
+        let user_only_env = |k: &str| -> Option<String> {
+            match k {
+                "HOME" => Some("/home/testuser".to_string()),
+                "APPDATA" => Some("C:\\Users\\testuser\\AppData\\Roaming".to_string()),
+                "ProgramData" => Some("D:\\ProgramData".to_string()),
+                _ => None,
+            }
+        };
+        let expected_machine = if cfg!(windows) {
+            PathBuf::from("D:\\ProgramData").join("Perigee")
+        } else {
+            PathBuf::from(SYSTEM_HOST_CONFIG_DIR_UNIX)
+        };
+        assert_eq!(
+            default_host_config_dir_with(user_only_env, |p| p == expected_machine),
+            Some(expected_machine)
+        );
+        assert_eq!(
+            default_host_config_dir_with(user_only_env, |_| false),
+            default_config_dir_with(user_only_env)
+        );
     }
 
     #[test]

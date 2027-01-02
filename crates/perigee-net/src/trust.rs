@@ -75,14 +75,7 @@ impl TrustedKeys {
     /// Loads the trust file at `path`; a missing file is an empty list.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let entries = if path.exists() {
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("failed to read trust file {}", path.display()))?;
-            parse_trusted_keys(&text)
-                .with_context(|| format!("invalid trust file {}", path.display()))?
-        } else {
-            Vec::new()
-        };
+        let entries = load_entries_from_disk(&path)?;
         Ok(Self {
             path,
             entries: RwLock::new(entries),
@@ -155,6 +148,46 @@ impl TrustedKeys {
         Ok(())
     }
 
+    /// Reloads the latest entries from disk under the write lock, trusts `key` under `label`
+    /// (replacing any entry with the same key or label), atomically rewrites the file, and
+    /// updates the in-memory cache. Preserves entries added concurrently by other processes.
+    pub fn reload_and_add(&self, key: [u8; NODE_KEY_LEN], label: &str) -> Result<()> {
+        validate_label(label)?;
+        let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        let disk_entries = load_entries_from_disk(&self.path)?;
+        let mut next: Vec<TrustedKey> = disk_entries
+            .into_iter()
+            .filter(|entry| entry.key != key && entry.label != label)
+            .collect();
+        next.push(TrustedKey {
+            key,
+            label: label.to_string(),
+        });
+        self.save(&next)?;
+        *entries = next;
+        Ok(())
+    }
+
+    /// Reloads the latest entries from disk under the write lock, pins `key` under `label`
+    /// (replacing only any entry with the same label), atomically rewrites the file, and
+    /// updates the in-memory cache. Preserves entries added concurrently by other processes.
+    pub fn reload_and_pin(&self, key: [u8; NODE_KEY_LEN], label: &str) -> Result<()> {
+        validate_label(label)?;
+        let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        let disk_entries = load_entries_from_disk(&self.path)?;
+        let mut next: Vec<TrustedKey> = disk_entries
+            .into_iter()
+            .filter(|entry| entry.label != label)
+            .collect();
+        next.push(TrustedKey {
+            key,
+            label: label.to_string(),
+        });
+        self.save(&next)?;
+        *entries = next;
+        Ok(())
+    }
+
     /// Removes `key` and rewrites the file; returns whether it was present.
     pub fn remove(&self, key: &[u8; NODE_KEY_LEN]) -> Result<bool> {
         let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
@@ -202,6 +235,17 @@ impl TrustedKeys {
 impl PeerAuthorizer for TrustedKeys {
     fn is_authorized(&self, node_key: &[u8; NODE_KEY_LEN]) -> bool {
         self.contains(node_key)
+    }
+}
+
+fn load_entries_from_disk(path: &Path) -> Result<Vec<TrustedKey>> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse_trusted_keys(&text)
+            .with_context(|| format!("invalid trust file {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to read trust file {}", path.display()))
+        }
     }
 }
 
@@ -366,6 +410,56 @@ mod tests {
         assert!(store.add(K1, "two words").is_err());
         assert!(store.add(K1, "").is_err());
         assert!(store.entries().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trusted_keys_reload_and_add_preserves_external_entries() {
+        let dir = temp_dir("reload-and-add");
+        let path = dir.join(TRUSTED_CLIENTS_FILE_NAME);
+        let store_a = TrustedKeys::load(path.clone()).unwrap();
+        let store_b = TrustedKeys::load(path.clone()).unwrap();
+
+        store_a.add(K1, "client-a").unwrap();
+        store_b.reload_and_add(K2, "client-b").unwrap();
+
+        assert!(store_b.contains(&K1));
+        assert!(store_b.contains(&K2));
+
+        let on_disk = TrustedKeys::load(path.clone()).unwrap();
+        assert_eq!(
+            on_disk.entries(),
+            vec![
+                TrustedKey {
+                    key: K1,
+                    label: "client-a".to_string(),
+                },
+                TrustedKey {
+                    key: K2,
+                    label: "client-b".to_string(),
+                },
+            ]
+        );
+
+        let pin_path = dir.join(KNOWN_HOSTS_FILE_NAME);
+        let pin_a = TrustedKeys::load(pin_path.clone()).unwrap();
+        let pin_b = TrustedKeys::load(pin_path.clone()).unwrap();
+        pin_a.pin(K1, "host-a.example.com:4433").unwrap();
+        pin_b.reload_and_pin(K1, "192.0.2.20:4433").unwrap();
+        let pinned_disk = TrustedKeys::load(pin_path).unwrap();
+        assert_eq!(pinned_disk.entries().len(), 2);
+        assert_eq!(
+            pinned_disk
+                .find_by_label("host-a.example.com:4433")
+                .unwrap()
+                .key,
+            K1
+        );
+        assert_eq!(
+            pinned_disk.find_by_label("192.0.2.20:4433").unwrap().key,
+            K1
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
