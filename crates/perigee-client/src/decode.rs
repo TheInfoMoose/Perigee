@@ -247,6 +247,12 @@ fn should_fallback_to_software(
         && is_pipeline_error
 }
 
+#[cfg(target_os = "linux")]
+enum SoftwareFallbackProbeOutcome {
+    DecodedCurrent(DecodedFrameSurface),
+    SwitchedViaCachedKeyframe,
+}
+
 /// Live AV1 / H.264 decoder backed by GStreamer (`vaav1dec`/`vah264dec` hardware VA-API when
 /// available and enabled, with automatic software fallback to `av1dec` or
 /// `openh264dec`/`avdec_h264`), outputting `PixelFormat::Rgba8`.
@@ -331,21 +337,21 @@ impl GstreamerVideoDecoder {
         cached_keyframe: Option<&VideoFrameMessage>,
         reason: &anyhow::Error,
         timeout: gst::ClockTime,
-    ) -> Option<DecodedFrameSurface> {
-        let mut candidates: Vec<&VideoFrameMessage> = Vec::with_capacity(2);
+    ) -> Option<SoftwareFallbackProbeOutcome> {
+        let mut candidates: Vec<(&VideoFrameMessage, bool)> = Vec::with_capacity(2);
         if current_frame.is_keyframe {
-            candidates.push(current_frame);
+            candidates.push((current_frame, true));
         }
         if let Some(cached) = cached_keyframe
             && cached.is_keyframe
-            && !candidates.iter().any(|existing| {
+            && !candidates.iter().any(|(existing, _)| {
                 existing.frame_id == cached.frame_id && existing.payload == cached.payload
             })
         {
-            candidates.push(cached);
+            candidates.push((cached, false));
         }
 
-        for candidate in candidates {
+        for (candidate, is_current) in candidates {
             let Ok(mut sw_decoder) = Self::new(self.codec, false) else {
                 return None;
             };
@@ -362,7 +368,11 @@ impl GstreamerVideoDecoder {
                 sw_decoder.buffering.on_frame_decoded();
                 sw_decoder.pending_initial_keyframe = None;
                 *self = sw_decoder;
-                return Some(surface);
+                return Some(if is_current {
+                    SoftwareFallbackProbeOutcome::DecodedCurrent(surface)
+                } else {
+                    SoftwareFallbackProbeOutcome::SwitchedViaCachedKeyframe
+                });
             }
         }
         None
@@ -632,13 +642,23 @@ impl VideoDecoder for GstreamerVideoDecoder {
                     err.is_pipeline_error(),
                 ) =>
             {
-                if let Some(surface) = self.try_software_fallback_probe(
+                match self.try_software_fallback_probe(
                     frame,
                     None,
                     err.as_anyhow(),
                     PULL_SAMPLE_TIMEOUT,
                 ) {
-                    return Ok(surface);
+                    Some(SoftwareFallbackProbeOutcome::DecodedCurrent(surface)) => {
+                        return Ok(surface);
+                    }
+                    Some(SoftwareFallbackProbeOutcome::SwitchedViaCachedKeyframe) => {
+                        return Err(anyhow!(
+                            "Hardware {:?} decoder fell back to software ({}) using cached initial keyframe; requesting fresh keyframe to resynchronize DPB",
+                            self.codec,
+                            self.element_name,
+                        ));
+                    }
+                    None => {}
                 }
                 Err(err.into_anyhow())
             }
@@ -647,13 +667,23 @@ impl VideoDecoder for GstreamerVideoDecoder {
                     && !self.has_decoded_frame
                     && frame.is_keyframe =>
             {
-                if let Some(surface) = self.try_software_fallback_probe(
+                match self.try_software_fallback_probe(
                     frame,
                     None,
                     err.as_anyhow(),
                     PULL_SAMPLE_TIMEOUT,
                 ) {
-                    return Ok(surface);
+                    Some(SoftwareFallbackProbeOutcome::DecodedCurrent(surface)) => {
+                        return Ok(surface);
+                    }
+                    Some(SoftwareFallbackProbeOutcome::SwitchedViaCachedKeyframe) => {
+                        return Err(anyhow!(
+                            "Hardware {:?} decoder fell back to software ({}) using cached initial keyframe; requesting fresh keyframe to resynchronize DPB",
+                            self.codec,
+                            self.element_name,
+                        ));
+                    }
+                    None => {}
                 }
                 Err(err.into_anyhow())
             }
@@ -734,13 +764,23 @@ impl VideoDecoder for GstreamerVideoDecoder {
                             self.codec,
                             MAX_GST_CONSECUTIVE_BUFFERED_FRAMES
                         );
-                        if let Some(surface) = self.try_software_fallback_probe(
+                        match self.try_software_fallback_probe(
                             frame,
                             cached_keyframe.as_ref(),
                             &stall_err,
                             OPTIONAL_INITIAL_KEYFRAME_TIMEOUT,
                         ) {
-                            return Ok(Some(surface));
+                            Some(SoftwareFallbackProbeOutcome::DecodedCurrent(surface)) => {
+                                return Ok(Some(surface));
+                            }
+                            Some(SoftwareFallbackProbeOutcome::SwitchedViaCachedKeyframe) => {
+                                return Err(anyhow!(
+                                    "Hardware {:?} decoder fell back to software ({}) using cached initial keyframe after stall; requesting fresh keyframe to resynchronize DPB",
+                                    self.codec,
+                                    self.element_name,
+                                ));
+                            }
+                            None => {}
                         }
                         self.tear_down_pipeline();
                         Err(stall_err)
@@ -751,14 +791,25 @@ impl VideoDecoder for GstreamerVideoDecoder {
                 if is_hardware_decoder_element(self.element_name)
                     && !self.has_decoded_frame
                     && had_keyframe_before
-                    && let Some(surface) = self.try_software_fallback_probe(
+                {
+                    match self.try_software_fallback_probe(
                         frame,
                         cached_keyframe.as_ref(),
                         &err,
                         OPTIONAL_INITIAL_KEYFRAME_TIMEOUT,
-                    )
-                {
-                    return Ok(Some(surface));
+                    ) {
+                        Some(SoftwareFallbackProbeOutcome::DecodedCurrent(surface)) => {
+                            return Ok(Some(surface));
+                        }
+                        Some(SoftwareFallbackProbeOutcome::SwitchedViaCachedKeyframe) => {
+                            return Err(anyhow!(
+                                "Hardware {:?} decoder fell back to software ({}) using cached initial keyframe after pipeline error; requesting fresh keyframe to resynchronize DPB",
+                                self.codec,
+                                self.element_name,
+                            ));
+                        }
+                        None => {}
+                    }
                 }
                 Err(err)
             }
@@ -1878,8 +1929,9 @@ mod tests {
         assert_eq!(decoder.active_element_name(), "vah264dec");
         assert_eq!(decoder.buffering.consecutive_buffered_frames(), 0);
 
-        // 5. Pre-decode HW stall on a valid decodable keyframe falls back to software and
-        // immediately returns the decoded surface from the cached initial keyframe.
+        // 5. Pre-decode HW stall on a valid decodable keyframe followed by non-keyframe AUD
+        // frames switches to software via the cached initial keyframe, keeps the software decoder
+        // sticky, and returns Err so ClientSessionPipeline emits LossReport for a fresh IDR.
         let mut hw_stall = GstreamerVideoDecoder::new(VideoCodec::H264, false)
             .expect("software H.264 decoder should initialize for HW stall test");
         hw_stall.element_name = "vah264dec";
@@ -1915,18 +1967,32 @@ mod tests {
         let mut hw_overflow_aud = aud_frame.clone();
         hw_overflow_aud.frame_id = 101 + u64::from(MAX_GST_CONSECUTIVE_BUFFERED_FRAMES);
         hw_overflow_aud.timestamp_us = hw_overflow_aud.frame_id * 33_333;
-        let recovered = hw_stall
+        let fallback_err = hw_stall
             .decode_optional(&hw_overflow_aud)
-            .expect("pre-decode HW stall on valid keyframe should probe software fallback")
-            .expect("verified software fallback probe should immediately return decoded surface");
-        assert_eq!(recovered.width, 128);
-        assert_eq!(recovered.height, 128);
+            .expect_err("cached-keyframe software fallback on non-keyframe overflow must return Err to trigger LossReport");
+        assert!(
+            fallback_err.to_string().contains("cached initial keyframe"),
+            "unexpected cached-keyframe fallback error message: {fallback_err}"
+        );
         assert!(hw_stall.has_decoded_frame);
         assert!(hw_stall.pending_initial_keyframe.is_none());
         assert!(
             !is_hardware_decoder_element(hw_stall.active_element_name()),
             "pre-decode HW stall on valid keyframe should fall back to software, got {}",
             hw_stall.active_element_name()
+        );
+        let mut resync_idr = keyframe.clone();
+        resync_idr.frame_id = 101 + u64::from(MAX_GST_CONSECUTIVE_BUFFERED_FRAMES) + 1;
+        resync_idr.timestamp_us = resync_idr.frame_id * 33_333;
+        let recovered = hw_stall
+            .decode_optional(&resync_idr)
+            .expect("switched software decoder should decode subsequent fresh IDR")
+            .expect("switched software decoder should return decoded surface for fresh IDR");
+        assert_eq!(recovered.width, 128);
+        assert_eq!(recovered.height, 128);
+        assert!(
+            !is_hardware_decoder_element(hw_stall.active_element_name()),
+            "switched software decoder should remain sticky after fresh IDR"
         );
 
         // 6. ClientVideoDecoder::decode_optional delegates to GstreamerVideoDecoder on Linux.
@@ -2098,5 +2164,139 @@ mod tests {
         assert!(corrupt_kf_decoder.active.is_none());
         assert!(corrupt_kf_decoder.pending_initial_keyframe.is_none());
         assert_eq!(corrupt_kf_decoder.active_element_name(), "vah264dec");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_gstreamer_h264_decode_optional_cached_vs_current_keyframe_fallback() {
+        let keyframe_payload = encode_synthetic_h264_keyframe(128, 128);
+        let keyframe = VideoFrameMessage {
+            frame_id: 1,
+            monitor_id: 1,
+            timestamp_us: 33_333,
+            codec: VideoCodec::H264,
+            is_keyframe: true,
+            width: 128,
+            height: 128,
+            stride: 128,
+            format: PixelFormat::NV12,
+            payload: keyframe_payload,
+        };
+        let aud_frame = VideoFrameMessage {
+            frame_id: 2,
+            monitor_id: 1,
+            timestamp_us: 66_666,
+            codec: VideoCodec::H264,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            stride: 128,
+            format: PixelFormat::NV12,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10],
+        };
+
+        let make_stalled_hw_decoder = || {
+            let mut decoder = GstreamerVideoDecoder::new(VideoCodec::H264, false)
+                .expect("software H.264 decoder should initialize for fallback probe test");
+            decoder.element_name = "vah264dec";
+            let appsink_pad = decoder
+                .active
+                .as_ref()
+                .expect("active pipeline should exist")
+                .appsink
+                .static_pad("sink")
+                .expect("appsink should have a sink pad");
+            appsink_pad.add_probe(gst::PadProbeType::BUFFER, |_pad, _info| {
+                gst::PadProbeReturn::Drop
+            });
+            decoder
+        };
+
+        // (a) Non-keyframe stall overflow probes `cached_keyframe`, switches to SW, keeps it
+        // sticky, and returns Err so ClientSessionPipeline emits ControlMessage::LossReport.
+        let mut cached_fallback_decoder = make_stalled_hw_decoder();
+        assert!(
+            cached_fallback_decoder
+                .decode_optional(&keyframe)
+                .expect("initial stalled keyframe should buffer without error")
+                .is_none()
+        );
+        for i in 1..MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            let mut aud = aud_frame.clone();
+            aud.frame_id = 1 + u64::from(i);
+            aud.timestamp_us = aud.frame_id * 33_333;
+            assert!(
+                cached_fallback_decoder
+                    .decode_optional(&aud)
+                    .expect("bounded buffered non-keyframe should return Ok(None)")
+                    .is_none()
+            );
+        }
+        let mut overflow_aud = aud_frame.clone();
+        overflow_aud.frame_id = 1 + u64::from(MAX_GST_CONSECUTIVE_BUFFERED_FRAMES);
+        overflow_aud.timestamp_us = overflow_aud.frame_id * 33_333;
+        let cached_err = cached_fallback_decoder
+            .decode_optional(&overflow_aud)
+            .expect_err("cached-keyframe fallback on non-keyframe overflow must return Err");
+        assert!(
+            cached_err.to_string().contains("cached initial keyframe"),
+            "unexpected cached-keyframe fallback error: {cached_err}"
+        );
+        assert!(
+            !is_hardware_decoder_element(cached_fallback_decoder.active_element_name()),
+            "cached-keyframe fallback should switch to software, got {}",
+            cached_fallback_decoder.active_element_name()
+        );
+        assert!(cached_fallback_decoder.has_decoded_frame);
+        assert!(cached_fallback_decoder.pending_initial_keyframe.is_none());
+        assert!(cached_fallback_decoder.active.is_some());
+
+        let mut fresh_idr = keyframe.clone();
+        fresh_idr.frame_id = 1 + u64::from(MAX_GST_CONSECUTIVE_BUFFERED_FRAMES) + 1;
+        fresh_idr.timestamp_us = fresh_idr.frame_id * 33_333;
+        let resynced = cached_fallback_decoder
+            .decode_optional(&fresh_idr)
+            .expect("sticky software decoder should decode fresh IDR after LossReport")
+            .expect("sticky software decoder should output surface for fresh IDR");
+        assert_eq!(resynced.width, 128);
+        assert_eq!(resynced.height, 128);
+
+        // (b) Valid `current_frame` (`is_keyframe = true`) arriving at stall overflow probes
+        // `current_frame`, switches to SW, and returns `Ok(Some(surface))` immediately.
+        let mut current_fallback_decoder = make_stalled_hw_decoder();
+        assert!(
+            current_fallback_decoder
+                .decode_optional(&keyframe)
+                .expect("initial stalled keyframe should buffer without error")
+                .is_none()
+        );
+        for i in 1..MAX_GST_CONSECUTIVE_BUFFERED_FRAMES {
+            let mut aud = aud_frame.clone();
+            aud.frame_id = 1 + u64::from(i);
+            aud.timestamp_us = aud.frame_id * 33_333;
+            assert!(
+                current_fallback_decoder
+                    .decode_optional(&aud)
+                    .expect("bounded buffered non-keyframe should return Ok(None)")
+                    .is_none()
+            );
+        }
+        let mut overflow_keyframe = keyframe;
+        overflow_keyframe.frame_id = 1 + u64::from(MAX_GST_CONSECUTIVE_BUFFERED_FRAMES);
+        overflow_keyframe.timestamp_us = overflow_keyframe.frame_id * 33_333;
+        let immediate_surface = current_fallback_decoder
+            .decode_optional(&overflow_keyframe)
+            .expect("current-keyframe software fallback should succeed immediately")
+            .expect("current-keyframe software fallback should return decoded surface");
+        assert_eq!(immediate_surface.width, 128);
+        assert_eq!(immediate_surface.height, 128);
+        assert!(
+            !is_hardware_decoder_element(current_fallback_decoder.active_element_name()),
+            "current-keyframe fallback should switch to software, got {}",
+            current_fallback_decoder.active_element_name()
+        );
+        assert!(current_fallback_decoder.has_decoded_frame);
+        assert!(current_fallback_decoder.pending_initial_keyframe.is_none());
+        assert!(current_fallback_decoder.active.is_some());
     }
 }
