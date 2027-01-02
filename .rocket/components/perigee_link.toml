@@ -23,6 +23,7 @@ files = [
     "crates/perigee-link/src/client.rs",
     "crates/perigee-link/src/data.rs",
     "crates/perigee-link/src/lib.rs",
+    "crates/perigee-link/src/pake.rs",
     "crates/perigee-link/src/paths.rs",
     "crates/perigee-link/src/protocol.rs",
     "crates/perigee-link/src/server.rs",

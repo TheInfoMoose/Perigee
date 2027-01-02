@@ -9,6 +9,7 @@ repository.workspace = true
 description = "SSH control and QUIC data transfer link for Perigee pairing and file transfer"
 
 [dependencies]
+curve25519-dalek.workspace = true
 perigee-snapshots.workspace = true
 quinn = { workspace = true, features = ["bloom"] }
 rand.workspace = true
@@ -18,8 +19,10 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

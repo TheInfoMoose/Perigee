@@ -1,5 +1,6 @@
 pub mod client;
 pub(crate) mod data;
+pub mod pake;
 pub mod paths;
 pub mod protocol;
 pub mod server;

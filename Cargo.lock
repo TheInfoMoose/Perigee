@@ -2864,6 +2864,7 @@ name = "perigee-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossterm",
  "perigee-client",
  "perigee-common",
  "perigee-host",
@@ -2872,6 +2873,7 @@ dependencies = [
  "perigee-tui",
  "tokio",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -2931,12 +2933,14 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "windows",
+ "zeroize",
 ]
 
 [[package]]
 name = "perigee-link"
 version = "0.1.0"
 dependencies = [
+ "curve25519-dalek",
  "libc",
  "perigee-snapshots",
  "quinn",
@@ -2947,9 +2951,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2966,6 +2972,8 @@ dependencies = [
  "russh",
  "rustls",
  "rustls-webpki",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "socket2",
  "tokio",
