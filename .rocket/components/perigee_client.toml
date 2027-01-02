@@ -39,7 +39,7 @@ row = 2
 
 [[external_tasks]]
 external_id = "STEPS-perigee_client"
-title = "Completed 22 implementation steps"
+title = "Completed 23 implementation steps"
 status = "complete"
 
 [[external_tasks]]
@@ -70,9 +70,19 @@ status = "complete"
 [[external_tasks]]
 external_id = "BUG-0145"
 title = "Corrupt or slice-less initial keyframe permanently downgrades Linux VA-API HW decoding to software"
+status = "complete"
+
+[[external_tasks]]
+external_id = "BUG-0147"
+title = "Software fallback on cached initial keyframe suppresses LossReport and leaves DPB desynchronized"
 status = "pending"
 
 [[external_tasks]]
 external_id = "TASK-0181"
 title = "Add headless state-machine test for ViewerApp::window_event input dispatch"
+status = "pending"
+
+[[external_tasks]]
+external_id = "TASK-0275"
+title = "Add corrupt-keyframe HW preservation tests for decode() and DecodeError::Pipeline and deduplicate fallback arm"
 status = "pending"

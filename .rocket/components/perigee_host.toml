@@ -86,7 +86,7 @@ external_id = "FEAT-0012"
 
 [[external_tasks]]
 external_id = "STEPS-perigee_host"
-title = "Completed 57 implementation steps"
+title = "Completed 59 implementation steps"
 status = "complete"
 
 [[external_tasks]]
