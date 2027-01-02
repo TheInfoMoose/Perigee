@@ -1,15 +1,18 @@
 //! Host accept loop and graceful shutdown.
 
+use crate::auth::default_os_authenticator;
 use crate::backends::{
     CaptureMode, ResizeOutcome, WorkerResizeRequest, WorkerResizeResult, parse_capture_mode,
 };
+use crate::daemon::EmbeddedPairingBinding;
 use crate::{CapturedFrame, HostCodec, MediaMode, PerigeeHostDaemon};
 use anyhow::{Context, Result, anyhow, bail};
 use perigee_net::{
-    DEFAULT_PAIRING_PORT, DEFAULT_PAIRING_TTL, IDENTITY_FILE_NAME, NODE_KEY_LEN, NodeIdentity,
-    PairingWindow, PeerAuthorizer, QuicServerListener, QuicTransportConfig, ServerAuth,
-    TRUSTED_CLIENTS_FILE_NAME, TrustedKeys, VpnInterfaceBinding, default_config_dir,
-    node_key_from_hex, node_key_to_hex,
+    DEFAULT_PAIRING_PORT, DEFAULT_PAKE_TTL, HostPairingService, IDENTITY_FILE_NAME, NODE_KEY_LEN,
+    NodeIdentity, PakePairingWindow, PakeTicketStatus, PeerAuthorizer, QuicServerListener,
+    QuicTransportConfig, ServerAuth, TRUSTED_CLIENTS_FILE_NAME, TrustedKeys, VpnInterfaceBinding,
+    default_host_config_dir, host_sas, node_key_from_hex, node_key_to_hex, read_pake_ticket_status,
+    remove_pake_ticket_file, write_pake_ticket_file,
 };
 use std::future::Future;
 use std::net::SocketAddr;
@@ -27,7 +30,7 @@ pub const DEFAULT_NODE_NAME: &str = "perigee-host-node";
 /// Usage text for `perigee-host --help`.
 pub const HOST_USAGE: &str = "\
 Usage: perigee-host [run] [OPTIONS]
-       perigee-host identity [--config-dir <DIR>]
+       perigee-host identity [--sas] [--config-dir <DIR>]
        perigee-host trust add <KEY> <LABEL> [--config-dir <DIR>]
        perigee-host trust list [--config-dir <DIR>]
        perigee-host trust remove <KEY> [--config-dir <DIR>]
@@ -41,12 +44,12 @@ Usage: perigee-host [run] [OPTIONS]
        perigee-host capture-broker [--socket <PATH>]
 
 Key management:
-  identity              Print this host's node key (created on first use)
+  identity              Print this host's node key (or 12-char SAS with --sas)
   trust add             Allow the client whose node key is KEY (64 hex chars) to connect
   trust list            List trusted client keys
   trust remove          Stop trusting KEY
-  pair                  Open a one-client SSH pairing window (default 127.0.0.1:4434, 600 s)
-                        and print the host key and a one-time secret for `perigee pair`
+  pair                  Issue a one-time 6-digit PAKE pairing code (default 127.0.0.1:4434, 300 s)
+                        for `perigee pair --code` (hands off automatically if host is running)
 
 Live checks (Linux, run inside the Wayland session):
   snapshot              Capture one frame of output INDEX (default 0) to a PPM file
@@ -59,10 +62,15 @@ Live checks (Linux, run inside the Wayland session):
 
 Options:
   --bind <ADDR>         UDP socket bind address (default: 127.0.0.1:4433, loopback-only)
+  --pair-port <PORT>    TCP port for the embedded pairing listener (default: 4434, or 0 when
+                        --bind uses ephemeral port 0)
+  --no-pair-listener    Disable the embedded TCP pairing/enrollment listener
+  --no-os-enrollment    Disable OS-login enrollment on the embedded pairing listener
   --interface <NAME>    Bind exclusively to network/VPN interface NAME (fails closed if missing)
   --name <NODE>         Host node identifier (default: perigee-host-node)
   --config-dir <DIR>    Directory holding identity.key and trusted_clients
-                        (default: PERIGEE_CONFIG_DIR, else ~/.config/perigee)
+                        (default: PERIGEE_CONFIG_DIR, /var/lib/perigee or %ProgramData%\\Perigee
+                        if present, else ~/.config/perigee)
   --media <MODE>        standin (default; synthetic frames, logged input), live (Linux:
                         capture this Wayland session, inject input via /dev/uinput; Windows:
                         DXGI capture and SendInput), or follow-seat (Linux: follow seat0's
@@ -83,6 +91,9 @@ Options:
 
 Environment variables (overridden by CLI flags):
   PERIGEE_BIND_ADDR       UDP socket bind address (default: 127.0.0.1:4433)
+  PERIGEE_PAIR_PORT       TCP port for the embedded pairing listener (default: 4434)
+  PERIGEE_OS_ENROLLMENT   Enable OS-login enrollment on the pairing listener (default: true;
+                          0/false disables)
   PERIGEE_BIND_INTERFACE  Network/VPN interface name to bind exclusively (fails closed)
   PERIGEE_CONFIG_DIR      Config directory (identity.key, trusted_clients)
   PERIGEE_CODEC           Video codec: av1 (default for live/follow-seat), h264, or raw (standin only)
@@ -100,7 +111,7 @@ pub struct HostOptions {
     pub interface: Option<String>,
     pub node_name: String,
     /// Directory holding `identity.key` and `trusted_clients`; `None` means
-    /// [`default_config_dir`].
+    /// [`default_host_config_dir`].
     pub config_dir: Option<PathBuf>,
     /// Media backends for sessions (`--media`); [`MediaMode::StandIn`] by default.
     pub media: MediaMode,
@@ -114,6 +125,15 @@ pub struct HostOptions {
     /// Optional `capture-broker` Unix socket path (`--broker-socket`, `PERIGEE_BROKER_SOCKET`);
     /// `None` by default.
     pub broker_socket: Option<PathBuf>,
+    /// Optional TCP port for the embedded pairing listener (`--pair-port`, `PERIGEE_PAIR_PORT`);
+    /// `None` resolves to `0` when `bind_addr.port() == 0` and [`DEFAULT_PAIRING_PORT`] otherwise.
+    pub pair_port: Option<u16>,
+    /// Whether `bind_host` / `run_host` serves the embedded pairing listener (`true` by default;
+    /// `--no-pair-listener` sets `false`).
+    pub enable_pairing_listener: bool,
+    /// Whether OS-login enrollment is enabled on the embedded pairing listener (`true` by default;
+    /// `--no-os-enrollment` or `PERIGEE_OS_ENROLLMENT=0|false` sets `false`).
+    pub os_enrollment: bool,
 }
 
 impl Default for HostOptions {
@@ -128,7 +148,18 @@ impl Default for HostOptions {
             output_index: 0,
             capture_mode: CaptureMode::Auto,
             broker_socket: None,
+            pair_port: None,
+            enable_pairing_listener: true,
+            os_enrollment: true,
         }
+    }
+}
+
+fn parse_env_bool(value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => bail!("invalid boolean '{other}': expected true/false or 1/0"),
     }
 }
 
@@ -181,6 +212,20 @@ impl HostOptions {
         {
             opts.broker_socket = Some(PathBuf::from(raw_broker_socket));
         }
+        if let Some(raw_pair_port) = get("PERIGEE_PAIR_PORT")
+            && !raw_pair_port.is_empty()
+        {
+            let port: u16 = raw_pair_port
+                .parse()
+                .with_context(|| format!("invalid PERIGEE_PAIR_PORT '{raw_pair_port}'"))?;
+            opts.pair_port = Some(port);
+        }
+        if let Some(raw_os_enrollment) = get("PERIGEE_OS_ENROLLMENT")
+            && !raw_os_enrollment.is_empty()
+        {
+            opts.os_enrollment = parse_env_bool(&raw_os_enrollment)
+                .with_context(|| format!("invalid PERIGEE_OS_ENROLLMENT '{raw_os_enrollment}'"))?;
+        }
         Ok(opts)
     }
 
@@ -210,8 +255,11 @@ pub enum HostCommand {
 /// A `perigee-host` key-management subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAdmin {
-    /// Print this host's node key.
-    Identity { config_dir: Option<PathBuf> },
+    /// Print this host's node key (or 12-char Host SAS when `sas_only` is `true`).
+    Identity {
+        config_dir: Option<PathBuf>,
+        sas_only: bool,
+    },
     /// Trust a client node key under a label.
     TrustAdd {
         config_dir: Option<PathBuf>,
@@ -411,6 +459,27 @@ fn parse_host_args_inner(
                 opts.broker_socket = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--pair-port" => {
+                let val = slice
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("--pair-port needs a value"))?;
+                if val.is_empty() {
+                    bail!("--pair-port needs a value");
+                }
+                let port: u16 = val
+                    .parse()
+                    .with_context(|| format!("invalid --pair-port '{val}'"))?;
+                opts.pair_port = Some(port);
+                i += 2;
+            }
+            "--no-pair-listener" => {
+                opts.enable_pairing_listener = false;
+                i += 1;
+            }
+            "--no-os-enrollment" => {
+                opts.os_enrollment = false;
+                i += 1;
+            }
             other => bail!("unknown argument '{other}'; run with --help"),
         }
     }
@@ -431,6 +500,7 @@ fn parse_host_args_inner(
 
 fn parse_host_admin(args: &[String]) -> Result<HostAdmin> {
     let mut config_dir = None;
+    let mut sas_only = false;
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -445,6 +515,10 @@ fn parse_host_admin(args: &[String]) -> Result<HostAdmin> {
                 config_dir = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--sas" => {
+                sas_only = true;
+                i += 1;
+            }
             arg if arg.starts_with('-') => bail!("unknown argument '{arg}'; run with --help"),
             arg => {
                 positional.push(arg);
@@ -452,8 +526,14 @@ fn parse_host_admin(args: &[String]) -> Result<HostAdmin> {
             }
         }
     }
+    if sas_only && positional.as_slice() != ["identity"] {
+        bail!("--sas is only valid with 'perigee-host identity'");
+    }
     match positional.as_slice() {
-        ["identity"] => Ok(HostAdmin::Identity { config_dir }),
+        ["identity"] => Ok(HostAdmin::Identity {
+            config_dir,
+            sas_only,
+        }),
         ["trust", "list"] => Ok(HostAdmin::TrustList { config_dir }),
         ["trust", "add", key, label] => Ok(HostAdmin::TrustAdd {
             config_dir,
@@ -465,7 +545,7 @@ fn parse_host_admin(args: &[String]) -> Result<HostAdmin> {
             key: node_key_from_hex(key)?,
         }),
         _ => bail!(
-            "usage: perigee-host identity | trust add <KEY> <LABEL> | trust list | trust remove <KEY>"
+            "usage: perigee-host identity [--sas] | trust add <KEY> <LABEL> | trust list | trust remove <KEY>"
         ),
     }
 }
@@ -473,7 +553,7 @@ fn parse_host_admin(args: &[String]) -> Result<HostAdmin> {
 fn parse_host_pair(args: &[String]) -> Result<PairArgs> {
     let mut pair = PairArgs {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PAIRING_PORT)),
-        ttl: DEFAULT_PAIRING_TTL,
+        ttl: DEFAULT_PAKE_TTL,
         config_dir: None,
     };
     let mut i = 0;
@@ -705,10 +785,17 @@ pub fn run_host_admin(admin: &HostAdmin) -> Result<String> {
         })
     };
     match admin {
-        HostAdmin::Identity { config_dir } => {
+        HostAdmin::Identity {
+            config_dir,
+            sas_only,
+        } => {
             let identity =
                 NodeIdentity::load_or_create(&dir(config_dir)?.join(IDENTITY_FILE_NAME))?;
-            Ok(identity.public_key_hex())
+            if *sas_only {
+                Ok(host_sas(&identity.public_key()))
+            } else {
+                Ok(identity.public_key_hex())
+            }
         }
         HostAdmin::TrustAdd {
             config_dir,
@@ -716,7 +803,7 @@ pub fn run_host_admin(admin: &HostAdmin) -> Result<String> {
             label,
         } => {
             let trusted = TrustedKeys::load(dir(config_dir)?.join(TRUSTED_CLIENTS_FILE_NAME))?;
-            trusted.add(*key, label)?;
+            trusted.reload_and_add(*key, label)?;
             Ok(format!("trusted {} as {label}", node_key_to_hex(key)))
         }
         HostAdmin::TrustList { config_dir } => {
@@ -742,37 +829,121 @@ pub fn run_host_admin(admin: &HostAdmin) -> Result<String> {
     }
 }
 
-/// Opens a pairing window, hands the instructions to show to `announce`, and waits for one
-/// client. Returns the line to print once the client is trusted; errors when the window expires.
+fn is_addr_in_use(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
+
+fn format_pake_announcement(
+    addr: SocketAddr,
+    ttl: Duration,
+    code: &str,
+    sas: &str,
+    via_running_daemon: bool,
+) -> String {
+    let port_flag = if addr.port() == DEFAULT_PAIRING_PORT {
+        String::new()
+    } else {
+        format!(" --pair-port {}", addr.port())
+    };
+    let header = if via_running_daemon {
+        format!(
+            "Pairing ticket active via running host service on {addr} for {} s.",
+            ttl.as_secs()
+        )
+    } else {
+        format!("Pairing window open on {addr} for {} s.", ttl.as_secs())
+    };
+    format!(
+        "{header}\nPairing code: {code}\nHost verification code (SAS): {sas}\nOn the client run:\n  perigee pair <HOST> --code {code}{port_flag}"
+    )
+}
+
+struct TicketFileCleanupGuard {
+    path: PathBuf,
+    ticket_id: String,
+}
+
+impl Drop for TicketFileCleanupGuard {
+    fn drop(&mut self) {
+        remove_pake_ticket_file(&self.path, &self.ticket_id);
+    }
+}
+
+/// Opens a 6-digit PAKE pairing window (or hands off a `pairing_ticket.json` ticket to an
+/// already-running `perigee-host` service when the pairing port is already bound), hands the
+/// instructions to `announce`, and waits for one client to pair. Returns the line to print once
+/// the client is trusted; errors when the window expires or locks out.
 pub async fn run_host_pair(args: &PairArgs, announce: impl FnOnce(&str)) -> Result<String> {
     let config_dir = host_config_dir(&HostOptions {
         config_dir: args.config_dir.clone(),
         ..HostOptions::default()
     })?;
     let identity = NodeIdentity::load_or_create(&config_dir.join(IDENTITY_FILE_NAME))?;
-    let window = PairingWindow::bind(
+    let sas = host_sas(&identity.public_key());
+
+    match PakePairingWindow::bind(
         &identity,
         config_dir.join(TRUSTED_CLIENTS_FILE_NAME),
         args.bind_addr,
         args.ttl,
     )
-    .await?;
-    let addr = window.local_addr()?;
-    let key = identity.public_key_hex();
-    announce(&format!(
-        "Pairing window open on {addr} for {} s.\nhost key: {key}\nsecret:   {}\nOn the client run:\n  perigee pair <HOST> {key} {} --label <NAME> --pair-port {}",
-        args.ttl.as_secs(),
-        window.secret(),
-        window.secret(),
-        addr.port()
-    ));
-    match window.run().await? {
-        Some(client) => Ok(format!(
-            "trusted {} as {}",
-            node_key_to_hex(&client.key),
-            client.label
-        )),
-        None => bail!("pairing window expired; nobody paired"),
+    .await
+    {
+        Ok(window) => {
+            let addr = window.local_addr()?;
+            let msg = format_pake_announcement(addr, args.ttl, window.code(), &sas, false);
+            announce(&msg);
+            match window.run().await? {
+                Some(client) => Ok(format!(
+                    "trusted {} as {}",
+                    node_key_to_hex(&client.key),
+                    client.label
+                )),
+                None => bail!("pairing window expired; nobody paired"),
+            }
+        }
+        Err(bind_err) if is_addr_in_use(&bind_err) => {
+            let ticket = write_pake_ticket_file(&config_dir, args.ttl)?;
+            let _cleanup = TicketFileCleanupGuard {
+                path: ticket.path.clone(),
+                ticket_id: ticket.ticket_id.clone(),
+            };
+            let msg = format_pake_announcement(args.bind_addr, args.ttl, &ticket.code, &sas, true);
+            announce(&msg);
+
+            let deadline = tokio::time::Instant::now() + args.ttl;
+            loop {
+                match read_pake_ticket_status(&ticket.path, &ticket.ticket_id)? {
+                    PakeTicketStatus::Consumed(client) => {
+                        return Ok(format!(
+                            "trusted {} as {}",
+                            node_key_to_hex(&client.key),
+                            client.label
+                        ));
+                    }
+                    PakeTicketStatus::LockedOut => {
+                        bail!("pairing code locked out after too many failed attempts");
+                    }
+                    PakeTicketStatus::Expired => {
+                        bail!("pairing window expired; nobody paired");
+                    }
+                    PakeTicketStatus::Missing => {
+                        bail!("pairing ticket was superseded or removed");
+                    }
+                    PakeTicketStatus::Pending => {
+                        if tokio::time::Instant::now() >= deadline {
+                            bail!("pairing window expired; nobody paired");
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+        Err(bind_err) => Err(bind_err),
     }
 }
 
@@ -1532,25 +1703,26 @@ impl PeerAuthorizer for TrustFileAuthorizer {
     }
 }
 
-/// The host's config directory: `options.config_dir`, else [`default_config_dir`].
+/// The host's config directory: `options.config_dir`, else [`default_host_config_dir`].
 pub fn host_config_dir(options: &HostOptions) -> Result<PathBuf> {
     options
         .config_dir
         .clone()
-        .or_else(default_config_dir)
+        .or_else(default_host_config_dir)
         .ok_or_else(|| {
             anyhow!("no Perigee config directory: set PERIGEE_CONFIG_DIR or pass --config-dir")
         })
 }
 
 /// Loads (or creates) the host's node identity, auto-detects the capture backend, constructs a
-/// [`PerigeeHostDaemon`], and binds a mutual-TLS [`QuicServerListener`] that admits only the
-/// clients listed in `<config dir>/trusted_clients`.
+/// [`PerigeeHostDaemon`], binds the optional embedded pairing listener, and binds a mutual-TLS
+/// [`QuicServerListener`] that admits only the clients listed in `<config dir>/trusted_clients`.
 pub fn bind_host(options: &HostOptions) -> Result<(Arc<PerigeeHostDaemon>, QuicServerListener)> {
     let config_dir = host_config_dir(options)?;
     let identity = Arc::new(NodeIdentity::load_or_create(
         &config_dir.join(IDENTITY_FILE_NAME),
     )?);
+    let sas = host_sas(&identity.public_key());
     let authorizer = Arc::new(TrustFileAuthorizer::new(
         config_dir.join(TRUSTED_CLIENTS_FILE_NAME),
     ));
@@ -1561,6 +1733,41 @@ pub fn bind_host(options: &HostOptions) -> Result<(Arc<PerigeeHostDaemon>, QuicS
         .with_capture_mode(options.capture_mode)
         .with_broker_socket(options.broker_socket.clone());
     daemon.media = options.media;
+
+    if options.enable_pairing_listener {
+        let pair_port = options.pair_port.unwrap_or_else(|| {
+            if options.bind_addr.port() == 0 {
+                0
+            } else {
+                DEFAULT_PAIRING_PORT
+            }
+        });
+        let pairing_bind_addr = SocketAddr::new(options.bind_addr.ip(), pair_port);
+        let std_listener = std::net::TcpListener::bind(pairing_bind_addr).with_context(|| {
+            format!("failed to bind embedded host pairing listener on {pairing_bind_addr}")
+        })?;
+        std_listener
+            .set_nonblocking(true)
+            .context("failed to configure embedded pairing listener as non-blocking")?;
+        let pairing_addr = std_listener
+            .local_addr()
+            .context("failed to query embedded pairing listener address")?;
+        let os_auth = if options.os_enrollment {
+            default_os_authenticator(options.broker_socket.as_deref())
+        } else {
+            None
+        };
+        daemon = daemon.with_embedded_pairing(
+            pairing_addr,
+            EmbeddedPairingBinding {
+                listener: std_listener,
+                identity: identity.clone(),
+                config_dir: config_dir.clone(),
+            },
+            os_auth,
+        );
+    }
+
     let daemon = Arc::new(daemon);
     let listener = QuicServerListener::bind_mtls(
         options.bind_addr,
@@ -1572,16 +1779,19 @@ pub fn bind_host(options: &HostOptions) -> Result<(Arc<PerigeeHostDaemon>, QuicS
     )?;
     info!(
         local_addr = ?listener.local_addr()?,
+        pairing_addr = ?daemon.pairing_addr(),
         backend = ?daemon.backend,
         node_key = %identity.public_key_hex(),
+        host_sas = %sas,
         config_dir = %config_dir.display(),
         "Perigee Host Daemon listening for mutual-TLS QUIC connections"
     );
     Ok((daemon, listener))
 }
 
-/// Runs the host accept loop until `shutdown` resolves or the listener endpoint closes,
-/// then stops all active sessions and drains the QUIC endpoint.
+/// Runs the host accept loop (and embedded pairing service, when enabled) until `shutdown`
+/// resolves or the listener endpoint closes, then stops all active sessions and drains the
+/// QUIC endpoint.
 pub async fn run_host(
     daemon: Arc<PerigeeHostDaemon>,
     listener: QuicServerListener,
@@ -1589,10 +1799,40 @@ pub async fn run_host(
 ) -> Result<()> {
     tokio::pin!(shutdown);
 
+    let mut pairing_fut = match daemon.take_pairing_binding() {
+        Some((binding, os_auth)) => {
+            let tcp_listener = tokio::net::TcpListener::from_std(binding.listener)
+                .context("failed to adopt embedded pairing TCP listener")?;
+            let service = Arc::new(HostPairingService::new(
+                &binding.identity,
+                binding.config_dir,
+                os_auth,
+            )?);
+            Some(Box::pin(async move {
+                if let Err(e) = service.serve_on(tcp_listener).await {
+                    warn!(
+                        error = %format!("{e:#}"),
+                        "Embedded host pairing service exited with error"
+                    );
+                }
+            }))
+        }
+        None => None,
+    };
+
     loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => break,
+            _ = async {
+                if let Some(fut) = pairing_fut.as_mut() {
+                    fut.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if pairing_fut.is_some() => {
+                pairing_fut = None;
+            }
             conn = listener.accept() => {
                 match conn {
                     Some(conn) => {
@@ -1623,6 +1863,7 @@ pub async fn run_host(
         }
     }
 
+    drop(pairing_fut);
     daemon.shutdown_all_sessions().await;
     listener.endpoint.close(0u32.into(), b"host shutdown");
     match tokio::time::timeout(Duration::from_secs(2), listener.endpoint.wait_idle()).await {
@@ -1860,6 +2101,9 @@ mod tests {
                 output_index: 0,
                 capture_mode: CaptureMode::Auto,
                 broker_socket: None,
+                pair_port: None,
+                enable_pairing_listener: true,
+                os_enrollment: true,
             })
         );
 
@@ -1962,7 +2206,10 @@ mod tests {
         let args = |items: &[&str]| items.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
         assert_eq!(
             parse_host_args(&args(&["identity"]), base()).unwrap(),
-            HostCommand::Admin(HostAdmin::Identity { config_dir: None })
+            HostCommand::Admin(HostAdmin::Identity {
+                config_dir: None,
+                sas_only: false,
+            })
         );
         assert_eq!(
             parse_host_args(
@@ -2006,6 +2253,7 @@ mod tests {
 
         let printed = run_host_admin(&HostAdmin::Identity {
             config_dir: config_dir.clone(),
+            sas_only: false,
         })
         .unwrap();
         let identity = NodeIdentity::load_or_create(&dir.join(IDENTITY_FILE_NAME)).unwrap();
@@ -2119,7 +2367,7 @@ mod tests {
             parse_host_args(&["pair".to_string()], HostOptions::default()).unwrap(),
             HostCommand::Pair(PairArgs {
                 bind_addr: "127.0.0.1:4434".parse().unwrap(),
-                ttl: DEFAULT_PAIRING_TTL,
+                ttl: DEFAULT_PAKE_TTL,
                 config_dir: None,
             })
         );
@@ -2146,8 +2394,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("expired"), "got: {err:#}");
-        assert!(announced.contains("secret:"));
-        assert!(announced.contains("perigee pair <HOST>"));
+        assert!(
+            announced.contains("Pairing code:"),
+            "expected 'Pairing code:' in announcement, got: {announced}"
+        );
+        assert!(
+            announced.contains("Host verification code (SAS):"),
+            "expected Host SAS in announcement, got: {announced}"
+        );
+        assert!(
+            announced.contains("perigee pair <HOST> --code "),
+            "expected 'perigee pair <HOST> --code ' in announcement, got: {announced}"
+        );
+        assert!(
+            !announced.contains("secret:"),
+            "legacy hex secret must not appear in PAKE announcement: {announced}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3142,5 +3404,308 @@ mod tests {
             }
             other => panic!("expected ResizeOutcome::Unsupported, got {other:?}"),
         }
+    }
+
+    fn extract_line_value<'a>(text: &'a str, prefix: &str) -> &'a str {
+        text.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(str::trim)
+            .unwrap_or_else(|| panic!("missing line starting with '{prefix}' in:\n{text}"))
+    }
+
+    fn assert_no_long_hex_runs(text: &str) {
+        let mut run = 0usize;
+        for ch in text.chars() {
+            if ch.is_ascii_hexdigit() {
+                run += 1;
+                assert!(
+                    run < 32,
+                    "announcement must not contain 32+ char hex key/secret runs, got:\n{text}"
+                );
+            } else {
+                run = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn test_host_admin_identity_sas_flag() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_host_args(&s(&["identity", "--sas"]), HostOptions::default()).unwrap(),
+            HostCommand::Admin(HostAdmin::Identity {
+                config_dir: None,
+                sas_only: true,
+            })
+        );
+        assert_eq!(
+            parse_host_args(
+                &s(&["identity", "--sas", "--config-dir", "/tmp/perigee-sas"]),
+                HostOptions::default(),
+            )
+            .unwrap(),
+            HostCommand::Admin(HostAdmin::Identity {
+                config_dir: Some(PathBuf::from("/tmp/perigee-sas")),
+                sas_only: true,
+            })
+        );
+        assert!(parse_host_args(&s(&["trust", "list", "--sas"]), HostOptions::default()).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("perigee-host-identity-sas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let hex_out = run_host_admin(&HostAdmin::Identity {
+            config_dir: Some(dir.clone()),
+            sas_only: false,
+        })
+        .unwrap();
+        let identity = NodeIdentity::load_or_create(&dir.join(IDENTITY_FILE_NAME)).unwrap();
+        assert_eq!(hex_out.len(), 64);
+        assert_eq!(hex_out, identity.public_key_hex());
+
+        let sas_out = run_host_admin(&HostAdmin::Identity {
+            config_dir: Some(dir.clone()),
+            sas_only: true,
+        })
+        .unwrap();
+        let expected_sas = host_sas(&identity.public_key());
+        assert_eq!(sas_out, expected_sas);
+        assert_eq!(sas_out.len(), 14);
+        assert_eq!(sas_out.as_bytes()[4], b'-');
+        assert_eq!(sas_out.as_bytes()[9], b'-');
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_host_options_pairing_flags_and_env() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let defaults = HostOptions::default();
+        assert_eq!(defaults.pair_port, None);
+        assert!(defaults.enable_pairing_listener);
+        assert!(defaults.os_enrollment);
+
+        let env = |k: &str| match k {
+            "PERIGEE_PAIR_PORT" => Some("4555".to_string()),
+            "PERIGEE_OS_ENROLLMENT" => Some("false".to_string()),
+            _ => None,
+        };
+        let from_env = HostOptions::from_env_with(env).unwrap();
+        assert_eq!(from_env.pair_port, Some(4555));
+        assert!(!from_env.os_enrollment);
+
+        let parsed = resolve_host_command(
+            &s(&[
+                "--pair-port",
+                "4666",
+                "--no-pair-listener",
+                "--no-os-enrollment",
+            ]),
+            env,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            HostCommand::Run(HostOptions {
+                pair_port: Some(4666),
+                enable_pairing_listener: false,
+                os_enrollment: false,
+                ..HostOptions::default()
+            })
+        );
+
+        assert!(
+            HostOptions::from_env_with(|k| (k == "PERIGEE_PAIR_PORT").then(|| "bad".to_string()))
+                .is_err()
+        );
+        assert!(
+            HostOptions::from_env_with(|k| {
+                (k == "PERIGEE_OS_ENROLLMENT").then(|| "maybe".to_string())
+            })
+            .is_err()
+        );
+        assert!(parse_host_args(&s(&["--pair-port"]), HostOptions::default()).is_err());
+        assert!(parse_host_args(&s(&["--pair-port", "bad"]), HostOptions::default()).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_host_pair_pake_standalone_and_ticket_handoff_to_running_daemon() {
+        // (a) Standalone `run_host_pair` on 127.0.0.1:0.
+        let standalone_dir = std::env::temp_dir().join(format!(
+            "perigee-host-pair-standalone-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&standalone_dir);
+        let standalone_args = PairArgs {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ttl: Duration::from_secs(30),
+            config_dir: Some(standalone_dir.clone()),
+        };
+        let (announce_tx, announce_rx) = oneshot::channel::<String>();
+        let pair_task = tokio::spawn(async move {
+            run_host_pair(&standalone_args, |text| {
+                let _ = announce_tx.send(text.to_string());
+            })
+            .await
+        });
+
+        let announced = tokio::time::timeout(Duration::from_secs(5), announce_rx)
+            .await
+            .expect("timed out waiting for standalone announcement")
+            .expect("announce channel closed");
+        let standalone_host_id =
+            NodeIdentity::load_or_create(&standalone_dir.join(IDENTITY_FILE_NAME)).unwrap();
+        let expected_sas = host_sas(&standalone_host_id.public_key());
+
+        let code = extract_line_value(&announced, "Pairing code:").to_string();
+        assert_eq!(code.len(), 7, "expected XXX-XXX code, got: {code}");
+        assert_eq!(code.as_bytes()[3], b'-');
+        assert!(code[..3].chars().all(|c| c.is_ascii_digit()));
+        assert!(code[4..].chars().all(|c| c.is_ascii_digit()));
+
+        let announced_sas = extract_line_value(&announced, "Host verification code (SAS):");
+        assert_eq!(announced_sas, expected_sas);
+        assert!(
+            announced.contains(&format!("perigee pair <HOST> --code {code}")),
+            "expected CLI hint with 6-digit code, got:\n{announced}"
+        );
+        assert!(
+            !announced.contains(&standalone_host_id.public_key_hex()),
+            "standalone announcement must not contain 64-char hex host key"
+        );
+        assert_no_long_hex_runs(&announced);
+
+        let port_str = announced
+            .split("--pair-port ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("ephemeral port should appear in --pair-port hint");
+        let standalone_addr: SocketAddr = format!("127.0.0.1:{port_str}").parse().unwrap();
+
+        let client_a = NodeIdentity::generate().unwrap();
+        let paired_a = tokio::time::timeout(
+            Duration::from_secs(10),
+            perigee_net::pair_with_code(&client_a, standalone_addr, &code, "standalone-client"),
+        )
+        .await
+        .expect("standalone pair_with_code timed out")
+        .expect("standalone pair_with_code should succeed");
+        assert_eq!(paired_a.host_key, standalone_host_id.public_key());
+        assert_eq!(paired_a.host_sas, expected_sas);
+
+        let pair_out = tokio::time::timeout(Duration::from_secs(5), pair_task)
+            .await
+            .expect("standalone run_host_pair timed out")
+            .expect("standalone run_host_pair panicked")
+            .expect("standalone run_host_pair should succeed");
+        assert!(pair_out.contains("standalone-client"), "got: {pair_out}");
+
+        let trusted_a = TrustedKeys::load(standalone_dir.join(TRUSTED_CLIENTS_FILE_NAME)).unwrap();
+        assert!(
+            trusted_a.contains(&client_a.public_key()),
+            "standalone client key must be persisted in trusted_clients"
+        );
+        let _ = std::fs::remove_dir_all(&standalone_dir);
+
+        // (b) Running daemon (`bind_host` + `run_host`) with `AddrInUse` -> `pairing_ticket.json` handoff.
+        let daemon_dir =
+            std::env::temp_dir().join(format!("perigee-host-pair-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&daemon_dir);
+        let host_opts = HostOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            config_dir: Some(daemon_dir.clone()),
+            ..HostOptions::default()
+        };
+        let (daemon, listener) = bind_host(&host_opts).expect("bind_host should succeed");
+        let pairing_addr = daemon
+            .pairing_addr()
+            .expect("embedded pairing listener should be bound");
+        let daemon_host_id =
+            NodeIdentity::load_or_create(&daemon_dir.join(IDENTITY_FILE_NAME)).unwrap();
+        let daemon_expected_sas = host_sas(&daemon_host_id.public_key());
+        let authorizer = TrustFileAuthorizer::new(daemon_dir.join(TRUSTED_CLIENTS_FILE_NAME));
+
+        let client_b = NodeIdentity::generate().unwrap();
+        assert!(
+            !authorizer.is_authorized(&client_b.public_key()),
+            "unpaired client must not be authorized before pairing"
+        );
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let daemon_for_run = daemon.clone();
+        let host_task = tokio::spawn(async move {
+            run_host(daemon_for_run, listener, async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        let handoff_args = PairArgs {
+            bind_addr: pairing_addr,
+            ttl: Duration::from_secs(30),
+            config_dir: Some(daemon_dir.clone()),
+        };
+        let (handoff_announce_tx, handoff_announce_rx) = oneshot::channel::<String>();
+        let handoff_task = tokio::spawn(async move {
+            run_host_pair(&handoff_args, |text| {
+                let _ = handoff_announce_tx.send(text.to_string());
+            })
+            .await
+        });
+
+        let handoff_announced = tokio::time::timeout(Duration::from_secs(5), handoff_announce_rx)
+            .await
+            .expect("timed out waiting for handoff announcement")
+            .expect("handoff announce channel closed");
+        let handoff_code = extract_line_value(&handoff_announced, "Pairing code:").to_string();
+        assert_eq!(
+            extract_line_value(&handoff_announced, "Host verification code (SAS):"),
+            daemon_expected_sas
+        );
+        assert!(
+            handoff_announced.contains(&format!("perigee pair <HOST> --code {handoff_code}")),
+            "expected CLI hint in handoff announcement, got:\n{handoff_announced}"
+        );
+        assert_no_long_hex_runs(&handoff_announced);
+
+        let paired_b = tokio::time::timeout(
+            Duration::from_secs(10),
+            perigee_net::pair_with_code(&client_b, pairing_addr, &handoff_code, "handoff-client"),
+        )
+        .await
+        .expect("handoff pair_with_code timed out")
+        .expect("handoff pair_with_code should succeed");
+        assert_eq!(paired_b.host_key, daemon_host_id.public_key());
+        assert_eq!(paired_b.host_sas, daemon_expected_sas);
+
+        let handoff_out = tokio::time::timeout(Duration::from_secs(5), handoff_task)
+            .await
+            .expect("handoff run_host_pair timed out")
+            .expect("handoff run_host_pair panicked")
+            .expect("handoff run_host_pair should succeed");
+        assert!(handoff_out.contains("handoff-client"), "got: {handoff_out}");
+        assert!(
+            authorizer.is_authorized(&client_b.public_key()),
+            "TrustFileAuthorizer must immediately authorize newly paired client"
+        );
+        assert!(
+            !daemon_dir
+                .join(perigee_net::PAIRING_TICKET_FILE_NAME)
+                .exists(),
+            "pairing_ticket.json should be cleaned up on run_host_pair exit"
+        );
+
+        let _ = shutdown_tx.send(());
+        let host_res = tokio::time::timeout(Duration::from_secs(5), host_task)
+            .await
+            .expect("run_host timed out on shutdown")
+            .expect("run_host panicked");
+        assert!(
+            host_res.is_ok(),
+            "run_host should stop cleanly: {host_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&daemon_dir);
     }
 }

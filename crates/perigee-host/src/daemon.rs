@@ -5,6 +5,7 @@
 //! in `perigee-net` before a session handshake starts; the daemon only validates the
 //! `ClientHello`.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use tracing::{debug, error, info, warn};
 
 use perigee_channels::VirtualChannelManager;
 use perigee_common::RuntimeEnvironment;
-use perigee_net::{QuicConnectionManager, node_key_to_hex};
+use perigee_net::{NodeIdentity, OsAuthenticator, QuicConnectionManager, node_key_to_hex};
 use perigee_protocol::{
     ControlMessage, HandshakeMessage, MonitorInfo, PixelFormat, TopologyMessage, VideoCodec,
     WireMessage, decode_length_prefixed,
@@ -1277,6 +1278,13 @@ pub const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 type ChannelManagerFactory = Arc<dyn Fn() -> Arc<VirtualChannelManager> + Send + Sync>;
 
+/// Pre-bound TCP listener and host identity/config directory for the embedded pairing service.
+pub(crate) struct EmbeddedPairingBinding {
+    pub(crate) listener: std::net::TcpListener,
+    pub(crate) identity: Arc<NodeIdentity>,
+    pub(crate) config_dir: PathBuf,
+}
+
 /// Elevated Host Daemon Service Background Manager (`systemd`, Windows Service, macOS `launchd`)
 pub struct PerigeeHostDaemon {
     pub host_name: String,
@@ -1299,6 +1307,12 @@ pub struct PerigeeHostDaemon {
     broker_socket: Option<PathBuf>,
     /// Optional factory for constructing per-session [`VirtualChannelManager`] instances.
     channel_manager_factory: std::sync::Mutex<Option<ChannelManagerFactory>>,
+    /// Bound address of the embedded pairing listener, if enabled by `bind_host`.
+    pairing_addr: Option<SocketAddr>,
+    /// Takeable embedded pairing listener & config consumed once by `run_host`.
+    pairing_binding: std::sync::Mutex<Option<EmbeddedPairingBinding>>,
+    /// Optional OS credential verifier used by the embedded pairing service.
+    os_authenticator: std::sync::Mutex<Option<Arc<dyn OsAuthenticator>>>,
 }
 
 impl PerigeeHostDaemon {
@@ -1324,7 +1338,61 @@ impl PerigeeHostDaemon {
             capture_mode: CaptureMode::Auto,
             broker_socket: None,
             channel_manager_factory: std::sync::Mutex::new(None),
+            pairing_addr: None,
+            pairing_binding: std::sync::Mutex::new(None),
+            os_authenticator: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Attaches a pre-bound embedded pairing listener and optional OS authenticator to the daemon.
+    pub(crate) fn with_embedded_pairing(
+        mut self,
+        addr: SocketAddr,
+        binding: EmbeddedPairingBinding,
+        os_auth: Option<Arc<dyn OsAuthenticator>>,
+    ) -> Self {
+        self.pairing_addr = Some(addr);
+        *self
+            .pairing_binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(binding);
+        *self
+            .os_authenticator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = os_auth;
+        self
+    }
+
+    /// Returns the local TCP socket address of the embedded pairing listener, if enabled.
+    pub fn pairing_addr(&self) -> Option<SocketAddr> {
+        self.pairing_addr
+    }
+
+    /// Overrides (or disables, with `None`) the OS credential authenticator used by the
+    /// embedded pairing service before [`crate::run_host`] starts serving.
+    pub fn set_os_authenticator(&self, auth: Option<Arc<dyn OsAuthenticator>>) {
+        let mut slot = self
+            .os_authenticator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = auth;
+    }
+
+    /// Takes the pre-bound embedded pairing listener and current OS authenticator for `run_host`.
+    pub(crate) fn take_pairing_binding(
+        &self,
+    ) -> Option<(EmbeddedPairingBinding, Option<Arc<dyn OsAuthenticator>>)> {
+        let binding = self
+            .pairing_binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        let os_auth = self
+            .os_authenticator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Some((binding, os_auth))
     }
 
     /// Configures a factory used to construct the [`VirtualChannelManager`] for each newly
