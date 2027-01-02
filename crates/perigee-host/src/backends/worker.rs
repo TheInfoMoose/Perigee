@@ -647,6 +647,12 @@ impl FrameCapturer for WorkerCapturer {
                         bail!("capture stopped");
                     }
                 }
+                (_, Ok(WorkerMessage::ResizeResult(_))) => {
+                    if self.is_stopped() {
+                        self.stop_worker();
+                        bail!("capture stopped");
+                    }
+                }
                 (session_id, Ok(WorkerMessage::Frame(frame))) => {
                     break Some((session_id, Ok(frame)));
                 }

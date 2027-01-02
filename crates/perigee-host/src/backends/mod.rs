@@ -226,18 +226,20 @@ pub use windows::{
 pub use windows_worker::{
     DesktopSyncAction, SpawnedWindowsWorker, WINDOWS_NO_CONSOLE_SESSION,
     WINDOWS_SESSION_POLL_INTERVAL, WINDOWS_WORKER_EXIT_TIMEOUT, WINDOWS_WORKER_MAX_CONNECT_RETRIES,
-    WindowsSessionDecision, WindowsWorkerCapturer, WindowsWorkerCommand,
-    WindowsWorkerInputInjector, WindowsWorkerRecoveryAction, WindowsWorkerSpawner,
-    WindowsWorkerStopper, decide_desktop_sync_action, decide_windows_session_action,
-    decide_windows_worker_recovery,
+    WINDOWS_WORKER_RESIZE_MAX_DRAIN_MESSAGES, WindowsSessionDecision, WindowsWorkerCapturer,
+    WindowsWorkerCommand, WindowsWorkerInputInjector, WindowsWorkerRecoveryAction,
+    WindowsWorkerSpawner, WindowsWorkerStopper, decide_desktop_sync_action,
+    decide_windows_session_action, decide_windows_worker_recovery,
 };
 #[cfg(target_os = "windows")]
 pub use windows_worker::{Win32WtsSpawner, query_worker_session_ids, sync_thread_to_input_desktop};
 #[cfg(target_os = "linux")]
 pub use worker::{WorkerCapturer, WorkerCommand, WorkerStopper};
 pub use worker_pipe::{
-    LayoutSink, WORKER_MAX_PIPE_FRAME_BYTES, WorkerMessage, read_worker_frame,
-    read_worker_input_event, read_worker_message, write_worker_frame, write_worker_input_event,
+    LayoutSink, WORKER_MAX_PIPE_FRAME_BYTES, WORKER_MAX_RESIZE_REASON_BYTES, WorkerMessage,
+    WorkerResizeRequest, WorkerResizeResult, WorkerStdinMessage, read_worker_frame,
+    read_worker_input_event, read_worker_message, read_worker_stdin_message, write_worker_frame,
+    write_worker_input_event, write_worker_resize_request, write_worker_resize_result,
 };
 
 #[cfg(test)]

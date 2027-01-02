@@ -19,10 +19,11 @@ use tracing::{debug, info, warn};
 
 use perigee_protocol::{InputEvent, MonitorInfo, PixelFormat};
 
-use super::FrameCapturer;
 use super::worker_pipe::{
-    LayoutSink, WorkerMessage, read_worker_message, write_worker_input_event,
+    LayoutSink, WorkerMessage, WorkerResizeRequest, read_worker_message, write_worker_input_event,
+    write_worker_resize_request,
 };
+use super::{FrameCapturer, ResizeOutcome, validate_and_normalize_resize_request};
 use crate::{CaptureBackendType, CapturedFrame, HostCodec, HostInputInjector};
 
 /// Win32 `WTSGetActiveConsoleSessionId` sentinel indicating no physical console session is attached.
@@ -37,6 +38,10 @@ pub const WINDOWS_WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum consecutive DXGI connect failures tolerated by a Windows `capture-worker` before
 /// exiting so the Session-0 broker can respawn a fresh worker.
 pub const WINDOWS_WORKER_MAX_CONNECT_RETRIES: u32 = 20;
+
+/// Maximum interleaved non-matching stdout messages (`Frame`, `DisplayLayout`, stale `ResizeResult`)
+/// drained by `WindowsWorkerCapturer::apply_resize_request` before returning `ResizeOutcome::Unsupported`.
+pub const WINDOWS_WORKER_RESIZE_MAX_DRAIN_MESSAGES: usize = 128;
 
 /// Action for synchronizing a Windows thread to the active input desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,10 +313,19 @@ struct CapturerState {
     consecutive_poll_failures: u32,
     last_frame: CapturedFrame,
     frame_counter: u64,
+    next_resize_request_id: u64,
     start: Instant,
 }
 
 impl CapturerState {
+    fn allocate_resize_request_id(&mut self) -> u64 {
+        self.next_resize_request_id = self.next_resize_request_id.wrapping_add(1);
+        if self.next_resize_request_id == 0 {
+            self.next_resize_request_id = 1;
+        }
+        self.next_resize_request_id
+    }
+
     fn repeat_last_frame(&mut self) -> CapturedFrame {
         self.frame_counter = self.frame_counter.saturating_add(1);
         let mut frame = self.last_frame.clone();
@@ -375,6 +389,7 @@ impl WindowsWorkerCapturer {
                 consecutive_poll_failures: 0,
                 last_frame: placeholder,
                 frame_counter: 0,
+                next_resize_request_id: 0,
                 start: Instant::now(),
             }),
         }
@@ -408,6 +423,19 @@ impl WindowsWorkerCapturer {
     fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
+    }
+
+    fn update_monitors_and_notify(&self, monitors: Vec<MonitorInfo>) {
+        if !monitors.is_empty() {
+            let active_monitor_id = monitors
+                .get(self.output)
+                .map(|m| m.monitor_id)
+                .unwrap_or((self.output as u32).saturating_add(1));
+            *self.monitors.lock().unwrap_or_else(|e| e.into_inner()) = monitors.clone();
+            if let Some(sink) = &self.layout_sink {
+                sink(monitors, active_monitor_id);
+            }
+        }
     }
 
     fn teardown_worker(&self, state: &mut CapturerState) {
@@ -574,16 +602,13 @@ impl FrameCapturer for WindowsWorkerCapturer {
             let session_id = running.session_id;
             match read_worker_message(&mut running.reader) {
                 Ok(WorkerMessage::DisplayLayout(monitors)) => {
-                    if !monitors.is_empty() {
-                        let active_monitor_id = monitors
-                            .get(self.output)
-                            .map(|m| m.monitor_id)
-                            .unwrap_or((self.output as u32).saturating_add(1));
-                        *self.monitors.lock().unwrap_or_else(|e| e.into_inner()) = monitors.clone();
-                        if let Some(sink) = &self.layout_sink {
-                            sink(monitors, active_monitor_id);
-                        }
+                    self.update_monitors_and_notify(monitors);
+                    if self.stopper.is_stopped() {
+                        self.teardown_worker(&mut state);
+                        bail!("windows capture worker stopped");
                     }
+                }
+                Ok(WorkerMessage::ResizeResult(_)) => {
                     if self.stopper.is_stopped() {
                         self.teardown_worker(&mut state);
                         bail!("windows capture worker stopped");
@@ -630,6 +655,138 @@ impl FrameCapturer for WindowsWorkerCapturer {
                 Ok(state.repeat_last_frame())
             }
         }
+    }
+
+    fn apply_resize_request(
+        &mut self,
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) -> Result<ResizeOutcome> {
+        let (width, height, normalized_scale) =
+            validate_and_normalize_resize_request(width, height, scale_factor)?;
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopper.is_stopped() {
+            self.teardown_worker(&mut state);
+            bail!("windows capture worker stopped");
+        }
+        if state.current.is_none() {
+            return Ok(ResizeOutcome::Unsupported(
+                "no active Windows capture worker".to_string(),
+            ));
+        }
+
+        let request_id = state.allocate_resize_request_id();
+        let request = WorkerResizeRequest {
+            request_id,
+            monitor_id,
+            width,
+            height,
+            scale_factor: normalized_scale,
+        };
+
+        let write_status = {
+            let mut stdin_guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            match stdin_guard.as_mut() {
+                None => None,
+                Some(writer) => match write_worker_resize_request(writer, &request) {
+                    Ok(()) => Some(Ok(())),
+                    Err(err) => {
+                        *stdin_guard = None;
+                        Some(Err(err))
+                    }
+                },
+            }
+        };
+
+        match write_status {
+            None => {
+                return Ok(ResizeOutcome::Unsupported(
+                    "Windows capture worker stdin pipe is unavailable".to_string(),
+                ));
+            }
+            Some(Err(err)) => {
+                warn!(
+                    request_id,
+                    error = %format!("{err:#}"),
+                    "Failed to write resize request to Windows capture worker stdin; tearing down worker"
+                );
+                self.teardown_worker(&mut state);
+                return Ok(ResizeOutcome::Unsupported(format!(
+                    "Windows capture worker stdin write failed: {err:#}"
+                )));
+            }
+            Some(Ok(())) => {}
+        }
+
+        for _ in 0..=WINDOWS_WORKER_RESIZE_MAX_DRAIN_MESSAGES {
+            let (session_id, read_res) = {
+                let Some(running) = state.current.as_mut() else {
+                    return Ok(ResizeOutcome::Unsupported(
+                        "no active Windows capture worker".to_string(),
+                    ));
+                };
+                (running.session_id, read_worker_message(&mut running.reader))
+            };
+
+            match read_res {
+                Ok(WorkerMessage::Frame(mut frame)) => {
+                    state.frame_counter = state.frame_counter.saturating_add(1);
+                    frame.frame_index = state.frame_counter;
+                    state.last_frame = frame;
+                    if self.stopper.is_stopped() {
+                        self.teardown_worker(&mut state);
+                        bail!("windows capture worker stopped");
+                    }
+                }
+                Ok(WorkerMessage::DisplayLayout(monitors)) => {
+                    self.update_monitors_and_notify(monitors);
+                    if self.stopper.is_stopped() {
+                        self.teardown_worker(&mut state);
+                        bail!("windows capture worker stopped");
+                    }
+                }
+                Ok(WorkerMessage::ResizeResult(res)) if res.request_id == request_id => {
+                    if let ResizeOutcome::Applied(ref monitors) = res.outcome {
+                        self.update_monitors_and_notify(monitors.clone());
+                    }
+                    return Ok(res.outcome);
+                }
+                Ok(WorkerMessage::ResizeResult(_stale)) => {
+                    if self.stopper.is_stopped() {
+                        self.teardown_worker(&mut state);
+                        bail!("windows capture worker stopped");
+                    }
+                }
+                Err(err) => {
+                    if self.stopper.is_stopped() {
+                        self.teardown_worker(&mut state);
+                        bail!("windows capture worker stopped");
+                    }
+                    warn!(
+                        session_id,
+                        request_id,
+                        error = %format!("{err:#}"),
+                        "Windows capture worker stdout closed while awaiting resize result; tearing down worker"
+                    );
+                    self.teardown_worker(&mut state);
+                    return Ok(ResizeOutcome::Unsupported(format!(
+                        "Windows capture worker closed before replying to resize request: {err:#}"
+                    )));
+                }
+            }
+        }
+
+        warn!(
+            request_id,
+            max_drain_messages = WINDOWS_WORKER_RESIZE_MAX_DRAIN_MESSAGES,
+            "Windows capture worker did not reply to resize request within drain budget; continuing session"
+        );
+        Ok(ResizeOutcome::Unsupported(format!(
+            "Windows capture worker did not reply within {WINDOWS_WORKER_RESIZE_MAX_DRAIN_MESSAGES} messages"
+        )))
     }
 }
 
@@ -1141,7 +1298,10 @@ mod tests {
         ElementState, KeyModifiers, TopologyMessage, WireMessage, encode_length_prefixed,
     };
 
-    use crate::backends::worker_pipe::{read_worker_input_event, write_worker_frame};
+    use crate::backends::worker_pipe::{
+        WorkerResizeResult, WorkerStdinMessage, read_worker_input_event, read_worker_stdin_message,
+        write_worker_frame, write_worker_resize_result,
+    };
 
     struct PipeInner {
         buf: VecDeque<u8>,
@@ -1715,5 +1875,252 @@ mod tests {
             *spawned_sessions.lock().unwrap_or_else(|e| e.into_inner()),
             vec![1, 2]
         );
+    }
+
+    #[test]
+    fn test_windows_worker_apply_resize_request_forwards_drains_and_handles_failures() {
+        struct ResizeFakeSpawner {
+            active_session: Arc<AtomicU32>,
+            terminated_sessions: Arc<Mutex<Vec<u32>>>,
+            received_requests: Arc<Mutex<Vec<WorkerResizeRequest>>>,
+            worker_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+        }
+
+        impl WindowsWorkerSpawner for ResizeFakeSpawner {
+            fn active_console_session_id(&mut self) -> Result<u32> {
+                Ok(self.active_session.load(Ordering::Acquire))
+            }
+
+            fn spawn_worker(
+                &mut self,
+                session_id: u32,
+                _command: &WindowsWorkerCommand,
+                _output: usize,
+                _codec: HostCodec,
+            ) -> Result<SpawnedWindowsWorker> {
+                let (mut stdin_reader, stdin_writer) = in_memory_pipe();
+                let (stdout_reader, mut stdout_writer) = in_memory_pipe();
+
+                let initial_frame = CapturedFrame {
+                    frame_index: 1,
+                    timestamp_us: 1_000,
+                    display_id: 1,
+                    width: 4,
+                    height: 2,
+                    stride: 16,
+                    pixel_format: PixelFormat::Bgra8,
+                    data: vec![11u8; 32],
+                    is_dmabuf_or_metal_handle: false,
+                };
+                write_worker_frame(&mut stdout_writer, &initial_frame)
+                    .expect("write initial frame");
+
+                let received_requests = self.received_requests.clone();
+                let handle = std::thread::spawn(move || {
+                    while let Ok(Some(msg)) = read_worker_stdin_message(&mut stdin_reader) {
+                        let WorkerStdinMessage::ResizeRequest(req) = msg else {
+                            continue;
+                        };
+                        received_requests
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(req);
+
+                        match req.width {
+                            2560 => {
+                                // Emit interleaved PRF1 frame + stale ResizeResult + matching Applied.
+                                let interleaved = CapturedFrame {
+                                    frame_index: 2,
+                                    timestamp_us: 2_000,
+                                    display_id: 1,
+                                    width: 4,
+                                    height: 2,
+                                    stride: 16,
+                                    pixel_format: PixelFormat::Bgra8,
+                                    data: vec![22u8; 32],
+                                    is_dmabuf_or_metal_handle: false,
+                                };
+                                write_worker_frame(&mut stdout_writer, &interleaved)
+                                    .expect("write interleaved frame");
+                                write_worker_resize_result(
+                                    &mut stdout_writer,
+                                    &WorkerResizeResult {
+                                        request_id: req.request_id.wrapping_add(999),
+                                        outcome: ResizeOutcome::Unsupported(
+                                            "stale reply".to_string(),
+                                        ),
+                                    },
+                                )
+                                .expect("write stale resize result");
+                                let resized_monitors = vec![MonitorInfo {
+                                    monitor_id: req.monitor_id,
+                                    name: "DISPLAY1".to_string(),
+                                    x: 0,
+                                    y: 0,
+                                    width: req.width,
+                                    height: req.height,
+                                    scale_factor: req.scale_factor,
+                                    refresh_rate_hz: 120,
+                                    is_primary: true,
+                                }];
+                                write_worker_resize_result(
+                                    &mut stdout_writer,
+                                    &WorkerResizeResult {
+                                        request_id: req.request_id,
+                                        outcome: ResizeOutcome::Applied(resized_monitors),
+                                    },
+                                )
+                                .expect("write applied resize result");
+                            }
+                            1600 => {
+                                write_worker_resize_result(
+                                    &mut stdout_writer,
+                                    &WorkerResizeResult {
+                                        request_id: req.request_id,
+                                        outcome: ResizeOutcome::Unsupported(
+                                            "mode 1600x900 unsupported".to_string(),
+                                        ),
+                                    },
+                                )
+                                .expect("write unsupported resize result");
+                            }
+                            1280 => {
+                                // Close stdout before replying to simulate worker exit/crash.
+                                drop(stdout_writer);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                self.worker_threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(handle);
+
+                let terminated_sessions = self.terminated_sessions.clone();
+                let terminator = Box::new(move |_timeout: Duration| {
+                    terminated_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(session_id);
+                });
+
+                Ok(SpawnedWindowsWorker {
+                    session_id,
+                    stdin: Box::new(stdin_writer),
+                    stdout: Box::new(stdout_reader),
+                    terminator,
+                })
+            }
+        }
+
+        let active_session = Arc::new(AtomicU32::new(1));
+        let terminated_sessions = Arc::new(Mutex::new(Vec::new()));
+        let received_requests = Arc::new(Mutex::new(Vec::new()));
+        let worker_threads = Arc::new(Mutex::new(Vec::new()));
+        type LayoutLog = Arc<Mutex<Vec<(Vec<MonitorInfo>, u32)>>>;
+        let observed_layouts: LayoutLog = Arc::new(Mutex::new(Vec::new()));
+
+        let spawner = ResizeFakeSpawner {
+            active_session: active_session.clone(),
+            terminated_sessions: terminated_sessions.clone(),
+            received_requests: received_requests.clone(),
+            worker_threads: worker_threads.clone(),
+        };
+        let command = WindowsWorkerCommand {
+            program: PathBuf::from(r"C:\Program Files\Perigee\perigee-host.exe"),
+            prefix_args: Vec::new(),
+        };
+        let layout_sink_log = observed_layouts.clone();
+        let mut capturer = WindowsWorkerCapturer::new_with_spawner(command, 0, Box::new(spawner))
+            .with_codec(HostCodec::H264)
+            .with_layout_sink(Arc::new(move |monitors, active_id| {
+                layout_sink_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((monitors, active_id));
+            }))
+            .with_poll_interval(Duration::ZERO);
+        let stopper = capturer.stopper();
+
+        // (a) Invalid dimensions return Err.
+        assert!(capturer.apply_resize_request(1, 100, 100, 1.0).is_err());
+
+        // (b) Idle broker with no active worker returns Ok(ResizeOutcome::Unsupported(_)).
+        match capturer.apply_resize_request(1, 2560, 1440, 1.5).unwrap() {
+            ResizeOutcome::Unsupported(reason) => assert!(!reason.is_empty()),
+            other => panic!("expected Unsupported when idle, got {other:?}"),
+        }
+
+        // Spawn the active worker by capturing its initial frame.
+        let initial = capturer.capture_next_frame().unwrap();
+        assert_eq!(initial.data, vec![11u8; 32]);
+
+        // (c) Active worker receives PRQ1, emits interleaved PRF1 + stale ResizeResult + matching Applied.
+        let expected_monitors = vec![MonitorInfo {
+            monitor_id: 1,
+            name: "DISPLAY1".to_string(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.5,
+            refresh_rate_hz: 120,
+            is_primary: true,
+        }];
+        let outcome = capturer.apply_resize_request(1, 2560, 1440, 1.5).unwrap();
+        assert_eq!(outcome, ResizeOutcome::Applied(expected_monitors.clone()));
+        assert_eq!(capturer.enumerate_monitors().unwrap(), expected_monitors);
+        {
+            let layouts = observed_layouts.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(layouts.len(), 1);
+            assert_eq!(layouts[0], (expected_monitors, 1));
+        }
+
+        // (d) Worker returning Unsupported propagates Ok(ResizeOutcome::Unsupported(reason)) without teardown.
+        let unsupported = capturer.apply_resize_request(1, 1600, 900, 1.0).unwrap();
+        assert_eq!(
+            unsupported,
+            ResizeOutcome::Unsupported("mode 1600x900 unsupported".to_string())
+        );
+        assert!(
+            terminated_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        // (e) Worker closing stdout before replying tears down the worker and returns Ok(Unsupported).
+        match capturer.apply_resize_request(1, 1280, 720, 1.0).unwrap() {
+            ResizeOutcome::Unsupported(reason) => assert!(!reason.is_empty()),
+            other => panic!("expected Unsupported on worker EOF, got {other:?}"),
+        }
+        assert_eq!(
+            *terminated_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            vec![1]
+        );
+        {
+            let reqs = received_requests.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(reqs.len(), 3);
+            assert_eq!(reqs[0].request_id, 1);
+            assert_eq!(reqs[1].request_id, 2);
+            assert_eq!(reqs[2].request_id, 3);
+        }
+
+        // (f) Stopped broker returns Err.
+        stopper.stop();
+        assert!(capturer.apply_resize_request(1, 1920, 1080, 1.0).is_err());
+
+        drop(capturer);
+        for handle in worker_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            handle.join().expect("join resize fake worker thread");
+        }
     }
 }
