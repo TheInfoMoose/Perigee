@@ -396,3 +396,10 @@ title = "Add cross-platform WorkerResizeQueue + handle_worker_resize_request hel
 status = "closed"
 severity = "medium"
 created_at = "2027-01-02T02:49:46Z"
+
+[[items.tasks]]
+id = "TASK-0281"
+title = "Switch host_config_dir to unified default_host_config_dir, embed HostPairingService into PerigeeHostDaemon/bind_host/run_host, add perigee-host identity --sas, and upgrade perigee-host pair to 6-digit PAKE with pairing_ticket.json handoff"
+status = "open"
+severity = "medium"
+created_at = "2027-01-02T05:03:41Z"

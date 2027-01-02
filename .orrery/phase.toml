@@ -1,23 +1,39 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "21b"
+phase = "22"
 
 [[queue]]
-step = "21BA"
-item = "TASK-0271"
+step = "22A"
+item = "TASK-0276"
 
 [[queue]]
-step = "21BB"
-item = "TASK-0272"
+step = "22B"
+item = "TASK-0277"
 
 [[queue]]
-step = "21BC"
-item = "TASK-0273"
+step = "22C"
+item = "TASK-0278"
 
 [[queue]]
-step = "21BD"
-item = "TASK-0274"
+step = "22D"
+item = "TASK-0279"
 
 [[queue]]
-user = "21BE"
-title = "Final operator sign-off AFTER agent completes GitHub Actions CI/release + clean Windows 11 KVM VM (perigee-win11-vm, zero VC++ Redistributable) verification of BUG-0143, MSI LocalSystem --media follow-seat --scaling native (BUG-0144), and Linux vah264dec (BUG-0145): confirm physical hardware checks (BUG-0076, BUG-0113, BUG-0114, BUG-0118, BUG-0121, BUG-0129, BUG-0130, BUG-0134, BUG-0135, BUG-0137, FEAT-0005, FEAT-0006, FEAT-0008, FEAT-0010) per USER_STEPS.md"
+step = "22E"
+item = "TASK-0280"
+
+[[queue]]
+step = "22F"
+item = "TASK-0281"
+
+[[queue]]
+step = "22G"
+item = "TASK-0282"
+
+[[queue]]
+step = "22H"
+item = "TASK-0283"
+
+[[queue]]
+user = "22I"
+title = "Live cross-platform zero-hex pairing smoke test (Windows host ↔ Linux client via 6-digit PAKE & OS-login enrollment from perigee-tui, confirming zero hex keys typed and immediate mTLS QUIC connection) + carried-over [USER] 21BE CI/clean Win11 KVM VM/hardware checks (BUG-0143, BUG-0144, BUG-0076, BUG-0113, BUG-0114, BUG-0118, BUG-0121, BUG-0129, BUG-0130, BUG-0134, BUG-0135, BUG-0137, FEAT-0005, FEAT-0006, FEAT-0008, FEAT-0010) per USER_STEPS.md"

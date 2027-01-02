@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0283"
+type = "task"
+title = "Redesign perigee-tui PairForm (6-Digit Code vs OS Login), add 2-step SasConfirm modal, auto-pin known_hosts + upsert ConnectionProfile, and close BUG-0121 dynamic [ERR] wrapping across 60x18/84x18/120x36 (BUG-0121, FEAT-0005)"
+status = "open"
+severity = "medium"
+scope_ref = "inbox"
+created_at = "2027-01-02T05:03:41Z"
+updated_at = "2027-01-02T05:03:41Z"
+source_ref = "STEP 22H"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []

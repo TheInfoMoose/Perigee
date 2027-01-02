@@ -1,0 +1,20 @@
+schema_version = 2
+
+[item]
+id = "TASK-0277"
+type = "task"
+title = "Promote already-locked curve25519-dalek/subtle + workspace serde/serde_json/zeroize/crossterm into crate manifests (offline Cargo.lock sync) and implement RFC 9382 SPAKE2-Ed25519 + Host SAS (pake.rs) in perigee-link (Carbon escalation candidate)"
+status = "open"
+severity = "medium"
+scope_ref = "inbox"
+created_at = "2027-01-02T05:03:41Z"
+updated_at = "2027-01-02T05:03:41Z"
+source_ref = "STEP 22B"
+
+[effort]
+logged_time_minutes = 0
+iteration_count = 1
+
+[history]
+recurrence_count = 0
+previous_fixes = []
