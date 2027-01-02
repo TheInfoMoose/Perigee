@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0280"
 type = "task"
 title = 'Implement perigee-host OS auth (Win32LogonAuthenticator via LogonUserW, Linux dlopen("libpam.so.0") PamAuthenticator, LinuxBrokerOsAuthenticator) and CaptureBroker AUTH RPC with CAP_DAC_READ_SEARCH (Carbon escalation candidate)'
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2027-01-02T05:03:41Z"
-updated_at = "2027-01-02T05:03:41Z"
+updated_at = "2027-01-02T05:30:42Z"
 source_ref = "STEP 22E"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 5
 iteration_count = 1
+last_timer_session = "TASK-0280@2027-01-02T05:25:02Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2027-01-02"
+commit = "c9a8533"
+summary = "STEP 22E: Implement Windows `LogonUserW` / Linux PAM OS authenticators and `CaptureBroker` `AUTH` RPC (phased check PASS)"
