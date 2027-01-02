@@ -25,6 +25,7 @@ tech_stack = [
 files = [
     "crates/perigee-host/Cargo.toml",
     "crates/perigee-host/src/audio.rs",
+    "crates/perigee-host/src/auth.rs",
     "crates/perigee-host/src/backends/broker.rs",
     "crates/perigee-host/src/backends/evdev.rs",
     "crates/perigee-host/src/backends/macos.rs",

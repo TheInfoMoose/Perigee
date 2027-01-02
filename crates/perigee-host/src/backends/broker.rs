@@ -16,9 +16,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use perigee_net::OsAuthenticator;
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 use crate::HostCodec;
+use crate::auth::{
+    MAX_AUTH_PASSWORD_BYTES, MAX_AUTH_USERNAME_BYTES, PamAuthenticator, validate_os_credentials,
+};
 use crate::backends::wayland_dmabuf::{CaptureMode, parse_capture_mode};
 use crate::backends::worker::{WorkerCommand, wait_for_worker_exit};
 use crate::seat::{ActiveSession, LoginctlRunner, SystemLoginctl, query_active_session};
@@ -29,11 +34,17 @@ pub const DEFAULT_BROKER_SOCKET_PATH: &str = "/run/perigee/capture-broker.sock";
 /// Maximum number of concurrent capture workers managed by a single `CaptureBroker`.
 pub const MAX_BROKER_CONCURRENT_WORKERS: usize = 4;
 
+/// Maximum number of concurrent `AUTH` RPC requests handled by a single `CaptureBroker`.
+pub const MAX_BROKER_CONCURRENT_AUTH: usize = 4;
+
 /// Maximum length of a single line-protocol request accepted by `CaptureBroker`.
 const MAX_REQUEST_LINE_BYTES: usize = 256;
 
-/// Read timeout enforced while waiting for a client's initial `SPAWN` request line.
+/// Read timeout enforced while waiting for a client's initial request line and `AUTH` payload.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Read timeout enforced by `request_broker_auth` while waiting for PAM verification.
+const AUTH_REPLY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum reply byte length accepted by `request_broker_worker`.
 const MAX_REPLY_BYTES: usize = 512;
@@ -397,6 +408,87 @@ pub fn request_broker_worker(
     bail!("malformed capture-broker reply: {reply:?}");
 }
 
+fn parse_auth_header(line: &str) -> Result<(usize, usize)> {
+    let trimmed = line.trim();
+    let mut parts = trimmed.split_whitespace();
+    let verb = parts.next().context("empty broker request")?;
+    if verb != "AUTH" {
+        bail!("unsupported broker request verb '{verb}'");
+    }
+    let user_len_str = parts
+        .next()
+        .context("broker AUTH request missing username length")?;
+    let pass_len_str = parts
+        .next()
+        .context("broker AUTH request missing password length")?;
+    if parts.next().is_some() {
+        bail!("broker AUTH request has unexpected trailing tokens");
+    }
+    let user_len = user_len_str
+        .parse::<usize>()
+        .with_context(|| format!("invalid broker AUTH username length '{user_len_str}'"))?;
+    let pass_len = pass_len_str
+        .parse::<usize>()
+        .with_context(|| format!("invalid broker AUTH password length '{pass_len_str}'"))?;
+    if user_len == 0 || user_len > MAX_AUTH_USERNAME_BYTES {
+        bail!(
+            "broker AUTH username length {user_len} out of bounds (1..={MAX_AUTH_USERNAME_BYTES})"
+        );
+    }
+    if pass_len == 0 || pass_len > MAX_AUTH_PASSWORD_BYTES {
+        bail!(
+            "broker AUTH password length {pass_len} out of bounds (1..={MAX_AUTH_PASSWORD_BYTES})"
+        );
+    }
+    Ok((user_len, pass_len))
+}
+
+/// Connects to `capture-broker` at `socket_path` and requests OS-credential verification via the
+/// bounded `AUTH <username_len> <password_len>\n` RPC.
+///
+/// Returns `Ok(true)` when the broker replies `"OK\n"`, `Ok(false)` when it replies `"DENIED\n"`,
+/// and `Err` on transport, framing, or broker-side errors. Never logs password bytes.
+pub fn request_broker_auth(socket_path: &Path, username: &str, password: &str) -> Result<bool> {
+    validate_os_credentials(username, password)?;
+    let mut stream = UnixStream::connect(socket_path).with_context(|| {
+        format!(
+            "failed to connect to capture-broker at {}",
+            socket_path.display()
+        )
+    })?;
+    let _ = stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(AUTH_REPLY_READ_TIMEOUT));
+
+    let header = format!("AUTH {} {}\n", username.len(), password.len());
+    stream
+        .write_all(header.as_bytes())
+        .context("failed to write AUTH header to capture-broker")?;
+    stream
+        .write_all(username.as_bytes())
+        .context("failed to write AUTH username to capture-broker")?;
+    stream
+        .write_all(password.as_bytes())
+        .context("failed to write AUTH password to capture-broker")?;
+    stream
+        .flush()
+        .context("failed to flush AUTH request to capture-broker")?;
+
+    let (reply_bytes, _fds) = recv_response_with_fds(&stream, MAX_REPLY_BYTES, 0)?;
+    let reply =
+        String::from_utf8(reply_bytes).context("capture-broker returned non-UTF-8 auth reply")?;
+    if reply == "OK\n" {
+        return Ok(true);
+    }
+    if reply == "DENIED\n" {
+        return Ok(false);
+    }
+    if let Some(rest) = reply.strip_prefix("ERR ") {
+        let reason = rest.trim_end_matches('\n');
+        bail!("capture-broker auth error: {reason}");
+    }
+    bail!("malformed capture-broker auth reply: {reply:?}");
+}
+
 struct ActiveWorkerGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -465,12 +557,15 @@ fn send_error_reply(stream: &UnixStream, message: &str) {
 }
 
 /// Privileged, network-isolated Linux capture broker that spawns `capture-worker` for the active
-/// non-root `seat0` session and transfers its stdio pipes over a Unix domain socket.
+/// non-root `seat0` session and transfers its stdio pipes over a Unix domain socket, and handles
+/// bounded OS-credential `AUTH` RPCs via PAM.
 pub struct CaptureBroker {
     command: WorkerCommand,
     seat: String,
     loginctl: Arc<dyn LoginctlRunner + Send + Sync>,
     active_workers: Arc<AtomicUsize>,
+    active_auth_requests: Arc<AtomicUsize>,
+    os_authenticator: Arc<dyn OsAuthenticator>,
 }
 
 impl CaptureBroker {
@@ -490,12 +585,76 @@ impl CaptureBroker {
             seat: seat.into(),
             loginctl,
             active_workers: Arc::new(AtomicUsize::new(0)),
+            active_auth_requests: Arc::new(AtomicUsize::new(0)),
+            os_authenticator: Arc::new(PamAuthenticator),
         }
     }
 
-    /// Handles a single client connection: validates the `SPAWN` request and active non-root
-    /// session, spawns `capture-worker`, transfers its `stdin`/`stdout` FDs via `SCM_RIGHTS`,
-    /// waits for the client to disconnect, and reaps/kills the child before releasing the slot.
+    /// Overrides the [`OsAuthenticator`] used by `AUTH` RPCs (defaults to [`PamAuthenticator`]).
+    pub fn with_os_authenticator(mut self, os_authenticator: Arc<dyn OsAuthenticator>) -> Self {
+        self.os_authenticator = os_authenticator;
+        self
+    }
+
+    fn handle_auth_connection(&self, mut stream: UnixStream, header_line: &str) {
+        let (user_len, pass_len) = match parse_auth_header(header_line) {
+            Ok(lens) => lens,
+            Err(err) => {
+                send_error_reply(&stream, &format!("{err:#}"));
+                return;
+            }
+        };
+
+        let Some(_auth_guard) =
+            ActiveWorkerGuard::try_acquire(&self.active_auth_requests, MAX_BROKER_CONCURRENT_AUTH)
+        else {
+            send_error_reply(&stream, "too many concurrent auth requests");
+            return;
+        };
+
+        let mut username_buf = Zeroizing::new(vec![0u8; user_len]);
+        let mut password_buf = Zeroizing::new(vec![0u8; pass_len]);
+
+        if let Err(err) = stream.read_exact(username_buf.as_mut_slice()) {
+            send_error_reply(&stream, &format!("failed to read auth username: {err}"));
+            return;
+        }
+        if let Err(err) = stream.read_exact(password_buf.as_mut_slice()) {
+            send_error_reply(&stream, &format!("failed to read auth password: {err}"));
+            return;
+        }
+
+        let Ok(username) = std::str::from_utf8(username_buf.as_slice()) else {
+            send_error_reply(&stream, "invalid UTF-8 in auth username");
+            return;
+        };
+        let Ok(password) = std::str::from_utf8(password_buf.as_slice()) else {
+            send_error_reply(&stream, "invalid UTF-8 in auth password");
+            return;
+        };
+
+        if username == "root" || validate_os_credentials(username, password).is_err() {
+            let _ = send_response_with_fds(&stream, b"DENIED\n", &[]);
+            return;
+        }
+
+        match self.os_authenticator.verify(username, password) {
+            Ok(true) => {
+                let _ = send_response_with_fds(&stream, b"OK\n", &[]);
+            }
+            Ok(false) => {
+                let _ = send_response_with_fds(&stream, b"DENIED\n", &[]);
+            }
+            Err(err) => {
+                send_error_reply(&stream, &format!("authentication error: {err:#}"));
+            }
+        }
+    }
+
+    /// Handles a single client connection: dispatches bounded `AUTH` RPCs without consuming
+    /// capture-worker slots, or validates `SPAWN` requests and active non-root sessions, spawns
+    /// `capture-worker`, transfers its `stdin`/`stdout` FDs via `SCM_RIGHTS`, waits for the client
+    /// to disconnect, and reaps/kills the child before releasing the slot.
     pub fn handle_connection(&self, mut stream: UnixStream) {
         let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
         let line = match read_bounded_line(&mut stream, MAX_REQUEST_LINE_BYTES) {
@@ -505,6 +664,10 @@ impl CaptureBroker {
                 return;
             }
         };
+        if line.split_whitespace().next() == Some("AUTH") {
+            self.handle_auth_connection(stream, &line);
+            return;
+        }
         let req = match parse_spawn_request(&line) {
             Ok(req) => req,
             Err(err) => {
@@ -1224,5 +1387,115 @@ mod tests {
         assert_eq!(formatted, "SPAWN 0 auto h264\n");
         assert_eq!(parse_spawn_request(&formatted).unwrap(), req);
         assert!(parse_spawn_request("SPAWN 0 auto raw").is_err());
+    }
+
+    #[test]
+    fn test_broker_auth_rpc_succeeds_denies_and_does_not_consume_worker_slots() {
+        struct MockOsAuthenticator;
+
+        impl OsAuthenticator for MockOsAuthenticator {
+            fn verify(&self, username: &str, password: &str) -> Result<bool> {
+                Ok((username == "testuser" || username == "root")
+                    && password == "correct-test-pass")
+            }
+        }
+
+        // SAFETY: geteuid and getegid only read the calling process's credentials; they cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        assert!(
+            uid != 0 && gid != 0,
+            "test_broker_auth_rpc_succeeds_denies_and_does_not_consume_worker_slots requires non-root uid/gid"
+        );
+
+        let socket_path = temp_socket_path("auth-rpc");
+        let listener = CaptureBroker::bind_broker_listener(&socket_path).unwrap();
+        let broker = Arc::new(
+            CaptureBroker::with_loginctl(
+                fake_worker_command("printf 'ready\\n'; cat >/dev/null"),
+                "seat0",
+                Arc::new(CannedLoginctl {
+                    session_id: Some("c11".to_string()),
+                    uid,
+                    gid,
+                    runtime_dir: std::env::temp_dir(),
+                }),
+            )
+            .with_os_authenticator(Arc::new(MockOsAuthenticator)),
+        );
+
+        // Expect: MAX_BROKER_CONCURRENT_WORKERS spawns + 1 saturated spawn + 5 auth requests.
+        let total_conns = MAX_BROKER_CONCURRENT_WORKERS + 1 + 5;
+        let accept_broker = Arc::clone(&broker);
+        let accept_thread = std::thread::spawn(move || {
+            let mut handlers = Vec::with_capacity(total_conns);
+            for _ in 0..total_conns {
+                let (stream, _) = listener.accept().unwrap();
+                let handler_broker = Arc::clone(&accept_broker);
+                handlers.push(std::thread::spawn(move || {
+                    handler_broker.handle_connection(stream);
+                }));
+            }
+            handlers
+        });
+
+        // Saturate all capture-worker slots first.
+        let mut active_workers = Vec::with_capacity(MAX_BROKER_CONCURRENT_WORKERS);
+        for _ in 0..MAX_BROKER_CONCURRENT_WORKERS {
+            let worker = request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Av1)
+                .unwrap()
+                .expect("expected active session worker");
+            let mut reader = BufReader::new(&worker.stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "ready\n");
+            drop(reader);
+            active_workers.push(worker);
+        }
+
+        // Confirm capture-worker slots are indeed saturated.
+        let err =
+            request_broker_worker(&socket_path, 0, CaptureMode::Auto, HostCodec::Av1).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("too many active workers"),
+            "expected worker slot saturation error, got: {err:#}"
+        );
+
+        // AUTH must still succeed while worker slots are saturated.
+        assert!(
+            request_broker_auth(&socket_path, "testuser", "correct-test-pass").unwrap(),
+            "valid credentials must succeed even when worker slots are saturated"
+        );
+        assert!(
+            !request_broker_auth(&socket_path, "testuser", "wrong-pass").unwrap(),
+            "wrong password must return Ok(false)"
+        );
+        assert!(
+            !request_broker_auth(&socket_path, "root", "correct-test-pass").unwrap(),
+            "root must always be denied by capture-broker"
+        );
+
+        // Oversized username length and password length headers must be rejected with ERR.
+        for bad_header in [
+            format!("AUTH {} 8\n", MAX_AUTH_USERNAME_BYTES + 1),
+            format!("AUTH 8 {}\n", MAX_AUTH_PASSWORD_BYTES + 1),
+        ] {
+            let mut raw = UnixStream::connect(&socket_path).unwrap();
+            raw.write_all(bad_header.as_bytes()).unwrap();
+            raw.flush().unwrap();
+            let (reply_bytes, fds) = recv_response_with_fds(&raw, MAX_REPLY_BYTES, 0).unwrap();
+            assert!(fds.is_empty());
+            let reply = String::from_utf8(reply_bytes).unwrap();
+            assert!(
+                reply.starts_with("ERR "),
+                "expected ERR reply for oversized header {bad_header:?}, got: {reply:?}"
+            );
+        }
+
+        drop(active_workers);
+        let handlers = accept_thread.join().unwrap();
+        for handle in handlers {
+            handle.join().unwrap();
+        }
+        let _ = std::fs::remove_file(&socket_path);
     }
 }

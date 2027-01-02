@@ -24,6 +24,16 @@ pub use audio::{
     OPUS_SAMPLE_RATE_HZ,
 };
 
+pub mod auth;
+#[cfg(target_os = "windows")]
+pub use auth::Win32LogonAuthenticator;
+#[cfg(target_os = "linux")]
+pub use auth::{LinuxBrokerOsAuthenticator, PamAuthenticator};
+pub use auth::{
+    MAX_AUTH_PASSWORD_BYTES, MAX_AUTH_USERNAME_BYTES, default_os_authenticator,
+    split_windows_domain_user, validate_os_credentials,
+};
+
 pub mod backends;
 #[cfg(target_os = "linux")]
 pub use backends::WaylandShmCapturer;
