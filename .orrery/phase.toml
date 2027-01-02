@@ -1,15 +1,23 @@
 # Written by phased-step.sh new-phase from the plan's Up Next table.
 # Regenerated every phase; edits here are lost.
-phase = "21"
+phase = "21b"
 
 [[queue]]
-step = "21A"
-item = "TASK-0267"
+step = "21BA"
+item = "TASK-0271"
 
 [[queue]]
-step = "21B"
-item = "TASK-0268"
+step = "21BB"
+item = "TASK-0272"
 
 [[queue]]
-user = "21C"
-title = "Verify live Windows MF H.264 -> Linux vah264dec sustained streaming + dynamic resize (2560x1440 -> 1280x720, zero 2 s timeout stalls) plus carried-over [USER] 20BE live items (BUG-0076, BUG-0113, BUG-0114, BUG-0118, BUG-0121, BUG-0129, BUG-0130, BUG-0134, BUG-0135, BUG-0137, FEAT-0005, FEAT-0006, FEAT-0008, FEAT-0010) on pre-built CI/Dev-PC artifacts per USER_STEPS.md"
+step = "21BC"
+item = "TASK-0273"
+
+[[queue]]
+step = "21BD"
+item = "TASK-0274"
+
+[[queue]]
+user = "21BE"
+title = "Final operator sign-off AFTER agent completes GitHub Actions CI/release + clean Windows 11 KVM VM (perigee-win11-vm, zero VC++ Redistributable) verification of BUG-0143, MSI LocalSystem --media follow-seat --scaling native (BUG-0144), and Linux vah264dec (BUG-0145): confirm physical hardware checks (BUG-0076, BUG-0113, BUG-0114, BUG-0118, BUG-0121, BUG-0129, BUG-0130, BUG-0134, BUG-0135, BUG-0137, FEAT-0005, FEAT-0006, FEAT-0008, FEAT-0010) per USER_STEPS.md"

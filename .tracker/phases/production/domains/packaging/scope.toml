@@ -113,3 +113,10 @@ title = "Retire legacy rFerram v0.0.3-rc1 GitHub Release/tag and cut Perigee v0.
 status = "pending"
 severity = "medium"
 created_at = "2026-12-28T12:06:53Z"
+
+[[items.tasks]]
+id = "TASK-0271"
+title = "Statically link MSVC CRT (-C target-feature=+crt-static) for x86_64 and aarch64 Windows release builds in release.yml and enforce pure-PowerShell PE32+ import verification (Assert-StaticCrtImports) in package-windows.ps1 (BUG-0143)"
+status = "open"
+severity = "medium"
+created_at = "2027-01-02T02:49:46Z"
