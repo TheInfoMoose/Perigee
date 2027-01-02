@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0282"
 type = "task"
 title = "Redesign perigee pair CLI (--code/--os-login + SAS confirmation + masked password + auto-pin + --save-profile) and add E2E 6-digit PAKE & SAS-confirmed OS-login loopback tests (FEAT-0005)"
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "perigee_cli"
 created_at = "2027-01-02T05:03:41Z"
-updated_at = "2027-01-02T05:03:41Z"
+updated_at = "2027-01-02T05:40:00Z"
 source_ref = "STEP 22G"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0282@2027-01-02T05:35:46Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2027-01-02"
+commit = "29992ee"
+summary = "STEP 22G: Redesign `perigee pair` CLI for zero-hex PAKE & SAS-confirmed OS-login and add E2E loopback tests (phased check PASS)"
