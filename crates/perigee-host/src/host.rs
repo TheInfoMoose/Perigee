@@ -1,6 +1,8 @@
 //! Host accept loop and graceful shutdown.
 
-use crate::backends::{CaptureMode, parse_capture_mode};
+use crate::backends::{
+    CaptureMode, ResizeOutcome, WorkerResizeRequest, WorkerResizeResult, parse_capture_mode,
+};
 use crate::{CapturedFrame, HostCodec, MediaMode, PerigeeHostDaemon};
 use anyhow::{Context, Result, anyhow, bail};
 use perigee_net::{
@@ -868,6 +870,113 @@ pub fn encode_captured_frame_ppm(frame: &CapturedFrame) -> Result<Vec<u8>> {
     )
 }
 
+#[derive(Default)]
+struct WorkerResizeQueueState {
+    pending: Option<WorkerResizeRequest>,
+    stopped: bool,
+}
+
+/// Thread-safe latest-wins resize request slot with Condvar wakeup and stop notification,
+/// decoupling the worker stdin reader thread from the main DXGI capture + stdout thread.
+#[derive(Clone, Default)]
+pub struct WorkerResizeQueue {
+    inner: Arc<(std::sync::Mutex<WorkerResizeQueueState>, std::sync::Condvar)>,
+}
+
+impl WorkerResizeQueue {
+    /// Creates an empty [`WorkerResizeQueue`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces any unconsumed resize request with `req`, returning the superseded request (if
+    /// any) and waking all threads waiting in [`Self::wait_timeout`].
+    pub fn push_latest(&self, req: WorkerResizeRequest) -> Option<WorkerResizeRequest> {
+        let mut state = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let superseded = state.pending.replace(req);
+        self.inner.1.notify_all();
+        superseded
+    }
+
+    /// Takes the currently queued resize request, if any, without blocking.
+    pub fn take(&self) -> Option<WorkerResizeRequest> {
+        let mut state = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending.take()
+    }
+
+    /// Waits until a resize request is queued, [`Self::notify_stop`] is called, or `timeout`
+    /// elapses, returning any queued request.
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<WorkerResizeRequest> {
+        let start = std::time::Instant::now();
+        let mut state = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(req) = state.pending.take() {
+                return Some(req);
+            }
+            if state.stopped {
+                return None;
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return state.pending.take();
+            }
+            let (guard, wait_res) = self
+                .inner
+                .1
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = guard;
+            if wait_res.timed_out() {
+                return state.pending.take();
+            }
+        }
+    }
+
+    /// Marks the queue stopped and wakes all threads waiting in [`Self::wait_timeout`].
+    pub fn notify_stop(&self) {
+        let mut state = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stopped = true;
+        self.inner.1.notify_all();
+    }
+}
+
+/// Dispatches a single [`WorkerResizeRequest`] against `capturer`, mapping any backend error to
+/// [`ResizeOutcome::Unsupported`] so invalid or failing resizes never terminate `capture-worker`.
+pub fn handle_worker_resize_request(
+    capturer: &mut impl crate::backends::FrameCapturer,
+    request: &WorkerResizeRequest,
+) -> WorkerResizeResult {
+    let outcome = match capturer.apply_resize_request(
+        request.monitor_id,
+        request.width,
+        request.height,
+        request.scale_factor,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => ResizeOutcome::Unsupported(format!("{err:#}")),
+    };
+    WorkerResizeResult {
+        request_id: request.request_id,
+        outcome,
+    }
+}
+
 /// Runs a one-shot local tool and returns the line to print.
 pub fn run_host_tool(tool: &HostTool) -> Result<String> {
     #[cfg(target_os = "linux")]
@@ -1056,22 +1165,24 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
             }
             HostTool::CaptureWorker { output, codec, .. } => {
                 use crate::HostInputInjector;
-                use crate::backends::FrameCapturer;
+                use crate::backends::{FrameCapturer, WorkerStdinMessage};
                 use std::io::Write;
                 use std::sync::atomic::{AtomicBool, Ordering};
 
                 let stop_flag = Arc::new(AtomicBool::new(false));
+                let resize_queue = WorkerResizeQueue::new();
                 let injector = Arc::new(crate::backends::WindowsSendInputInjector::new_live(
                     1920, 1080,
                 ));
 
                 let input_stop = Arc::clone(&stop_flag);
                 let input_injector = Arc::clone(&injector);
+                let input_resize_queue = resize_queue.clone();
                 let _input_thread = std::thread::spawn(move || {
                     let mut stdin = std::io::stdin().lock();
                     loop {
-                        match crate::backends::worker_pipe::read_worker_input_event(&mut stdin) {
-                            Ok(Some(event)) => {
+                        match crate::backends::worker_pipe::read_worker_stdin_message(&mut stdin) {
+                            Ok(Some(WorkerStdinMessage::Input(event))) => {
                                 if let Err(err) = crate::backends::sync_thread_to_input_desktop() {
                                     warn!(
                                         error = %err,
@@ -1082,9 +1193,13 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                                     warn!(error = %err, "capture-worker: SendInput failed");
                                 }
                             }
+                            Ok(Some(WorkerStdinMessage::ResizeRequest(req))) => {
+                                let _ = input_resize_queue.push_latest(req);
+                            }
                             Ok(None) => {
                                 info!("capture-worker: parent closed stdin; exiting");
                                 input_stop.store(true, Ordering::Release);
+                                input_resize_queue.notify_stop();
                                 std::process::exit(0);
                             }
                             Err(err) => {
@@ -1093,11 +1208,58 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                                     "capture-worker: stdin input pipe closed with error; exiting"
                                 );
                                 input_stop.store(true, Ordering::Release);
+                                input_resize_queue.notify_stop();
                                 std::process::exit(0);
                             }
                         }
                     }
                 });
+
+                let wait_reconnecting =
+                    |stdout: &mut std::io::StdoutLock<'_>, duration: Duration| -> bool {
+                        let start = std::time::Instant::now();
+                        while !stop_flag.load(Ordering::Acquire) {
+                            let remaining = duration.saturating_sub(start.elapsed());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            if let Some(req) = resize_queue.wait_timeout(remaining) {
+                                let result = WorkerResizeResult {
+                                    request_id: req.request_id,
+                                    outcome: ResizeOutcome::Unsupported(
+                                        "Windows capture worker is reconnecting to DXGI output"
+                                            .to_string(),
+                                    ),
+                                };
+                                if crate::backends::worker_pipe::write_worker_resize_result(
+                                    stdout, &result,
+                                )
+                                .is_err()
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    };
+
+                let apply_pending_resize = |capturer: &mut crate::backends::WindowsDxgiCapturer,
+                                            stdout: &mut std::io::StdoutLock<'_>,
+                                            req: WorkerResizeRequest|
+                 -> bool {
+                    let result = handle_worker_resize_request(capturer, &req);
+                    if let ResizeOutcome::Applied(ref monitors) = result.outcome
+                        && !monitors.is_empty()
+                    {
+                        let active_monitor_id = monitors
+                            .get(*output)
+                            .map(|m| m.monitor_id)
+                            .unwrap_or((*output as u32).saturating_add(1));
+                        injector.set_output_layout(monitors.clone(), active_monitor_id);
+                    }
+                    crate::backends::worker_pipe::write_worker_resize_result(stdout, &result)
+                        .is_ok()
+                };
 
                 let mut stdout = std::io::stdout().lock();
                 let (_, frame_interval) = worker_frame_budget_and_interval(*codec);
@@ -1158,7 +1320,15 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                                                     error = %err,
                                                     "capture-worker: DXGI connect_live failed; retrying"
                                                 );
-                                                std::thread::sleep(Duration::from_millis(250));
+                                                if !wait_reconnecting(
+                                                    &mut stdout,
+                                                    Duration::from_millis(250),
+                                                ) {
+                                                    return Ok(
+                                                        "capture-worker: the reader closed the pipe"
+                                                            .to_string(),
+                                                    );
+                                                }
                                                 continue;
                                             }
                                         }
@@ -1185,7 +1355,15 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                                             error = %err,
                                             "capture-worker: DXGI connect_live failed (session query failed); retrying"
                                         );
-                                        std::thread::sleep(Duration::from_millis(250));
+                                        if !wait_reconnecting(
+                                            &mut stdout,
+                                            Duration::from_millis(250),
+                                        ) {
+                                            return Ok(
+                                                "capture-worker: the reader closed the pipe"
+                                                    .to_string(),
+                                            );
+                                        }
                                         continue;
                                     }
                                 }
@@ -1213,6 +1391,14 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                     }
                     while !stop_flag.load(Ordering::Acquire) {
                         let loop_start = std::time::Instant::now();
+                        while let Some(req) = resize_queue.take() {
+                            if !apply_pending_resize(&mut capturer, &mut stdout, req) {
+                                return Ok("capture-worker: the reader closed the pipe".to_string());
+                            }
+                        }
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         let frame = match capturer.capture_next_frame() {
                             Ok(frame) => frame,
                             Err(err) => {
@@ -1238,7 +1424,11 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                                     error = %err,
                                     "capture-worker: DXGI capture error; reconnecting"
                                 );
-                                std::thread::sleep(Duration::from_millis(100));
+                                if !wait_reconnecting(&mut stdout, Duration::from_millis(100)) {
+                                    return Ok(
+                                        "capture-worker: the reader closed the pipe".to_string()
+                                    );
+                                }
                                 break;
                             }
                         };
@@ -1250,9 +1440,19 @@ pub fn run_host_tool(tool: &HostTool) -> Result<String> {
                         {
                             return Ok("capture-worker: the reader closed the pipe".to_string());
                         }
-                        let remaining = frame_interval.saturating_sub(loop_start.elapsed());
-                        if !remaining.is_zero() {
-                            std::thread::sleep(remaining);
+                        while !stop_flag.load(Ordering::Acquire) {
+                            let remaining = frame_interval.saturating_sub(loop_start.elapsed());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            if let Some(req) = resize_queue.wait_timeout(remaining) {
+                                if !apply_pending_resize(&mut capturer, &mut stdout, req) {
+                                    return Ok(
+                                        "capture-worker: the reader closed the pipe".to_string()
+                                    );
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -2833,5 +3033,114 @@ mod tests {
         );
         assert!(HOST_USAGE.contains("virtual-display create"));
         assert!(HOST_USAGE.contains("virtual-display remove"));
+    }
+
+    #[test]
+    fn test_worker_resize_queue_latest_wins_wakeup_and_dispatch() {
+        // (a) Latest-wins replacement semantics.
+        let queue = WorkerResizeQueue::new();
+        let req1 = WorkerResizeRequest {
+            request_id: 1,
+            monitor_id: 1,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+        };
+        let req2 = WorkerResizeRequest {
+            request_id: 2,
+            monitor_id: 1,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.25,
+        };
+        assert_eq!(queue.push_latest(req1), None);
+        assert_eq!(queue.push_latest(req2), Some(req1));
+        assert_eq!(queue.take(), Some(req2));
+        assert_eq!(queue.take(), None);
+
+        // (b1) Prompt wakeup on push_latest from another thread.
+        let req3 = WorkerResizeRequest {
+            request_id: 3,
+            monitor_id: 1,
+            width: 1600,
+            height: 900,
+            scale_factor: 1.0,
+        };
+        let producer_queue = queue.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = producer_queue.push_latest(req3);
+        });
+        let start = std::time::Instant::now();
+        let received = queue.wait_timeout(Duration::from_secs(2));
+        let elapsed = start.elapsed();
+        producer.join().unwrap();
+        assert_eq!(received, Some(req3));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "wait_timeout should wake promptly on push_latest, took {elapsed:?}"
+        );
+
+        // (b2) Prompt wakeup on notify_stop from another thread.
+        let stop_queue = WorkerResizeQueue::new();
+        let stopper_queue = stop_queue.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            stopper_queue.notify_stop();
+        });
+        let stop_start = std::time::Instant::now();
+        let stop_received = stop_queue.wait_timeout(Duration::from_secs(2));
+        let stop_elapsed = stop_start.elapsed();
+        stopper.join().unwrap();
+        assert_eq!(stop_received, None);
+        assert!(
+            stop_elapsed < Duration::from_secs(1),
+            "wait_timeout should wake promptly on notify_stop, took {stop_elapsed:?}"
+        );
+
+        // (c) handle_worker_resize_request dispatches valid resizes and maps errors to Unsupported.
+        let mut capturer = crate::StandInCapturer::new(
+            crate::CaptureBackendType::WindowsDxgi,
+            1,
+            crate::STANDIN_FRAME_WIDTH,
+            crate::STANDIN_FRAME_HEIGHT,
+        );
+        let valid_req = WorkerResizeRequest {
+            request_id: 10,
+            monitor_id: 1,
+            width: 1024,
+            height: 768,
+            scale_factor: 1.5,
+        };
+        let valid_result = handle_worker_resize_request(&mut capturer, &valid_req);
+        assert_eq!(valid_result.request_id, 10);
+        match valid_result.outcome {
+            ResizeOutcome::Applied(monitors) => {
+                assert_eq!(monitors.len(), 1);
+                assert_eq!(monitors[0].width, 1024);
+                assert_eq!(monitors[0].height, 768);
+                assert!((monitors[0].scale_factor - 1.5).abs() < f32::EPSILON);
+            }
+            other => panic!("expected ResizeOutcome::Applied, got {other:?}"),
+        }
+
+        let invalid_req = WorkerResizeRequest {
+            request_id: 11,
+            monitor_id: 1,
+            width: 100,
+            height: 768,
+            scale_factor: 1.0,
+        };
+        let invalid_result = handle_worker_resize_request(&mut capturer, &invalid_req);
+        assert_eq!(invalid_result.request_id, 11);
+        match invalid_result.outcome {
+            ResizeOutcome::Unsupported(reason) => {
+                assert!(
+                    !reason.is_empty(),
+                    "expected non-empty unsupported reason for invalid width"
+                );
+            }
+            other => panic!("expected ResizeOutcome::Unsupported, got {other:?}"),
+        }
     }
 }
