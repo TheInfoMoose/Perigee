@@ -28,6 +28,6 @@ created_at = "2026-12-21T01:30:02Z"
 [[items.tasks]]
 id = "TASK-0279"
 title = "Add unified default_host_config_dir (D6), atomic reload-on-write TrustedKeys, and perigee-net zero-hex pairing engine (PakeTicketRecord, OsAuthenticator, OsLoginRateLimiter, HostPairingService, PakePairingWindow, pair_with_code, begin_os_enrollment)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2027-01-02T05:03:41Z"
