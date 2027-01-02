@@ -165,6 +165,6 @@ created_at = "2027-01-02T05:03:41Z"
 [[items.tasks]]
 id = "TASK-0283"
 title = "Redesign perigee-tui PairForm (6-Digit Code vs OS Login), add 2-step SasConfirm modal, auto-pin known_hosts + upsert ConnectionProfile, and close BUG-0121 dynamic [ERR] wrapping across 60x18/84x18/120x36 (BUG-0121, FEAT-0005)"
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2027-01-02T05:03:41Z"
