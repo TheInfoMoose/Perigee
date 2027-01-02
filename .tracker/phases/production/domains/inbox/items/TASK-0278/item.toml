@@ -4,17 +4,22 @@ schema_version = 2
 id = "TASK-0278"
 type = "task"
 title = 'Add PAKE/OS-login protocol frames (protocol.rs), PairingHandler (trust.rs), pairing-only LinkServer mode (no QUIC DataPlane bind, auth_none("pair-pake"/"enroll") isolation), and unpinned Ed25519-only LinkClient::pair_pake + 2-stage OsEnrollmentLink in perigee-link'
-status = "open"
+status = "closed"
 severity = "medium"
 scope_ref = "inbox"
 created_at = "2027-01-02T05:03:41Z"
-updated_at = "2027-01-02T05:03:41Z"
+updated_at = "2027-01-02T05:19:59Z"
 source_ref = "STEP 22C"
 
 [effort]
-logged_time_minutes = 0
+logged_time_minutes = 4
 iteration_count = 1
+last_timer_session = "TASK-0278@2027-01-02T05:15:02Z"
 
 [history]
 recurrence_count = 0
-previous_fixes = []
+
+[[history.previous_fixes]]
+date = "2027-01-02"
+commit = "f6e583d"
+summary = "STEP 22C: Add PAKE/OS-login protocol frames, pairing-only `LinkServer` mode, `PairingHandler`, and zero-hex `LinkClient` APIs (phased check PASS)"

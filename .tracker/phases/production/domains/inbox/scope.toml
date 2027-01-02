@@ -151,7 +151,7 @@ created_at = "2027-01-02T05:03:41Z"
 [[items.tasks]]
 id = "TASK-0278"
 title = 'Add PAKE/OS-login protocol frames (protocol.rs), PairingHandler (trust.rs), pairing-only LinkServer mode (no QUIC DataPlane bind, auth_none("pair-pake"/"enroll") isolation), and unpinned Ed25519-only LinkClient::pair_pake + 2-stage OsEnrollmentLink in perigee-link'
-status = "open"
+status = "closed"
 severity = "medium"
 created_at = "2027-01-02T05:03:41Z"
 
