@@ -189,6 +189,9 @@ jobs:
 
       - name: Build LTO Optimized Release Binaries
         shell: bash
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           cargo build --workspace --release --locked --target "${{ matrix.target }}"
 
